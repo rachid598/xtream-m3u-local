@@ -782,7 +782,7 @@ class XtreamAPI:
             LOG.warning("Copie du catalogue %s non enregistrée (%s)", kind, type(exc).__name__)
 
     def _restore(self, kind: str) -> None:
-        """Au démarrage : reprend la dernière copie disque (marquée périmée → rafraîchie en arrière-plan)."""
+        """Au démarrage : reprend la dernière copie disque et respecte sa durée de validité (``CACHE_SECONDS``)."""
         st = self._kinds[kind]
         with st.load_lock:
             if st.items is not None:
@@ -802,10 +802,19 @@ class XtreamAPI:
             except (OSError, ValueError, KeyError, TypeError, EOFError):
                 LOG.warning("Copie disque du catalogue %s illisible : ignorée", kind)
                 return
+            saved_at = float(data.get("saved_at") or 0.0)
             self._apply(kind, streams, categories, data.get("categories_error"),
-                        updated_at=float(data.get("saved_at") or time.time()))
-            st.expires_at = 0.0  # périmée : la prochaine demande lance un rafraîchissement en arrière-plan
-            LOG.info("Catalogue %s repris de la copie disque (rafraîchissement en arrière-plan)", kind)
+                        updated_at=saved_at or time.time())
+            remaining = 0.0
+            if saved_at > 0 and self.config.cache_seconds > 0:
+                age = max(0.0, time.time() - saved_at)
+                remaining = max(0.0, float(self.config.cache_seconds) - age)
+            st.expires_at = (time.monotonic() + remaining) if remaining > 0 else 0.0
+            if remaining > 0:
+                LOG.info("Catalogue %s repris de la copie disque (valide encore %d min)",
+                         kind, int((remaining + 59) // 60))
+            else:
+                LOG.info("Catalogue %s repris de la copie disque (périmé : rafraîchissement en arrière-plan)", kind)
 
     def provider_timezone(self):
         """Fuseau horaire du serveur Xtream (les dates de replay sont exprimées dans ce fuseau)."""
@@ -2459,7 +2468,7 @@ def last_429(api) -> float:
 def epg_api_blocked(api, started: float, quiet: float = EPG_STARTUP_QUIET) -> str | None:
     """Raison pour laquelle le guide « chaîne par chaîne » ne doit pas appeler le fournisseur, sinon ``None``."""
     now = time.time()
-    if now - started < quiet:
+    if quiet > 0 and now - started < quiet:
         return "démarrage du serveur"
     recent = last_429(api)
     if recent and now - recent < EPG_PRUDENT_SECONDS:

@@ -108,7 +108,11 @@
   }
 
   const plural = (n, one, many) => `${n.toLocaleString('fr-FR')} ${n > 1 ? many : one}`;
-  const norm = (text) => String(text || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const NON_ASCII = /[^\x00-\x7f]/;
+  const norm = (text) => {
+    const s = String(text || '');
+    return (NON_ASCII.test(s) ? s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '') : s).toLowerCase();
+  };
 
   function slugify(name) {
     return norm(name).replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|-+$/g, '').slice(0, 60);
@@ -126,6 +130,44 @@
     } catch (_) { /* navigation privée */ }
     return '';
   }
+
+  /** Cache local IndexedDB des catalogues (/api/catalog) validé par ETag (304 Not Modified). */
+  const catalogCache = (() => {
+    let dbPromise = null;
+    const open = () => {
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      if (!dbPromise) {
+        dbPromise = new Promise((resolve) => {
+          try {
+            const req = indexedDB.open('xtream-m3u-catalog-v1', 1);
+            req.onupgradeneeded = () => {
+              if (!req.result.objectStoreNames.contains('catalogs')) req.result.createObjectStore('catalogs');
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+          } catch (_) { resolve(null); }
+        });
+      }
+      return dbPromise;
+    };
+    const run = async (mode, fn) => {
+      const db = await open();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction('catalogs', mode);
+          const req = fn(tx.objectStore('catalogs'));
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+    };
+    return {
+      get: (kind) => run('readonly', (store) => store.get(kind)),
+      put: (kind, etag, catalog) => run('readwrite', (store) => store.put({ etag, catalog, savedAt: Date.now() }, kind)),
+      clear: () => run('readwrite', (store) => store.clear()),
+    };
+  })();
 
   function applyTheme(mode) {
     const resolved = mode === 'light' || mode === 'dark' ? mode
@@ -1207,6 +1249,21 @@
     $('options-pill-text').textContent = parts.join(' · ');
   }
 
+  function updateConnectionFromSummary() {
+    const live = state.summary && state.summary.live;
+    if (!live) return;
+    if (live.error && !state.cat.live.catalogLoaded) {
+      setConnection('error', 'Fournisseur injoignable');
+      return;
+    }
+    const count = state.cat.live.catalogLoaded ? state.cat.live.channels.length : live.items;
+    if (typeof count !== 'number') return;
+    const ts = (state.cat.live.raw && state.cat.live.raw.updated_at)
+      || (state.summary && state.summary.updated_at && state.summary.updated_at.live);
+    const when = ts ? new Date(ts * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '';
+    setConnection('ok', `Connecté · ${noun(count, 'live')}${when ? ` · ${when}` : ''}`);
+  }
+
   async function loadSummary(force = false) {
     const params = new URLSearchParams();
     if (force) params.set('refresh', '1');
@@ -1214,6 +1271,7 @@
     const qs = params.toString() ? `?${params}` : '';
     try {
       state.summary = await request(`/api/catalog/summary${qs}`);
+      updateConnectionFromSummary();
     } catch (_) { /* facultatif : les tuiles restent sur « Chargement… » */ }
     renderTiles();
   }
@@ -2735,8 +2793,10 @@
     refresh();
     loadEpg();
     if (state.section === 'preview') loadTvPreview();
-    // Charger en arrière-plan les catalogues films / séries utilisés par cette playlist (compteurs, résumé).
-    if (p) for (const kind of ['vod', 'series']) if (usesKind(p, kind)) ensureCatalog(kind);
+    // Charger en arrière-plan les catalogues films / séries utilisés par cette playlist (uniquement dans l'éditeur).
+    if (p && state.view === 'playlists') {
+      for (const kind of ['vod', 'series']) if (usesKind(p, kind)) ensureCatalog(kind);
+    }
   }
 
   async function confirmLeave() {
@@ -2827,6 +2887,21 @@
     loadAlerts({ silent: true });
   }
 
+  /** Charge le catalogue actif en priorité, puis films/séries de la playlist courante s'ils sont utilisés. */
+  function ensurePlaylistCatalogs() {
+    const primary = state.kind || 'live';
+    const current = state.playlists.find((p) => p.slug === state.editing) || null;
+    ensureCatalog(primary).then(() => {
+      if (state.view !== 'playlists') return;
+      if (primary !== 'live') ensureCatalog('live');
+      if (current) {
+        for (const kind of ['vod', 'series']) {
+          if (kind !== primary && usesKind(current, kind)) ensureCatalog(kind);
+        }
+      }
+    });
+  }
+
   function switchView(view) {
     if (!VIEWS[view]) view = 'playlists';
     state.view = view;
@@ -2838,7 +2913,11 @@
     }
     document.body.classList.toggle('no-actionbar', view !== 'playlists');
     if (view === 'dashboard') loadDashboard();
-    if (view === 'catalog') renderProvider();
+    if (view === 'playlists') ensurePlaylistCatalogs();
+    if (view === 'catalog') {
+      renderProvider();
+      ensureCatalog(state.kind).then(() => { if (state.view === 'catalog') renderProvider(); });
+    }
     if (view === 'system') loadSystem();
     if (view === 'devices') loadDevices();
     if (view === 'guide') loadGuide();
@@ -3646,10 +3725,18 @@
       document.body.dataset.space = multiProfile() ? state.profile : '1';
       renderProfileBar();
     } catch (_) { /* affichage seulement */ }
-    for (const kind of KINDS) state.cat[kind].raw = null;
+    await catalogCache.clear();
+    for (const kind of KINDS) {
+      state.cat[kind].raw = null;
+      state.cat[kind].catalogLoaded = false;
+      state.cat[kind].loading = null;
+    }
     renderProviderSelect($('opt-provider').value || state.profile);
-    await loadCatalog(false, 'live');
-    refresh();
+    if (state.view === 'playlists' || state.view === 'catalog') {
+      await loadCatalog(false, state.kind);
+      refresh();
+      if (state.view === 'catalog') renderProvider();
+    }
     renderPlaylists();
     loadSummary();
     loadAccount();
@@ -3931,7 +4018,27 @@
 
   async function loadCatalog(force = false, kind = state.kind) {
     try {
-      applyCatalog(await request(`/api/catalog?kind=${kind}${force ? '&refresh=1' : ''}`));
+      const cached = !force ? await catalogCache.get(kind) : null;
+      const headers = { Accept: 'application/json', 'X-Requested-With': 'XtreamM3ULocal' };
+      if (!force && cached && cached.etag && cached.catalog) headers['If-None-Match'] = cached.etag;
+      let response;
+      try {
+        response = await fetch(`/api/catalog?kind=${kind}${force ? '&refresh=1' : ''}`, {
+          method: 'GET', headers, credentials: 'same-origin',
+        });
+      } catch (_) {
+        throw new Error('Serveur injoignable : vérifie que le conteneur est démarré.');
+      }
+      let data = null;
+      if (response.status === 304 && cached && cached.catalog) {
+        data = cached.catalog;
+      } else {
+        try { data = await response.json(); } catch (_) { /* réponse non JSON */ }
+        if (!response.ok) throw new Error((data && data.error) || `Erreur HTTP ${response.status}`);
+        const etag = response.headers && response.headers.get ? (response.headers.get('ETag') || '') : '';
+        if (etag && data) catalogCache.put(kind, etag, data);
+      }
+      applyCatalog(data);
       if (force) toast(`Catalogue ${KIND[kind].label.toLowerCase()} actualisé`);
       return true;
     } catch (error) {
@@ -4113,21 +4220,20 @@
         $('token-card').hidden = false;
         $('token').value = storage('xtream-m3u-token');
       }
+      setConnection('ok', 'Connecté');
     } else {
+      setConnection('error', 'Serveur injoignable');
       showError(status.reason.message);
     }
     if (playlists.status === 'fulfilled') state.playlists = playlists.value;
     else showError(playlists.reason.message);
+    const fromHash = Object.keys(VIEWS).find((v) => VIEWS[v] === location.hash);
+    const initialView = fromHash || (state.playlists.length > 0 ? 'dashboard' : 'playlists');
+    state.view = '';
     const firstInProfile = [...state.playlists].sort((a, b) => collator.compare(a.name, b.name));
     load(firstInProfile.find((p) => hasMultipleSources() && playlistProfile(p) === state.profile) || firstInProfile.find(inProfile) || null);
-    const fromHash = Object.keys(VIEWS).find((v) => VIEWS[v] === location.hash);
-    if (fromHash) {
-      if (fromHash !== 'playlists') switchView(fromHash);
-    } else if (state.playlists.length > 0) {
-      switchView('dashboard');
-    }
+    switchView(initialView);
     loadStreams();
-    if (await loadCatalog(false, 'live')) refresh();
     loadSummary();
     loadAccount();
   }
@@ -4556,7 +4662,7 @@
     clearError();
     setConnection('', 'Actualisation…');
     if (await loadCatalog(true, state.kind)) { refresh(); if (state.view === 'catalog') renderProvider(); }
-    loadSummary(true);
+    await loadSummary(true);
     $('refresh').disabled = false;
   });
   $('name').addEventListener('input', () => {
