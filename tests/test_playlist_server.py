@@ -199,20 +199,29 @@ class ProviderFriendlyCatalogTests(StackTestCase):
         self.get(self.stack.proxy_base + "/playlist.m3u")
         cache = self.stack.api._cache_file("live")
         self.assertTrue(self.wait_for(cache.exists), "copie disque du catalogue")
-        import gzip
+        import gzip, json
         text = gzip.decompress(cache.read_bytes()).decode()
         self.assertIn("France Info", text)
         self.assertNotIn("/user/pw/", text)                  # direct_source expurgé : aucun identifiant
         FakeXtream.fail_api = 429
-        restarted = self.make_stack()                        # même dossier /data
+        calls_before = len(FakeXtream.actions)
+        restarted = self.make_stack()                        # même dossier /data (copie fraîche : aucun appel)
         status, body, _ = self.get(restarted.proxy_base + "/playlist.m3u")
         self.assertEqual(status, 200)
         self.assertIn(b"/stream/42.ts", body)
-        # Le rafraîchissement en arrière-plan a reçu un 429 : pause, plus aucun appel pendant ce temps.
-        self.assertTrue(self.wait_for(lambda: restarted.api.paused_for() > 0), "pause après 429")
+        self.assertEqual(len(FakeXtream.actions), calls_before)
+        # Copie disque expirée : servie immédiatement, le rafraîchissement en arrière-plan reçoit 429 → pause.
+        payload = json.loads(text)
+        payload["saved_at"] = time.time() - 7200
+        cache.write_bytes(gzip.compress(json.dumps(payload).encode()))
+        expired = self.make_stack()
+        status, body, _ = self.get(expired.proxy_base + "/playlist.m3u")
+        self.assertEqual(status, 200)
+        self.assertIn(b"/stream/42.ts", body)
+        self.assertTrue(self.wait_for(lambda: expired.api.paused_for() > 0), "pause après 429")
         calls = len(FakeXtream.actions)
         for _ in range(3):
-            self.assertEqual(self.get(restarted.proxy_base + "/playlist.m3u")[0], 200)
+            self.assertEqual(self.get(expired.proxy_base + "/playlist.m3u")[0], 200)
         self.assertEqual(len(FakeXtream.actions), calls)
 
     def test_expired_catalog_served_immediately_and_refreshed_in_background(self):

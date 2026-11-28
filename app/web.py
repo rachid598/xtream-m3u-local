@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hmac
 import json
 import logging
@@ -12,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__, access, alerts, logos, provider_store, qrcode_svg, settings, tunnel
-from .httputil import encode_body
+from .httputil import MIN_GZIP_SIZE, accepts_gzip, encode_body, etag_matches, etag_of
 from .custom import InvalidPlaylist, PlaylistStore, validate_playlist
 from .epg import EpgCache
 import threading
@@ -78,23 +79,66 @@ class WebHandler(BaseHTTPRequestHandler):
     def log_error(self, format: str, *args: object) -> None:
         LOG.debug("HTTP error: " + format, *args)
 
-    def output(self, status: int, data: bytes, content_type: str, *, auth_challenge: bool = False) -> None:
+    def _security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP.format(players=self.players_origin()))
+
+    def output(self, status: int, data: bytes, content_type: str, *, auth_challenge: bool = False,
+               cacheable: bool = False) -> None:
+        etag = etag_of(data) if cacheable and status == 200 else None
+        if etag and etag_matches(self.headers, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", "0")
+            self._security_headers()
+            self.end_headers()
+            return
         data, encoding = encode_body(self.headers, data, content_type)
         self.send_response(status)
         for key, value in encoding.items():
             self.send_header(key, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", CSP.format(players=self.players_origin()))
+        self.send_header("Cache-Control", "no-cache" if etag else "no-store")
+        if etag:
+            self.send_header("ETag", etag)
+        self._security_headers()
         if auth_challenge:
             self.send_header("WWW-Authenticate", 'Basic realm="Xtream M3U Local", charset="UTF-8"')
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
+
+    def send_cached(self, raw: bytes, packed: bytes | None, etag: str, content_type: str, *,
+                    allow_304: bool = True) -> None:
+        """Réponse déjà sérialisée/compressée en mémoire : validation ``ETag``/``304`` sans recalcul."""
+        if allow_304 and etag_matches(self.headers, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", "0")
+            self._security_headers()
+            self.end_headers()
+            return
+        use_gzip = packed is not None and len(raw) >= MIN_GZIP_SIZE and accepts_gzip(self.headers)
+        body = packed if use_gzip else raw
+        self.send_response(200)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        self._security_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def players_origin(self) -> str:
         """Origine du port lecteurs (7777) autorisée pour l'aperçu HLS (CSP connect-src / media-src)."""
@@ -180,7 +224,7 @@ class WebHandler(BaseHTTPRequestHandler):
         if path in STATIC_FILES:
             name, ctype = STATIC_FILES[path]
             try:
-                return self.output(200, (STATIC_DIR / name).read_bytes(), ctype)
+                return self.output(200, (STATIC_DIR / name).read_bytes(), ctype, cacheable=True)
             except OSError:
                 return self.json(500, {"error": "Fichier d'interface manquant"})
         if path.startswith("/logo/") and logos.serve(self, path, head_only=self.command == "HEAD"):
@@ -211,7 +255,8 @@ class WebHandler(BaseHTTPRequestHandler):
                 items, categories = self.api.catalog(refresh=refresh, kind=kind)
             except UpstreamError as exc:
                 return self.json(502, {"error": str(exc)})
-            return self.json(200, catalog_payload(items, categories, self.api, kind))
+            raw, packed, etag = _cached_catalog_response(items, categories, self.api, kind)
+            return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", allow_304=not refresh)
         if path == "/api/streams":
             return self.json(200, self.streams_status(profile))
         if path == "/api/history":
@@ -723,17 +768,25 @@ class WebHandler(BaseHTTPRequestHandler):
     def catalog_summary(self, *, refresh: bool, profile: str = "") -> dict:
         """Nombre d'éléments et de catégories par type (léger : ne renvoie pas les listes)."""
         multi = len(getattr(self.api, "apis", ())) > 1
-        result = {}
+        result: dict[str, object] = {}
+        updated: dict[str, int | None] = {}
         for kind in KINDS:
             try:
                 items, categories = self.api.catalog(refresh=refresh, kind=kind)
+                st = self.api.kind_state(kind)
                 if profile and multi:
-                    items = [i for i in items if self.api.provider_of(i["stream_id"]) == profile]
-                    categories = {cid: n for cid, n in categories.items()
-                                  if cid == "none" or self.api.provider_of(cid) == profile}
-                result[kind] = {"items": len(items), "categories": len(categories), "error": None}
+                    item_count = sum(1 for i in items if self.api.provider_of(i["stream_id"]) == profile)
+                    cat_count = sum(1 for cid in categories
+                                    if cid == "none" or self.api.provider_of(cid) == profile)
+                else:
+                    item_count = len(items)
+                    cat_count = len(categories)
+                result[kind] = {"items": item_count, "categories": cat_count, "error": None}
+                updated[kind] = int(st.updated_at) if st and st.updated_at else None
             except UpstreamError as exc:
                 result[kind] = {"items": None, "categories": None, "error": str(exc)}
+                updated[kind] = None
+        result["updated_at"] = updated
         return result
 
     def export_catalog(self, *, refresh: bool, kind: str = "live", profile: str = "") -> None:
@@ -1655,6 +1708,57 @@ def catalog_payload(channels: list[dict], categories: dict[str, str], api: Xtrea
         "updated_at": int(st.updated_at) if st and st.updated_at else None,
         "categories_error": st.categories_error if st else None,
     }
+
+
+# Cache mémoire par type (« live », « vod », « series ») : évite de reconstruire et recompresser
+# des dizaines de milliers d'entrées à chaque ouverture / F5 de l'interface.
+_CATALOG_CACHE: dict[str, tuple[tuple, bytes, bytes | None, str]] = {}
+_CATALOG_LOCKS: dict[str, threading.Lock] = {k: threading.Lock() for k in KINDS}
+
+
+def _catalog_cache_signature(channels: list[dict], categories: dict[str, str],
+                             api: XtreamAPI | None, kind: str) -> tuple:
+    client = getattr(api, "_client", api)
+    st = api.kind_state(kind) if api else None
+    library = logos.current() if kind == "live" else None
+    logos_sig = (
+        (id(library), round(float(getattr(library, "_built_at", 0) or 0), 3),
+         len(getattr(library, "_logos", ())))
+        if library is not None else None
+    )
+    edge_ids = (channels[0]["stream_id"], channels[-1]["stream_id"]) if channels else None
+    return (
+        id(client),
+        id(channels),
+        id(categories),
+        len(channels),
+        len(categories),
+        edge_ids,
+        round(float(getattr(st, "updated_at", 0) or 0), 3),
+        getattr(st, "categories_error", None),
+        len(getattr(api, "apis", ())),
+        logos_sig,
+    )
+
+
+def _cached_catalog_response(channels: list[dict], categories: dict[str, str],
+                             api: XtreamAPI | None, kind: str) -> tuple[bytes, bytes | None, str]:
+    """Retourne ``(json_utf8, json_gzip_ou_None, etag)`` mis en cache tant que le catalogue ne change pas."""
+    sig = _catalog_cache_signature(channels, categories, api, kind)
+    cached = _CATALOG_CACHE.get(kind)
+    if cached is not None and cached[0] == sig:
+        return cached[1], cached[2], cached[3]
+    lock = _CATALOG_LOCKS.setdefault(kind, threading.Lock())
+    with lock:
+        cached = _CATALOG_CACHE.get(kind)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2], cached[3]
+        raw = json.dumps(catalog_payload(channels, categories, api, kind),
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        packed = gzip.compress(raw, compresslevel=6) if len(raw) >= MIN_GZIP_SIZE else None
+        etag = etag_of(raw)
+        _CATALOG_CACHE[kind] = (sig, raw, packed, etag)
+        return raw, packed, etag
 
 
 def _history_device_key(entry: dict) -> str:
