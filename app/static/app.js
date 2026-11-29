@@ -1598,6 +1598,7 @@
       const qMin = r.quarantined_for ? Math.max(1, Math.ceil(r.quarantined_for / 60)) : 0;
       const metaBits = [];
       if (r.ok) metaBits.push(`✅ HTTP ${r.status || 200} · ${r.latency_ms} ms`);
+      else if (r.skipped) metaBits.push(`⏸ ${r.error}`);
       else metaBits.push(`❌ ${r.error || `HTTP ${r.status || '?'}`}${r.latency_ms ? ` · ${r.latency_ms} ms` : ''}`);
       if (hasMultipleSources() && r.provider_name) metaBits.push(`🔑 ${r.provider_name}`);
       const isFirst = r.stream_id === activeFirst;

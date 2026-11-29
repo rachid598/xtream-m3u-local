@@ -20,6 +20,21 @@ const shots = process.argv[3] || null;
 if (shots) mkdirSync(shots, { recursive: true });
 const OFFSET = 10 ** 11;
 
+// L'interface range certains formulaires dans des tiroirs repliés (<details>) : on les ouvre avant de remplir.
+function openDrawersFor(page) {
+  for (const name of ['fill', 'check', 'uncheck', 'selectOption']) {
+    const original = page[name].bind(page);
+    page[name] = async (selector, ...rest) => {
+      await page.evaluate((s) => {
+        let d = document.querySelector(s)?.closest('details');
+        while (d) { d.open = true; d = d.parentElement?.closest('details'); }
+      }, selector).catch(() => {});
+      return original(selector, ...rest);
+    };
+  }
+  return page;
+}
+
 function assert(cond, msg) { if (!cond) throw new Error(`Échec : ${msg}`); }
 async function waitFor(fn, msg, timeout = 10000) {
   const end = Date.now() + timeout;
@@ -34,7 +49,7 @@ const api = async (path) => (await fetch(`${base}${path}`, { headers: { 'X-Reque
 const errors = [];
 const browser = await chromium.launch();
 try {
-  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  const page = openDrawersFor(await browser.newPage({ viewport: { width: 1366, height: 900 } }));
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(`${base}/`);
   await waitFor(async () => (await page.getAttribute('#connection', 'class')) === 'pill ok', 'connexion catalogue');
@@ -111,7 +126,7 @@ try {
   await page.click('#provider-add');
   await waitFor(async () => /Maman 2/.test(await page.innerText('#providers-list')), 'abonnement renommé');
   await waitFor(async () => !(await page.isVisible('#provider-cancel')), 'formulaire revenu en ajout');
-  assert((await page.innerText('#provider-add')).includes('Ajouter'), 'bouton « Ajouter » rétabli');
+  assert((await page.textContent('#provider-add')).includes('Ajouter'), 'bouton « Ajouter » rétabli');
   // Mélange : réglage de chaque abonnement. « Maman » (ajouté sans cocher) et les autres restent isolés.
   const providers = async () => (await api('/api/providers')).providers;
   assert((await providers()).every((p) => !p.mixable), 'abonnements isolés par défaut');

@@ -2,6 +2,17 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.36.4] — 2026-11-29
+
+### Corrigé
+- **Test des versions d'une chaîne (🧪)** : une version dont l'abonnement a déjà toutes ses connexions prises n'est plus testée (« ⏸ Non testée »). Avant, le test ouvrait une connexion de trop, ce qui pouvait faire couper la TV en cours par le fournisseur ou bloquer l'abonnement.
+- Tests navigateur (`tests/e2e_browser.mjs`, `tests/e2e_profiles.mjs`) remis à jour pour la nouvelle interface (tiroirs repliés, ouverture sur le tableau de bord, sous-onglet Diagnostic) ; ils ne passaient plus depuis 3.36.0 (ils ne tournent pas dans la CI).
+
+## [3.36.3] — 2026-11-28
+
+### Amélioré
+- Ouverture instantanée de l'interface : cache mémoire + `ETag`/`304` côté serveur, copie locale (IndexedDB) côté navigateur ; au redémarrage, la copie disque du catalogue reste valable pendant `CACHE_SECONDS` au lieu d'être rafraîchie aussitôt.
+
 ## [3.36.2] — 2026-11-28
 
 ### Amélioré

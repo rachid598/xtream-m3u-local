@@ -1343,6 +1343,18 @@ class WebHandler(BaseHTTPRequestHandler):
                     "quarantined_for": health.quarantined_seconds(sid) if health is not None else 0,
                 })
                 continue
+            limit = self.streams.limit(pid) if self.streams is not None else 0
+            if limit and self.streams.count(pid) >= limit:
+                # Toutes les connexions de cet abonnement sont prises : un test en ouvrirait une de trop
+                # (le fournisseur couperait la TV en cours ou bloquerait l'abonnement).
+                results.append({
+                    "stream_id": sid, "name": (item or {}).get("name") or f"Flux #{sid}",
+                    "provider": pid, "provider_name": prov_names.get(pid) or f"Abonnement {pid}",
+                    "ok": False, "status": 0, "latency_ms": 0, "skipped": True,
+                    "error": "Non testée : l'abonnement est déjà utilisé par une lecture en cours",
+                    "quarantined_for": health.quarantined_seconds(sid) if health is not None else 0,
+                })
+                continue
             ua = self.api.user_agent_for_url(url) if hasattr(self.api, "user_agent_for_url") else self.config.user_agent
             t0 = time.monotonic()
             ok, status, err = False, 0, ""

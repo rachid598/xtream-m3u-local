@@ -20,6 +20,21 @@ const base = (process.argv[2] || 'http://127.0.0.1:8778').replace(/\/$/, '');
 const shots = process.argv[3] || null;
 if (shots) mkdirSync(shots, { recursive: true });
 
+// L'interface range certains formulaires dans des tiroirs repliés (<details>) : on les ouvre avant de remplir.
+function openDrawersFor(page) {
+  for (const name of ['fill', 'check', 'uncheck', 'selectOption']) {
+    const original = page[name].bind(page);
+    page[name] = async (selector, ...rest) => {
+      await page.evaluate((s) => {
+        let d = document.querySelector(s)?.closest('details');
+        while (d) { d.open = true; d = d.parentElement?.closest('details'); }
+      }, selector).catch(() => {});
+      return original(selector, ...rest);
+    };
+  }
+  return page;
+}
+
 function assert(cond, msg) { if (!cond) throw new Error(`Échec : ${msg}`); }
 const num = (t) => Number(String(t).replace(/[\s  ]/g, ''));
 async function waitFor(fn, msg, timeout = 10000) {
@@ -37,7 +52,7 @@ const catBox = (page, name) => page.getByRole('checkbox', { name: `Inclure la ca
 const catCard = (page, name) => page.locator('#categories .cat').filter({ has: catBox(page, name) });
 const browser = await chromium.launch();
 try {
-  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  const page = openDrawersFor(await browser.newPage({ viewport: { width: 1366, height: 900 } }));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|ERR_NAME_NOT_RESOLVED/.test(m.text())) errors.push(m.text()); });
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(`${base}/`);
@@ -394,8 +409,9 @@ try {
   await page.check('#guide-mine');
   await page.fill('#guide-search', '');
   await page.locator('[data-when="now"]').click();
-  await waitFor(async () => (await page.locator('#guide-list .guide-row').count()) >= 1, 'filtre mes chaînes');
-  assert(await page.locator('#guide-list .guide-row:not(.mine)').count() === 0, 'seulement mes chaînes');
+  // Le guide se recharge (requête asynchrone) : attendre la liste filtrée, pas l'ancienne.
+  await waitFor(async () => (await page.locator('#guide-list .guide-row').count()) >= 1
+    && (await page.locator('#guide-list .guide-row:not(.mine)').count()) === 0, 'seulement mes chaînes');
   await page.locator('#guide-list .guide-row .item-btn').first().click();
   await waitFor(() => page.isVisible('#preview'), 'aperçu ouvert');
   await waitFor(async () => (await page.innerText('#preview-status')).length > 10, 'état de l\'aperçu');
@@ -474,6 +490,7 @@ try {
   await page.click('#view-btn-system');
   await waitFor(async () => /Active/.test(await page.innerText('#account-facts')), 'carte abonnement');
   assert(await page.isHidden('#expiry-banner'), 'pas d\'alerte d\'expiration (2030)');
+  await page.click('#sys-btn-overview');                 // Diagnostic : sous-onglet dédié
   await page.click('#diag-run');
   await waitFor(async () => (await page.locator('#diag-results .diag-item').count()) >= 8, 'résultats du diagnostic', 60000);
   const okCount = await page.locator('#diag-results .diag-item.ok').count();
@@ -500,6 +517,8 @@ try {
   for (const [width, height, name] of [[390, 844, 'mobile'], [768, 1024, 'tablette'], [1920, 1080, 'large']]) {
     const p2 = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
     await p2.goto(`${base}/`);
+    await p2.waitForSelector('#view-btn-playlists');
+    await p2.click('#view-btn-playlists');        // l'interface s'ouvre sur le tableau de bord
     await p2.waitForSelector('#categories .cat');
     for (const tab of ['categories', 'channels', 'summary']) {
       await p2.click(`#tab-${tab}`);

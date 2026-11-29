@@ -337,6 +337,23 @@ class DevicePauseQrProbeAndExportTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["health_quarantined"], {})
         self.assertEqual(self.streams.health.quarantined_seconds("100"), 0)
 
+    def test_probe_skips_subscription_already_in_use(self):
+        # Abonnement 1 limité à 1 connexion, déjà prise par une TV : le test ne doit pas en ouvrir une 2ᵉ.
+        self.api.catalog(kind="live")
+        self.streams._limit_for = lambda provider: 1
+        tv = self.streams.acquire(kind="live", item_id="101", client="10.0.0.5", provider="1", label="M6")
+        try:
+            sid2 = encode(2, "200")
+            st, body = _req(f"{self.web_url}/api/channels/probe", "POST", {"stream_ids": ["100", sid2]})
+            self.assertEqual(st, 200)
+            results = {r["stream_id"]: r for r in json.loads(body)["results"]}
+            self.assertTrue(results["100"]["skipped"])
+            self.assertFalse(results["100"]["ok"])
+            self.assertTrue(results[sid2]["ok"])            # l'autre abonnement est libre : testé
+            self.assertFalse(tv.cancelled.is_set())         # la lecture en cours n'est pas touchée
+        finally:
+            self.streams.release(tv)
+
     def test_export_all_channels_multi_provider_csv_json_txt(self):
         # CSV (défaut)
         st, raw = _req(f"{self.web_url}/api/catalog/channels-export?format=csv")
