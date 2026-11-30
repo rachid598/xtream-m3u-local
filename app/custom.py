@@ -319,6 +319,8 @@ def validate_playlist(payload: object, *, slug: str | None = None) -> dict:
     result["group_epg_external"] = bool(payload.get("group_epg_external", True))
     # Une chaîne peut être rangée dans tous les groupes perso qui la contiennent (sinon : le premier seulement).
     result["multi_groups"] = bool(payload.get("multi_groups", False))
+    # Garder aussi une copie dans le groupe d'origine du fournisseur quand un groupe perso la reprend.
+    result["keep_in_original"] = bool(payload.get("keep_in_original", False))
     result["rules"] = _rules(payload.get("rules"))
     result["item_names"] = _item_names(payload.get("item_names"))
     result["item_numbers"] = _item_numbers(payload.get("item_numbers"))

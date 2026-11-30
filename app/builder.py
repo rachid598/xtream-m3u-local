@@ -235,12 +235,13 @@ _REGIONAL_ALIASES = {
     "arryadia tv maroc": "arryadia", "arryadia tnt local": "arryadia tnt",
     "al aula": "al aoula", "al aoula inter": "al aoula", "al aoula international": "al aoula",
     "al aoula maroc": "al aoula", "tvm": "al aoula",
-    "2m natioanl": "2m", "2m national": "2m",
+    "2m natioanl": "2m national",
     "al laayoune": "laayoune tv", "laayoune": "laayoune tv", "tamazight tv": "tamazight",
     "tamazight moroc": "tamazight", "tamazight maroc": "tamazight", "tamazighte": "tamazight",
-    "assadissa moroc": "assadissa", "assadissa maroc": "assadissa",
+    "assadissa moroc": "assadissa", "assadissa maroc": "assadissa", "al maghrebya": "al maghribia",
     "arrabia": "athaqafia", "arrabiaa": "athaqafia", "assaqafia": "athaqafia", "attakafia": "athaqafia",
-    "tele moroc": "tele maroc", "telemaroc": "tele maroc", "aflam 7 local": "aflam 7", "m24 maroc": "m24", "m24 tv": "m24",
+    "tele moroc": "tele maroc", "telemaroc": "tele maroc", "aflam 7 local": "aflam 7", "aflam tv 7": "aflam 7",
+    "m24 maroc": "m24", "m24 tv": "m24", "medi1 arabe": "medi 1 tv",
     "al ons": "al ons tv", "mbc5": "mbc 5",
     "medi1tv": "medi 1 tv", "mbc egypt": "mbc masr",
     "mbc egypt 2": "mbc masr 2", "مصر mbc": "mbc masr", "mbc مصر": "mbc masr",
@@ -440,6 +441,7 @@ def apply_custom_groups(entries: list[tuple[dict, str]], saved: dict,
     # ``group_epg_external``, activée par défaut), rapprochées par le nom propre du groupe (« TF1 »).
     external_first = saved.get("group_epg_external", True)
     multi = bool(saved.get("multi_groups"))
+    keep_orig = bool(saved.get("keep_in_original"))
     placed: list[tuple[int, int, int, tuple[dict, str]]] = []
     rest: list[tuple[dict, str]] = []
     priority = {g["id"]: i for i, g in enumerate(groups)}
@@ -485,7 +487,7 @@ def apply_custom_groups(entries: list[tuple[dict, str]], saved: dict,
                     break
                 # Option « une chaîne dans plusieurs groupes » : elle est aussi rangée dans les groupes
                 # suivants qui la contiennent (même flux, même guide, aucune connexion de plus).
-        if not found:
+        if not found or keep_orig:
             rest.append((original, group))
     placed.sort(key=lambda e: e[:3])
     return [entry for *_, entry in placed] + rest
