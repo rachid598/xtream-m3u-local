@@ -181,14 +181,14 @@ class ModeDecodeurTests(unittest.TestCase):
                     "name": "Maroc",
                     "match": "exact",
                     "region": "ar",
-                    "patterns": ["1: Al Aoula", "2: 2M", "3: Arryadia TNT"],
+                    "patterns": ["1: Al Aoula", "2: 2M", "2M National", "3: Arryadia TNT"],
                 },
             ],
         })
         items, _ = select_items(_Api(), saved, "live")
         by_id = {str(ch["stream_id"]): ch["name"] for ch, _ in items}
-        # Groupe exact : libellé propre du motif
-        self.assertEqual(by_id["10"], "2M")
+        # Groupe exact : libellé propre du motif (2M National reste distinct de 2M classique)
+        self.assertEqual(by_id["10"], "2M National")
         self.assertEqual(by_id["11"], "Arryadia TNT")
         # Hors groupe exact : nettoyage automatique en gardant les accents
         self.assertEqual(by_id["12"], "Canal+ Cinéma")

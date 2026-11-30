@@ -571,7 +571,7 @@
     { name: 'Maroc', match: 'exact', region: 'ar', hint: 'Chaînes marocaines dans l\'ordre SNRT (Al Aoula, 2M, Arryadia, Athaqafia, Al Maghribia, Assadissa, Aflam 7, Tamazight, Laâyoune, Medi 1 TV, Chada TV, Télé Maroc, M24, MBC 5…)',
       patterns: [
         '1: Al Aoula', 'Al Aoula HD', 'Al Aoula Inter', 'Al Aoula International', 'Al Aoula Maroc', 'TVM',
-        '2: 2M', '2M Maroc', '2M Monde', '2M National', '2M Natioanl', '2M TV', '2M HD',
+        '2: 2M', '2M Maroc', '2M Monde', '2M National', '2M Natioanl', '2M Live TNT', '2M TV', '2M HD',
         '3: Arryadia', 'Arryadia HD', 'Arriadia', 'Arryadia Live', 'Arryadia TNT', 'Arryadia TNT Local',
         'Arryadia 1', 'Arryadia 2', 'Arryadia 3', 'Arryadia Olympics', 'Arryadia TV Maroc',
         '4: Athaqafia', 'Assaqafia', 'Attakafia', 'Arrabia', 'Arrabiaa',
@@ -831,6 +831,7 @@
     data.uhd = $('opt-uhd').value;
     data.group_epg_external = $('opt-group-epg').checked;
     data.multi_groups = $('opt-multi-groups').checked;
+    data.keep_in_original = Boolean($('opt-keep-original') && $('opt-keep-original').checked);
     data.hq_logos = $('opt-hq-logos').checked;
     data.provider = hasMultipleSources() ? state.profile : '';
     data.mix = hasMultipleSources() && $('opt-provider').value === 'mix';
@@ -892,14 +893,19 @@
       if (!sel.excluded.has(c.stream_id) && (c.category_ids.some((id) => catOn(kind, id)) || sel.included.has(c.stream_id))) n += 1;
     }
     if (kind !== 'live') return n;
+    const hidden = hiddenDuplicates();
     let extraCopies = 0;
     if ($('opt-multi-groups').checked) {
-      const hidden = hiddenDuplicates();
       for (const [sid, more] of groupExtras()) {
         if (!hidden.has(sid)) extraCopies += more.length;
       }
     }
-    return n - hiddenDuplicates().size + extraCopies;
+    if ($('opt-keep-original') && $('opt-keep-original').checked) {
+      for (const [sid] of groupAssignment()) {
+        if (!hidden.has(sid) && !state.itemGroups[sid]) extraCopies += 1;
+      }
+    }
+    return n - hidden.size + extraCopies;
   }
 
   const usesKind = (p, kind) => Boolean((p[KIND[kind].fields[0]] || []).length || (p[KIND[kind].fields[1]] || []).length
@@ -1816,6 +1822,7 @@
   function groupCounts() {
     const groups = new Map();
     const extras = groupExtras();
+    const keepOrig = Boolean($('opt-keep-original') && $('opt-keep-original').checked);
     for (const kind of KINDS) {
       const sel = state.sel[kind];
       for (const c of state.cat[kind].channels) {
@@ -1823,8 +1830,12 @@
         const inCat = c.category_ids.find((id) => catOn(kind, id));
         if (!inCat && !sel.included.has(c.stream_id)) continue;
         const custom = kind === 'live' ? groupAssignment().get(c.stream_id) : null;
-        const key = custom ? CG + custom : KIND[kind].prefix + (inCat || c.category_id);
+        const origKey = KIND[kind].prefix + (inCat || c.category_id);
+        const key = custom ? CG + custom : origKey;
         groups.set(key, (groups.get(key) || 0) + 1);
+        if (kind === 'live' && custom && keepOrig && !state.itemGroups[c.stream_id]) {
+          groups.set(origKey, (groups.get(origKey) || 0) + 1);
+        }
         if (kind === 'live' && extras.has(c.stream_id)) {
           for (const extraGid of extras.get(c.stream_id)) {
             const extraKey = CG + extraGid;
@@ -2755,6 +2766,7 @@
     $('opt-uhd').value = (p && p.uhd) || 'backup';
     $('opt-group-epg').checked = !p || p.group_epg_external !== false;
     $('opt-multi-groups').checked = Boolean(p && p.multi_groups);
+    if ($('opt-keep-original')) $('opt-keep-original').checked = Boolean(p && p.keep_in_original);
     $('epg-groups').replaceChildren();
     $('opt-hq-logos').checked = !p || p.hq_logos !== false;
     $('opt-separators').checked = Boolean(p && p.hide_separators);
@@ -4410,6 +4422,7 @@
   $('epg-groups-load').addEventListener('click', loadGroupGuides);
   $('opt-group-epg').addEventListener('change', () => refresh({ channels: false }));
   $('opt-multi-groups').addEventListener('change', () => { state.groupCache = null; state.hiddenCache = null; refresh(); });
+  if ($('opt-keep-original')) $('opt-keep-original').addEventListener('change', () => { state.groupCache = null; state.hiddenCache = null; refresh(); });
   $('hosts-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const host = $('hosts-input').value.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
