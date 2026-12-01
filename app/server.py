@@ -2668,7 +2668,7 @@ def main() -> None:
     from . import nightly
     nightly.start(api, series, store, config)
     if alerts.current() is not None:
-        alerts.current().start_watchdog(api, tunnel.current(), streams)
+        alerts.current().start_watchdog(api, tunnel.current(), streams, devices=devices)
     # Préchargement du catalogue pour que la première ouverture soit rapide.
     threading.Thread(target=_warmup, args=(api,), daemon=True).start()
     try:
