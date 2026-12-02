@@ -75,6 +75,26 @@ GENERIC_EPG_CHANNELS = {
 }
 
 
+def _write_gz_companion(path: Path) -> None:
+    """Pré-compresse un fichier XMLTV en ``<path>.gz`` atomiquement (0 % CPU lors du téléchargement TV)."""
+    gz_path = Path(str(path) + ".gz")
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".gz.tmp", dir=str(path.parent))
+        with os.fdopen(fd, "wb") as raw_dst:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_dst, compresslevel=6, mtime=0) as gz:
+                with open(path, "rb") as src:
+                    shutil.copyfileobj(src, gz, 256 * 1024)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, gz_path)
+    except OSError:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def _coverage_periods(periods: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Fusionne les créneaux contigus pour garder un index compact, même pour un guide complet."""
     merged: list[tuple[int, int]] = []
@@ -258,6 +278,7 @@ class EpgCache:
                 raise EpgUnavailable("Le fournisseur ne renvoie pas un guide XMLTV valide")
             os.chmod(final_tmp, 0o644)
             os.replace(final_tmp, self.source)
+            _write_gz_companion(self.source)
             LOG.info("EPG : guide XMLTV mis à jour (%d octets)", self.source.stat().st_size)
         finally:
             for tmp in {raw_tmp, final_tmp}:
@@ -289,6 +310,7 @@ class EpgCache:
                     write_filtered_xmltv(source, dst, wanted)
                 os.chmod(tmp, 0o644)
                 os.replace(tmp, out)
+                _write_gz_companion(out)
                 sig_file.write_text(signature)
             except ET.ParseError as exc:
                 raise EpgUnavailable("Guide XMLTV du fournisseur illisible") from exc
@@ -731,6 +753,7 @@ class EpgCache:
                     dst.write("</tv>\n")
                 os.chmod(tmp, 0o644)
                 os.replace(tmp, out)
+                _write_gz_companion(out)
                 sig_file.write_text(signature)
             except ET.ParseError as exc:
                 raise EpgUnavailable("Guide XMLTV du fournisseur illisible") from exc
@@ -740,7 +763,7 @@ class EpgCache:
         return out, stats
 
     def forget(self, key: str) -> None:
-        for name in (f"p-{key}.xml", f"p-{key}.sig"):
+        for name in (f"p-{key}.xml", f"p-{key}.xml.gz", f"p-{key}.sig"):
             try:
                 (self.directory / name).unlink()
             except OSError:

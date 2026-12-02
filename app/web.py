@@ -321,7 +321,9 @@ class WebHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ réglages
     def settings_status(self) -> dict:
         store = settings.current()
-        values = store.get() if store is not None else {**settings.DEFAULTS, "cache_hours": 0, "nightly_probe": False}
+        values = store.get() if store is not None else {
+            **settings.DEFAULTS, "cache_hours": 0, "nightly_probe": False, "logo_proxy": False,
+        }
         ip, remote = access.client_address(self.client_address[0], self.headers, self.config.proxies(),
                                            settings.local_networks(self.config))
         tailscale = any(access._in(access._ip(ip), [n]) for n in settings.TAILSCALE)
@@ -659,6 +661,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     body.get("priority", "normal"), body.get("ip", ""), body.get("links", "lan"),
                     body.get("profile", ""),
                     body.get("schedule_start", ""), body.get("schedule_end", ""),
+                    body.get("quality_profile", ""),
                 )
                 self._auto_backup()
                 return self.json(201, created)

@@ -84,7 +84,8 @@ class Settings:
                 stamp = self.path.stat().st_mtime
             except OSError:
                 return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "public_hosts": [],
-                        "epg_sources": list(self._default_epg_sources), "cache_hours": 0, "nightly_probe": False}
+                        "epg_sources": list(self._default_epg_sources), "cache_hours": 0, "nightly_probe": False,
+                        "logo_proxy": False}
             if self._cache and self._cache[0] == stamp:
                 return {**self._cache[1], "mixable": list(self._cache[1]["mixable"]),
                         "aux_providers": list(self._cache[1]["aux_providers"]),
@@ -111,6 +112,7 @@ class Settings:
                 ch = 0
             values["cache_hours"] = max(0, min(168, ch))
             values["nightly_probe"] = bool(data.get("nightly_probe", False))
+            values["logo_proxy"] = bool(data.get("logo_proxy", False))
             sources = _urls(data.get("epg_sources"))
             if self._default_epg_sources and not data.get("epg_sources_initialized"):
                 sources = _urls([url for url in sources if url != RETIRED_EPG_SOURCE] + list(self._default_epg_sources))
@@ -137,6 +139,8 @@ class Settings:
                 values["cache_hours"] = 0
         if "nightly_probe" in changes:
             values["nightly_probe"] = bool(changes["nightly_probe"])
+        if "logo_proxy" in changes:
+            values["logo_proxy"] = bool(changes["logo_proxy"])
         with self._lock:
             had_init = False
             try:
@@ -280,3 +284,9 @@ def effective_cache_seconds(config) -> int:
 def nightly_probe() -> bool:
     """Active la vérification nocturne douce des chaînes des groupes perso (désactivée par défaut)."""
     return bool(_SETTINGS.get().get("nightly_probe")) if _SETTINGS is not None else False
+
+
+def logo_proxy() -> bool:
+    """Met en cache local sur Unraid les logos fournisseur (``tvg-logo``) pour accélérer les lecteurs TV."""
+    return bool(_SETTINGS.get().get("logo_proxy")) if _SETTINGS is not None else False
+

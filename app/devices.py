@@ -33,7 +33,43 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,59}$")
 PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # sans caractères ambigus (saisie à la télécommande)
 MAX_DEVICES = 50
 PRIORITIES = ("high", "normal", "low")
+QUALITY_PROFILES = ("", "fhd", "hd")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def order_by_quality_profile(ids: list[str], names: dict[str, str], profile: str) -> list[str]:
+    """Réordonne les versions candidates d'une chaîne selon le profil de qualité de l'appareil.
+
+    - ``""`` (Auto) : inchangé (ordre de la playlist).
+    - ``"fhd"`` : évite la 4K/UHD/HEVC en priorité (préfère FHD puis HD, 4K en dernier secours).
+    - ``"hd"`` : mode éco (préfère HD/SD pour mobile 4G ou vieille TV, FHD ensuite, 4K en dernier).
+    """
+    prof = str(profile or "").strip().lower()
+    if prof not in ("fhd", "hd") or len(ids) <= 1:
+        return list(ids)
+    from .builder import UHD_QUALITY, normalize, quality
+
+    def _rank(idx_sid: tuple[int, str]) -> tuple[int, float, int]:
+        idx, sid = idx_sid
+        nm = names.get(sid, "")
+        q = quality(nm)
+        low = normalize(nm)
+        is_uhd = q >= UHD_QUALITY or "hevc" in low or "h265" in low or "265" in low
+        if prof == "fhd":
+            # Tier 0: FHD/HD non-HEVC (score le plus haut d'abord), Tier 1: SD/autre, Tier 2: 4K/HEVC en dernier secours
+            if not is_uhd and q >= 2.0:
+                return (0, -q, idx)
+            if not is_uhd:
+                return (1, -q, idx)
+            return (2, -q, idx)
+        # prof == "hd" : HD (2.0) / SD (<=1.5) d'abord, puis FHD (3.0), puis 4K/HEVC
+        if not is_uhd and q <= 2.5:
+            return (0, -q, idx)
+        if not is_uhd:
+            return (1, q, idx)
+        return (2, q, idx)
+
+    return [sid for _, sid in sorted(enumerate(ids), key=_rank)]
 
 
 class InvalidDevice(ValueError):
@@ -106,7 +142,8 @@ class DeviceStore:
             except (OSError, ValueError):
                 raise RuntimeError("devices.json illisible") from None
             data = {"require_token": bool(data.get("require_token")),
-                    "devices": [{"profile": "", "paused": False, "schedule_start": "", "schedule_end": "", **d}
+                    "devices": [{"profile": "", "paused": False, "schedule_start": "", "schedule_end": "",
+                                 "quality_profile": "", **d}
                                 for d in data["devices"]
                                 if isinstance(d, dict) and d.get("password")]}
             self._cache = (mtime, data)
@@ -247,9 +284,19 @@ class DeviceStore:
             return text
         raise InvalidDevice("Horaire invalide : format HH:MM attendu (ex. 08:00)")
 
+    @staticmethod
+    def _check_quality_profile(value: object) -> str:
+        if value in (None, ""):
+            return ""
+        text = str(value).strip().lower()
+        if text in QUALITY_PROFILES:
+            return text
+        raise InvalidDevice("Profil de qualité invalide (auto, fhd ou hd)")
+
     def create(self, name: object, playlist: object = "", username: object = None,
                priority: object = "normal", ip: object = "", links: object = "lan",
-               profile: object = "", schedule_start: object = "", schedule_end: object = "") -> dict:
+               profile: object = "", schedule_start: object = "", schedule_end: object = "",
+               quality_profile: object = "") -> dict:
         with self._lock:
             data = self._load()
             devices = data["devices"]
@@ -271,6 +318,7 @@ class DeviceStore:
                       "paused": False,
                       "schedule_start": self._check_time(schedule_start),
                       "schedule_end": self._check_time(schedule_end),
+                      "quality_profile": self._check_quality_profile(quality_profile),
                       "created_at": int(time.time())}
             self._write({"require_token": data["require_token"], "devices": devices + [device]})
             return dict(device)
@@ -300,6 +348,8 @@ class DeviceStore:
                 device["schedule_start"] = self._check_time(payload["schedule_start"])
             if "schedule_end" in payload:
                 device["schedule_end"] = self._check_time(payload["schedule_end"])
+            if "quality_profile" in payload:
+                device["quality_profile"] = self._check_quality_profile(payload["quality_profile"])
             if payload.get("regenerate"):
                 device["password"] = new_password()
             self._write({"require_token": data["require_token"], "devices": devices})
@@ -355,6 +405,7 @@ class DeviceStore:
             clean_prof = str(prof).strip() if prof is not None else ""
             s_start = str(raw.get("schedule_start") or "").strip()
             s_end = str(raw.get("schedule_end") or "").strip()
+            q_prof = str(raw.get("quality_profile") or "").strip().lower()
             devices.append({"id": device_id, "name": name,
                             "username": username, "password": password,
                             "playlist": self._check_playlist(raw.get("playlist")),
@@ -365,6 +416,7 @@ class DeviceStore:
                             "paused": bool(raw.get("paused", False)),
                             "schedule_start": s_start if TIME_RE.fullmatch(s_start) else "",
                             "schedule_end": s_end if TIME_RE.fullmatch(s_end) else "",
+                            "quality_profile": q_prof if q_prof in QUALITY_PROFILES else "",
                             "created_at": created})
         if dry_run:
             return

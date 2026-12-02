@@ -789,8 +789,19 @@ def apply_hq_logos(entries: list[tuple[dict, str]], categories: dict[str, str]) 
 
 
 def display_logo(item: dict, base: str = "") -> str:
-    """Logo à montrer : logo haute qualité local (adresse absolue avec ``base``) sinon celui du fournisseur."""
-    return base + item["logo_hq"] if item.get("logo_hq") else item.get("logo", "")
+    """Logo à montrer : logo haute qualité local, proxy local des logos fournisseur si activé, sinon original."""
+    if item.get("logo_hq"):
+        return base + item["logo_hq"]
+    raw = item.get("logo", "")
+    if raw and base:
+        from . import logos, settings
+        if settings.logo_proxy():
+            library = logos.current()
+            if library is not None:
+                key = library.register_proxy(raw)
+                if key:
+                    return f"{base}/logo/{key}.png"
+    return raw
 
 
 def item_key(item: dict) -> str:

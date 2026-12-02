@@ -214,6 +214,7 @@ class VersionHealth:
         self._fails: dict[str, list[float]] = {}
         self._until: dict[str, float] = {}
         self._level: dict[str, int] = {}
+        self._metrics: dict[str, dict[str, float]] = {}  # sid -> {"ttfb_ms": float, "bitrate_bps": float, "samples": int}
 
     def record_failure(self, stream_id: str, *, now: float | None = None) -> int:
         sid = str(stream_id)
@@ -237,6 +238,48 @@ class VersionHealth:
             self._until.pop(sid, None)
             self._level.pop(sid, None)
 
+    def record_metrics(self, stream_id: str, *, ttfb_ms: float | None = None,
+                       bitrate_bps: float | None = None) -> None:
+        """Mémorise la vitesse de démarrage (TTFB en ms) et le débit moyen (EMA) d'une source."""
+        sid = str(stream_id)
+        with self._lock:
+            entry = self._metrics.get(sid)
+            if entry is None:
+                if len(self._metrics) >= 2000:
+                    for old_k in list(self._metrics.keys())[:400]:
+                        self._metrics.pop(old_k, None)
+                entry = {"ttfb_ms": 0.0, "bitrate_bps": 0.0, "samples": 0}
+                self._metrics[sid] = entry
+            alpha = 0.35
+            if ttfb_ms is not None and ttfb_ms > 0:
+                val = min(60_000.0, float(ttfb_ms))
+                entry["ttfb_ms"] = val if entry["ttfb_ms"] <= 0 else (1 - alpha) * entry["ttfb_ms"] + alpha * val
+                entry["samples"] = int(entry["samples"]) + 1
+            if bitrate_bps is not None and bitrate_bps > 0:
+                val = float(bitrate_bps)
+                entry["bitrate_bps"] = val if entry["bitrate_bps"] <= 0 else (1 - alpha) * entry["bitrate_bps"] + alpha * val
+
+    def metrics(self, stream_id: str) -> dict | None:
+        with self._lock:
+            entry = self._metrics.get(str(stream_id))
+            return {
+                "ttfb_ms": int(round(entry["ttfb_ms"])),
+                "bitrate_bps": int(round(entry["bitrate_bps"])),
+                "samples": int(entry["samples"]),
+            } if entry else None
+
+    def metrics_snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {
+                sid: {
+                    "ttfb_ms": int(round(e["ttfb_ms"])),
+                    "bitrate_bps": int(round(e["bitrate_bps"])),
+                    "samples": int(e["samples"]),
+                }
+                for sid, e in self._metrics.items()
+                if e.get("ttfb_ms", 0) > 0 or e.get("bitrate_bps", 0) > 0
+            }
+
     def quarantined_seconds(self, stream_id: str, *, now: float | None = None) -> int:
         sid = str(stream_id)
         now = time.monotonic() if now is None else now
@@ -247,18 +290,45 @@ class VersionHealth:
                 return 0
             return int(until - now)
 
-    def reorder(self, candidates: list[str], *, now: float | None = None) -> list[str]:
-        """Place les versions saines avant celles en quarantaine tout en gardant l'ordre de qualité."""
+    def reorder(self, candidates: list[str], *, now: float | None = None,
+                quality_scores: dict[str, float] | None = None) -> list[str]:
+        """Place les versions saines avant celles en quarantaine tout en gardant l'ordre de qualité.
+
+        Quand ``quality_scores`` est fourni et que deux sources saines ont le même palier de qualité,
+        privilégie celle dont le démarrage (TTFB) observé est nettement plus rapide.
+        """
         if len(candidates) <= 1:
             return list(candidates)
         now = time.monotonic() if now is None else now
         healthy, cooled = [], []
-        for sid in candidates:
+        for idx, sid in enumerate(candidates):
             if self.quarantined_seconds(sid, now=now) > 0:
                 cooled.append(sid)
             else:
-                healthy.append(sid)
-        return healthy + cooled
+                healthy.append((idx, sid))
+        if quality_scores and len(healthy) > 1:
+            with self._lock:
+                ttfbs = {sid: self._metrics.get(str(sid), {}).get("ttfb_ms", 0.0) for _, sid in healthy}
+            # On ne réordonne au sein d'un même palier que si au moins deux versions ont des mesures TTFB.
+            # Regrouper par palier de qualité contigu pour préserver la priorité de qualité choisie.
+            ranked: list[str] = []
+            i = 0
+            while i < len(healthy):
+                tier = quality_scores.get(healthy[i][1])
+                j = i + 1
+                while j < len(healthy) and quality_scores.get(healthy[j][1]) == tier:
+                    j += 1
+                group = healthy[i:j]
+                measured = [ttfbs[s] for _, s in group if ttfbs[s] > 0]
+                if len(group) > 1 and len(measured) >= 2:
+                    # Les non-mesurées restent à leur position médiane (1500 ms par défaut) pour ne pas être pénalisées.
+                    med = sorted(measured)[len(measured) // 2]
+                    # On privilégie une source nettement plus rapide (tranches de 250 ms pour éviter les oscillations).
+                    group.sort(key=lambda pair: (int((ttfbs[pair[1]] or med) // 250), pair[0]))
+                ranked.extend(s for _, s in group)
+                i = j
+            return ranked + cooled
+        return [s for _, s in healthy] + cooled
 
     def reset(self, stream_id: str | None = None) -> None:
         with self._lock:
@@ -267,10 +337,12 @@ class VersionHealth:
                 self._fails.pop(sid, None)
                 self._until.pop(sid, None)
                 self._level.pop(sid, None)
+                self._metrics.pop(sid, None)
             else:
                 self._fails.clear()
                 self._until.clear()
                 self._level.clear()
+                self._metrics.clear()
 
     def snapshot(self, *, now: float | None = None) -> dict[str, int]:
         now = time.monotonic() if now is None else now
@@ -553,6 +625,29 @@ class StreamManager:
         session.closed.set()
         self._record(session)
 
+    def try_join_hls(self, item_id: str, *, client: str, device: str = "", priority: str = "normal",
+                     device_id: str = "", consumer_profile: str = "") -> StreamSession | None:
+        """Rejoint une session HLS virtuelle active pour la même chaîne (partage multi-écrans HLS)."""
+        key_id = str(item_id)
+        if self.in_cooldown(client, device, "hls", key_id):
+            return None
+        now = time.monotonic()
+        with self._lock:
+            self._expire()
+            for session in self._sessions.values():
+                if (session.virtual and session.kind == "hls" and session.item_id == key_id
+                        and not session.cancelled.is_set() and now - session.last_activity < 20):
+                    # Éviter de dupliquer le même écran déjà présent dans la session
+                    with session._vlock:
+                        already = any(v["client"] == client and v["device"] == device
+                                      for v in session._viewers.values())
+                    if not already:
+                        session.add_viewer(client=client, device=device, priority=priority,
+                                           device_id=device_id, consumer_profile=consumer_profile)
+                    session.touch()
+                    return session
+        return None
+
     def is_active(self, session: StreamSession) -> bool:
         return not session.cancelled.is_set()
 
@@ -617,12 +712,66 @@ def _ts_align(chunk: bytes) -> bytes:
     return b""
 
 
+def _extract_pat_pmt(aligned: bytes) -> tuple[bytes, bytes, int]:
+    """Extrait les paquets MPEG-TS PAT (PID 0) et PMT (PID annoncé par la PAT) d'un bloc aligné.
+
+    Retourne ``(pat_packet_188, pmt_packet_188, pmt_pid)``.
+    """
+    pat = b""
+    pmt = b""
+    pmt_pid = -1
+    n = len(aligned)
+    # Première passe : repérer la PAT (PID 0x0000) pour connaître le PID de la PMT
+    for off in range(0, n - 187, 188):
+        if aligned[off] != 0x47:
+            break
+        pid = ((aligned[off + 1] & 0x1F) << 8) | aligned[off + 2]
+        if pid == 0 and not pat:
+            pat = aligned[off:off + 188]
+            # Parse minimal de la table PAT (si payload_unit_start_indicator=1 et pas d'adaptation complexe)
+            afc = (aligned[off + 3] >> 4) & 0x03
+            if (aligned[off + 1] & 0x40) and afc in (1, 3):
+                pos = off + 4
+                if afc == 3:
+                    pos += 1 + aligned[pos]
+                if pos < off + 180:
+                    pos += 1 + aligned[pos]  # pointer_field
+                    if pos + 12 <= off + 188 and aligned[pos] == 0x00:
+                        sec_len = ((aligned[pos + 1] & 0x0F) << 8) | aligned[pos + 2]
+                        end = min(off + 188 - 4, pos + 3 + sec_len - 4)
+                        p = pos + 8
+                        while p + 4 <= end:
+                            prog_num = (aligned[p] << 8) | aligned[p + 1]
+                            cand_pid = ((aligned[p + 2] & 0x1F) << 8) | aligned[p + 3]
+                            if prog_num != 0 and cand_pid > 0:
+                                pmt_pid = cand_pid
+                                break
+                            p += 4
+            break
+    if pmt_pid > 0:
+        for off in range(0, n - 187, 188):
+            if aligned[off] != 0x47:
+                break
+            pid = ((aligned[off + 1] & 0x1F) << 8) | aligned[off + 2]
+            if pid == pmt_pid:
+                pmt = aligned[off:off + 188]
+                break
+    return pat, pmt, pmt_pid
+
+
 class LiveChannelPump:
-    """Pompe partagée pour un flux direct MPEG-TS : une seule connexion fournisseur sert plusieurs écrans."""
+    """Pompe partagée pour un flux direct MPEG-TS : une seule connexion fournisseur sert plusieurs écrans.
+
+    Maintient un tampon circulaire aligné sur 0x47 + les derniers paquets PAT/PMT pour un démarrage
+    rapide et net sur un 2e écran ou lors d'une reconnexion brève (délai de grâce).
+    """
+
+    JOIN_BURST_BYTES = 512 * 1024  # pré-remplissage envoyé à un nouvel écran (démarrage rapide)
 
     def __init__(self, sid: str, upstream, session: StreamSession, streams: StreamManager, hub: "LiveHub", *,
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
-                 warmup: float = 25, slow_windows_limit: int = 3):
+                 warmup: float = 25, slow_windows_limit: int = 3,
+                 buffer_bytes: int = 2 * 1024 * 1024, grace_seconds: float = 0.0):
         self.sid = sid
         self.upstream = upstream
         self.session = session
@@ -632,6 +781,8 @@ class LiveChannelPump:
         self._slow_ratio = slow_ratio
         self._warmup = warmup
         self._slow_windows_limit = slow_windows_limit
+        self._buffer_bytes = max(0, int(buffer_bytes))
+        self._grace = max(0.0, float(grace_seconds))
         self.status = getattr(upstream, "status", 200)
         up_headers = getattr(upstream, "headers", None)
         self.headers = {
@@ -645,24 +796,100 @@ class LiveChannelPump:
         self._owns_session = False
         self._released = False
         self._started = False
+        self._idle_since = 0.0
+        self._grace_timer: threading.Timer | None = None
         self.outcome = ""
         self._last_sync_chunk = b""
+        self._pat_pkt = b""
+        self._pmt_pkt = b""
+        self._pmt_pid = -1
+        self._ring: deque[bytes] = deque()
+        self._ring_bytes = 0
         session.attach(self.force_close)
 
     @property
     def accepting(self) -> bool:
         return self._accepting and not self.session.cancelled.is_set()
 
+    def is_idle(self) -> bool:
+        with self._lock:
+            return self._idle_since > 0 and not self._viewers
+
+    def _cancel_grace_timer_locked(self) -> None:
+        timer = self._grace_timer
+        self._grace_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _expire_idle(self) -> None:
+        with self._lock:
+            still_idle = self._idle_since > 0 and not self._viewers
+            self._grace_timer = None
+        if still_idle:
+            self.force_close()
+
+    def _push_ring_locked(self, aligned: bytes) -> None:
+        if not aligned:
+            return
+        self._last_sync_chunk = aligned
+        pat, pmt, pmt_pid = _extract_pat_pmt(aligned)
+        if pat:
+            self._pat_pkt = pat
+            if pmt_pid > 0:
+                self._pmt_pid = pmt_pid
+        if pmt:
+            self._pmt_pkt = pmt
+        elif self._pmt_pid > 0 and not self._pmt_pkt:
+            for off in range(0, len(aligned) - 187, 188):
+                if aligned[off] != 0x47:
+                    break
+                if (((aligned[off + 1] & 0x1F) << 8) | aligned[off + 2]) == self._pmt_pid:
+                    self._pmt_pkt = aligned[off:off + 188]
+                    break
+        if self._buffer_bytes <= 0:
+            return
+        self._ring.append(aligned)
+        self._ring_bytes += len(aligned)
+        while self._ring_bytes > self._buffer_bytes and len(self._ring) > 1:
+            dropped = self._ring.popleft()
+            self._ring_bytes -= len(dropped)
+
+    def _seed_chunks_locked(self) -> list[bytes]:
+        """Prépare les premiers blocs propres (PAT/PMT + fin du tampon circulaire) pour un écran qui rejoint."""
+        seed: list[bytes] = []
+        header = self._pat_pkt + self._pmt_pkt
+        if header:
+            seed.append(header)
+        if self._ring:
+            tail: list[bytes] = []
+            total = 0
+            for chunk in reversed(self._ring):
+                if tail and total + len(chunk) > self.JOIN_BURST_BYTES:
+                    break
+                tail.append(chunk)
+                total += len(chunk)
+            tail.reverse()
+            seed.extend(tail)
+        elif self._last_sync_chunk:
+            seed.append(self._last_sync_chunk)
+        return seed
+
     def subscribe(self, *, client: str, device: str = "", priority: str = "normal",
                   device_id: str = "", primary: bool = False, consumer_profile: str = "") -> dict | None:
         with self._lock:
             if not self._accepting or self.session.cancelled.is_set():
                 return None
+            self._idle_since = 0.0
+            self._cancel_grace_timer_locked()
             vid = self.session.add_viewer(client=client, device=device, priority=priority,
                                           device_id=device_id, consumer_profile=consumer_profile)
-            q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
-            if not primary and self._last_sync_chunk:
-                q.put_nowait(self._last_sync_chunk)
+            q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+            if not primary:
+                for chunk in self._seed_chunks_locked():
+                    try:
+                        q.put_nowait(chunk)
+                    except queue.Full:
+                        break
             entry = {"vid": vid, "q": q, "stop": threading.Event(), "done": threading.Event(),
                      "client": client, "device": device, "primary": primary}
             self._viewers[vid] = entry
@@ -676,20 +903,29 @@ class LiveChannelPump:
         threading.Thread(target=self._run, name=f"livehub-{self.sid}", daemon=True).start()
 
     def force_close(self) -> None:
-        self._accepting = False
+        with self._lock:
+            self._accepting = False
+            self._idle_since = 0.0
+            self._cancel_grace_timer_locked()
+            queues = [v["q"] for v in self._viewers.values()]
+            release_now = (not self._started) and self._owns_session and not self._released
+            if release_now:
+                self._released = True
         self.hub._remove(self)
         try:
             self.upstream.close()
         except Exception:
             pass
-        with self._lock:
-            queues = [v["q"] for v in self._viewers.values()]
         for q in queues:
             _put_sentinel(q)
+        if release_now:
+            self.streams.release(self.session)
 
     def _finish(self, outcome: str) -> None:
         with self._lock:
             self._accepting = False
+            self._idle_since = 0.0
+            self._cancel_grace_timer_locked()
             if not self.outcome:
                 self.outcome = outcome
             queues = [v["q"] for v in self._viewers.values()]
@@ -717,12 +953,31 @@ class LiveChannelPump:
             if entry["primary"] and remaining > 0 and self._accepting and not self.session.cancelled.is_set():
                 self._owns_session = True
                 transferred = True
+            # Délai de grâce : si le dernier écran coupe brièvement (ex. sonde VLC/Apple TV) sans zapping,
+            # garder la pompe chaude quelques secondes pour réutiliser la même connexion fournisseur.
+            enter_grace = (
+                remaining == 0 and self._grace > 0 and self._accepting
+                and not self.session.cancelled.is_set() and not entry["stop"].is_set()
+                and not self.outcome
+            )
+            if enter_grace:
+                self._owns_session = True
+                transferred = True
+                self._idle_since = time.monotonic()
+                self._cancel_grace_timer_locked()
+                timer = threading.Timer(self._grace, self._expire_idle)
+                timer.daemon = True
+                self._grace_timer = timer
+                timer.start()
+                return transferred
             close_now = remaining == 0
             release_now = remaining == 0 and self._owns_session and not self._released
             if release_now:
                 self._released = True
             if close_now:
                 self._accepting = False
+                self._idle_since = 0.0
+                self._cancel_grace_timer_locked()
         if close_now:
             self.hub._remove(self)
             try:
@@ -748,8 +1003,11 @@ class LiveChannelPump:
             while not self.session.cancelled.is_set():
                 with self._lock:
                     if not self._viewers and self._started:
-                        outcome = "client"
-                        break
+                        if self._idle_since > 0 and self._grace > 0 and time.monotonic() - self._idle_since < self._grace:
+                            pass  # période de grâce : on garde le tampon chaud quelques secondes
+                        else:
+                            outcome = "client"
+                            break
                 try:
                     chunk = reader(64 * 1024)
                 except (socket.timeout, TimeoutError):
@@ -764,9 +1022,10 @@ class LiveChannelPump:
                 aligned = _ts_align(chunk)
                 with self._lock:
                     if aligned:
-                        self._last_sync_chunk = aligned
+                        self._push_ring_locked(aligned)
                     queues = [v["q"] for v in self._viewers.values()]
-                if not queues:
+                    in_grace = not queues and self._idle_since > 0 and (time.monotonic() - self._idle_since) < self._grace
+                if not queues and not in_grace:
                     outcome = "client"
                     break
                 for q in queues:
@@ -847,8 +1106,11 @@ def _put_sentinel(q: queue.Queue) -> None:
 class LiveHub:
     """Registre des flux directs MPEG-TS actifs : partage automatique entre écrans locaux."""
 
-    def __init__(self, streams: StreamManager):
+    def __init__(self, streams: StreamManager, *, buffer_bytes: int = 2 * 1024 * 1024,
+                 grace_seconds: float = 0.0):
         self.streams = streams
+        self.buffer_bytes = max(0, int(buffer_bytes))
+        self.grace_seconds = max(0.0, float(grace_seconds))
         self._lock = threading.Lock()
         self._pumps: dict[str, LiveChannelPump] = {}
 
@@ -857,19 +1119,43 @@ class LiveHub:
             if self._pumps.get(pump.sid) is pump:
                 del self._pumps[pump.sid]
 
+    def evict_idle(self, provider: str | None = None, *, except_sid: str = "") -> int:
+        """Ferme immédiatement les pompes en période de grâce (0 écran) avant d'ouvrir une nouvelle lecture."""
+        with self._lock:
+            candidates = [
+                p for sid, p in self._pumps.items()
+                if sid != except_sid and (provider is None or p.session.provider == str(provider))
+            ]
+        closed = []
+        for pump in candidates:
+            if pump.is_idle():
+                pump.force_close()
+                closed.append(pump)
+        for pump in closed:
+            pump.session.closed.wait(1.5)
+        return len(closed)
+
     def detach_viewer(self, client: str, device: str, *, except_sid: str = "") -> None:
         """Quand un appareil zappe, le retire proprement d'un éventuel flux partagé précédent."""
         targets: list[tuple[LiveChannelPump, dict, bool]] = []
+        idle_pumps: list[LiveChannelPump] = []
         with self._lock:
             pumps = [p for sid, p in self._pumps.items() if sid != except_sid]
         for pump in pumps:
             with pump._lock:
                 matched = [v for v in pump._viewers.values() if v["client"] == client and v["device"] == device]
                 others_left = len(pump._viewers) - len(matched)
+                idle_same = (not pump._viewers and pump._idle_since > 0)
+            if idle_same:
+                pump.force_close()
+                idle_pumps.append(pump)
+                continue
             for entry in matched:
                 entry["stop"].set()
                 _put_sentinel(entry["q"])
                 targets.append((pump, entry, others_left == 0))
+        for pump in idle_pumps:
+            pump.session.closed.wait(1.5)
         for pump, entry, sole_viewer in targets:
             entry["done"].wait(1.0)
             if sole_viewer:
@@ -884,12 +1170,13 @@ class LiveHub:
             pump = self._pumps.get(sid)
             if pump is None or not pump.accepting:
                 return None
+            was_idle = pump.is_idle()
             entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
                                    primary=False, consumer_profile=consumer_profile)
             if entry is None:
                 return None
-        LOG.info("Flux direct partagé sur %s : « %s » rejoint la connexion en cours (0 connexion supplémentaire)",
-                 sid, device or client)
+        LOG.info("Flux direct %s sur %s : « %s » rejoint la connexion en cours (0 connexion supplémentaire)",
+                 "réutilisé (grâce)" if was_idle else "partagé", sid, device or client)
         return pump, entry
 
     def register(self, sid: str, upstream, session: StreamSession, *,
@@ -901,6 +1188,7 @@ class LiveHub:
             sid, upstream, session, self.streams, self,
             stall_timeout=stall_timeout, slow_ratio=slow_ratio,
             warmup=warmup, slow_windows_limit=slow_windows_limit,
+            buffer_bytes=self.buffer_bytes, grace_seconds=self.grace_seconds,
         )
         entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
                                primary=True, consumer_profile=consumer_profile or session.consumer_profile)
