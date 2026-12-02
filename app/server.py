@@ -2701,10 +2701,15 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     sig = (
                         states_sig,
+                        tuple(getattr(self.api, "indices", ()) or ()),
                         json.dumps(saved, sort_keys=True, default=str),
                         base, fmt_q, self.request_token,
                         self.config.guide_ids, self.config.enable_epg,
-                        settings.logo_proxy(), settings.reservations(), logos_sig,
+                        settings.logo_proxy(),
+                        tuple(sorted(settings.mixable() or ())),
+                        tuple(sorted(settings.aux_providers() or ())),
+                        json.dumps(settings.reservations(), sort_keys=True),
+                        logos_sig,
                     )
                     raw, packed, etag = cache.get_or_build(
                         ("m3u", slug, kinds, fmt_q, self.request_token, base),

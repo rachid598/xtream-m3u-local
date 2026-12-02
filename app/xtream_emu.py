@@ -97,8 +97,9 @@ class XtreamEmulator:
         # date) et la même playlist : un abonnement ajouté ou modifié dans l'interface peut charger une copie
         # plus ancienne que celle du principal ; la date fusionnée ne change alors pas et une liste vide
         # calculée trop tôt resterait servie à l'appareil.
+        from . import settings
         key = (device.get("id"), kind, saved.get("slug"))
-        signature = json.dumps(saved, sort_keys=True, default=str)
+        signature = (json.dumps(saved, sort_keys=True, default=str), tuple(sorted(settings.mixable() or ())))
         cached = self._cache.get(key)
         if cached is not None and cached[0] is state.items and cached[1] == signature:
             return cached[2]
@@ -179,6 +180,9 @@ class XtreamEmulator:
             id(st.items),
             getattr(st, "load_seq", 0),
             round(float(getattr(st, "updated_at", 0) or 0), 3),
+            tuple(getattr(self.api, "indices", ()) or ()),
+            tuple(sorted(settings.mixable() or ())),
+            tuple(sorted(settings.aux_providers() or ())),
             json.dumps(saved, sort_keys=True, default=str),
             base,
             bool(api_epg_ids),
