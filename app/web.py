@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, access, alerts, logos, provider_store, qrcode_svg, settings, tunnel
+from . import __version__, access, alerts, backups, logos, nightly, provider_store, qrcode_svg, settings, tunnel
 from .httputil import MIN_GZIP_SIZE, accepts_gzip, encode_body, etag_matches, etag_of
 from .custom import InvalidPlaylist, PlaylistStore, validate_playlist
 from .epg import EpgCache
@@ -23,7 +23,7 @@ from .builder import CUSTOM_PREFIX, FAVORITES_GROUP, add_favorites, display_logo
 from .custom import SLUG_RE, uses
 from .epg import EpgUnavailable, read_schedule, xml_channel_id
 from .server import KINDS, Config, UpstreamError, XtreamAPI, live_channels_in_order, order_entries, redact, redact_raw
-from .devices import DeviceStore, InvalidDevice
+from .devices import DeviceStore, InvalidDevice, is_blocked as device_is_blocked, is_schedule_blocked
 from .streams import StreamManager
 from .vod import SeriesCache
 
@@ -46,6 +46,7 @@ STREAM_STOP_API = re.compile(r"^/api/streams/([0-9]{1,9})/stop$")
 PROVIDER_API = re.compile(r"^/api/providers/([2-9])$")
 MIX_API = re.compile(r"^/api/providers/([1-9])/mix$")
 CREDENTIALS_API = re.compile(r"^/api/providers/([1-9])/credentials$")
+BACKUP_API = re.compile(r"^/api/backups/(backup-\d{8}-\d{6}(?:-\d{1,3})?\.json)$")
 CSP = (
     "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'{players}; "
     "media-src 'self' blob:{players}; img-src 'self' data: http: https:; base-uri 'none'; form-action 'none'; "
@@ -286,6 +287,12 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.json(200, self.settings_status())
         if path == "/api/backup":
             return self.backup()
+        if path == "/api/backups":
+            return self.backups_list()
+        if path == "/api/security/blocked":
+            return self.security_blocked()
+        if path == "/api/audit":
+            return self.audit_status()
         if path == "/api/epg":
             return self.epg_status(qs.get("slug", [""])[0] or None)
         creds = CREDENTIALS_API.fullmatch(path)
@@ -314,12 +321,13 @@ class WebHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ réglages
     def settings_status(self) -> dict:
         store = settings.current()
-        values = store.get() if store is not None else dict(settings.DEFAULTS)
+        values = store.get() if store is not None else {**settings.DEFAULTS, "cache_hours": 0, "nightly_probe": False}
         ip, remote = access.client_address(self.client_address[0], self.headers, self.config.proxies(),
                                            settings.local_networks(self.config))
         tailscale = any(access._in(access._ip(ip), [n]) for n in settings.TAILSCALE)
         return {**values, "editable": store is not None, "client_ip": ip, "client_tailscale": tailscale,
-                "remote_access": self.config.remote_access, "epg_env_sources": list(self.config.epg_extra_urls)}
+                "remote_access": self.config.remote_access, "epg_env_sources": list(self.config.epg_extra_urls),
+                "cache_seconds_env": self.config.cache_seconds}
 
     # ---------------------------------------------------------- abonnements
     def providers_editable(self) -> bool:
@@ -621,6 +629,7 @@ class WebHandler(BaseHTTPRequestHandler):
             seen = self.devices.last_seen.get(device["id"])
             device["last_seen"] = int(seen) if seen else None
             device["last_ip"] = self.devices.last_ip.get(device["id"], "")
+            device["schedule_blocked"] = is_schedule_blocked(device)
         return self.json(200, {"require_token": require, "access_token_env": bool(self.config.access_token),
                                "devices": devices})
 
@@ -632,6 +641,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 return
             try:
                 if self.devices.delete(device_id):
+                    self._auto_backup()
                     return self.json(200, {"deleted": True})
                 return self.json(404, {"error": "Appareil introuvable"})
             except RuntimeError as exc:
@@ -644,14 +654,18 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.devices.set_require_token(bool(body.get("require_token")))
                 return self.devices_status()
             if method == "POST":
-                return self.json(201, self.devices.create(
+                created = self.devices.create(
                     body.get("name"), body.get("playlist", ""), body.get("username"),
                     body.get("priority", "normal"), body.get("ip", ""), body.get("links", "lan"),
                     body.get("profile", ""),
-                ))
+                    body.get("schedule_start", ""), body.get("schedule_end", ""),
+                )
+                self._auto_backup()
+                return self.json(201, created)
             updated = self.devices.update(device_id, body)
-            if updated.get("paused") and self.streams is not None:
+            if device_is_blocked(updated) and self.streams is not None:
                 self.streams.stop_device(device_id)
+            self._auto_backup()
             return self.json(200, updated)
         except KeyError:
             return self.json(404, {"error": "Appareil introuvable"})
@@ -697,6 +711,108 @@ class WebHandler(BaseHTTPRequestHandler):
         return self.json(200, {"url": raw_url, "qr_svg": svg, "device": dev["name"]})
 
     # -------------------------------------------------- sauvegarde et diagnostic
+    def _backup_mgr(self) -> backups.BackupManager:
+        mgr = backups.current()
+        if mgr is not None and str(mgr.root.parent) == str(Path(self.config.data_dir)):
+            return mgr
+        return backups.BackupManager(self.config.data_dir)
+
+    def _auto_backup(self, *, reason: str = "auto", min_interval: float = 3600.0) -> None:
+        try:
+            self._backup_mgr().create(self.store, self.devices, reason=reason, min_interval=min_interval)
+        except Exception:
+            pass
+
+    def _security_guards(self) -> list[access.FailureGuard]:
+        guards = []
+        for g in (access.current_guard(), getattr(self, "guard", None)):
+            if g is not None and g not in guards:
+                guards.append(g)
+        return guards
+
+    def security_blocked(self) -> None:
+        seen: dict[str, int] = {}
+        for g in self._security_guards():
+            for row in g.blocked():
+                ip = row["ip"]
+                seen[ip] = max(seen.get(ip, 0), int(row["seconds"]))
+        items = [{"ip": ip, "seconds": sec} for ip, sec in sorted(seen.items(), key=lambda kv: -kv[1])]
+        return self.json(200, {"blocked": items})
+
+    def security_unblock(self) -> None:
+        body = self.read_payload()
+        if body is None:
+            return
+        ip = str(body.get("ip") or "").strip() or None
+        total = sum(g.unblock(ip) for g in self._security_guards())
+        return self.json(200, {"unblocked": total, "blocked": [
+            {"ip": k, "seconds": v} for k, v in sorted(
+                {r["ip"]: r["seconds"] for g in self._security_guards() for r in g.blocked()}.items()
+            )
+        ]})
+
+    def backups_list(self) -> None:
+        return self.json(200, {"backups": self._backup_mgr().list(), "max_keep": backups.MAX_BACKUPS})
+
+    def backups_create(self) -> None:
+        if not self.same_origin():
+            return
+        meta = self._backup_mgr().create(self.store, self.devices, reason="manual", min_interval=0)
+        if meta is None:
+            return self.json(500, {"error": "Impossible de créer l'instantané dans /data/backups"})
+        return self.json(201, {"created": meta, "backups": self._backup_mgr().list()})
+
+    def backups_restore(self) -> None:
+        body = self.read_payload()
+        if body is None:
+            return
+        name = str(body.get("name") or "").strip()
+        mode = body.get("mode", "replace")
+        include_devices = bool(body.get("include_devices", True))
+        try:
+            backup = self._backup_mgr().read(name)
+        except FileNotFoundError:
+            return self.json(404, {"error": "Instantané introuvable"})
+        except ValueError as exc:
+            return self.json(400, {"error": str(exc)})
+        try:
+            for item in backup.get("playlists") or []:
+                validate_playlist(item)
+            if mode not in ("merge", "replace"):
+                raise InvalidPlaylist("Mode de restauration : merge ou replace")
+            with_devices = bool(include_devices and isinstance(backup.get("devices"), dict) and self.devices is not None)
+            if with_devices:
+                self.devices.restore(backup["devices"], dry_run=True)
+            # Instantané de sécurité avant restauration
+            self._auto_backup(reason="pre-restore", min_interval=0)
+            result = self.store.restore(backup.get("playlists") or [], mode=mode)
+            if with_devices:
+                self.devices.restore(backup["devices"])
+        except (InvalidPlaylist, InvalidDevice) as exc:
+            return self.json(400, {"error": str(exc)})
+        except RuntimeError as exc:
+            return self.json(500, {"error": str(exc)})
+        return self.json(200, {**result, "restored": name})
+
+    def backups_delete(self, name: str) -> None:
+        if not self.same_origin():
+            return
+        if self._backup_mgr().delete(name):
+            return self.json(200, {"deleted": True, "backups": self._backup_mgr().list()})
+        return self.json(404, {"error": "Instantané introuvable"})
+
+    def audit_status(self) -> None:
+        return self.json(200, {"report": nightly.read_audit(self.config.data_dir)})
+
+    def audit_run(self) -> None:
+        if not self.same_origin():
+            return
+        report = nightly.run_channel_audit(
+            self.api, self.store, self.streams, self.config,
+            max_channels=30, delay=0.5, alerts_mgr=alerts.current(), force=True,
+        )
+        return self.json(200, {"report": report})
+
     def backup(self) -> None:
         try:
             document = {"generator": f"Xtream M3U Local {__version__}", "format": 1,
@@ -734,6 +850,7 @@ class WebHandler(BaseHTTPRequestHandler):
                                 and self.devices is not None)
             if with_devices:
                 self.devices.restore(backup["devices"], dry_run=True)
+            self._auto_backup(reason="pre-restore", min_interval=0)
             result = self.store.restore(backup["playlists"], mode=mode)
             if with_devices:
                 self.devices.restore(backup["devices"])
@@ -1067,6 +1184,14 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.provider_write("POST", None)
         if path == "/api/restore":
             return self.restore()
+        if path == "/api/security/unblock":
+            return self.security_unblock()
+        if path == "/api/backups":
+            return self.backups_create()
+        if path == "/api/backups/restore":
+            return self.backups_restore()
+        if path == "/api/audit/run":
+            return self.audit_run()
         if path == "/api/diagnostic":
             return self.diagnostic()
         if path.startswith("/api/tunnel/"):
@@ -1113,6 +1238,7 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         try:
             saved = self.store.save(body)
+            self._auto_backup()
             self.prefetch_series(saved)
             self.prefetch_epg(saved)
             return self.json(201, saved)
@@ -1155,6 +1281,7 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         try:
             saved = self.store.save(body, update_slug=match.group(1))
+            self._auto_backup()
             self.prefetch_series(saved)
             self.prefetch_epg(saved)
             return self.json(200, saved)
@@ -1606,18 +1733,23 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self.check_auth():
             return
-        device = DEVICE_API.fullmatch(urlsplit(self.path).path)
+        path = urlsplit(self.path).path
+        backup = BACKUP_API.fullmatch(path)
+        if backup:
+            return self.backups_delete(backup.group(1))
+        device = DEVICE_API.fullmatch(path)
         if device:
             return self.device_write("DELETE", device.group(1))
-        provider = PROVIDER_API.fullmatch(urlsplit(self.path).path)
+        provider = PROVIDER_API.fullmatch(path)
         if provider:
             return self.provider_write("DELETE", int(provider.group(1)))
-        match = SLUG_API.fullmatch(urlsplit(self.path).path)
+        match = SLUG_API.fullmatch(path)
         if not match:
             return self.json(404, {"error": "Route introuvable"})
         if not self.same_origin():
             return
         try:
+            self._auto_backup()
             if self.store.delete(match.group(1)):
                 if self.epg is not None:
                     self.epg.forget(match.group(1))
@@ -1747,6 +1879,7 @@ def _catalog_cache_signature(channels: list[dict], categories: dict[str, str],
         len(categories),
         edge_ids,
         round(float(getattr(st, "updated_at", 0) or 0), 3),
+        getattr(st, "load_seq", 0),
         getattr(st, "categories_error", None),
         len(getattr(api, "apis", ())),
         logos_sig,
@@ -1817,10 +1950,12 @@ def history_payload(history: list[dict], *, days: int = 30, now: float | None = 
         started = int(h.get("started_at", 0) or 0)
 
         p = prov_agg.setdefault(pid, {
-            "id": pid, "name": prov_label(pid), "sessions": 0, "seconds": 0,
+            "id": pid, "name": prov_label(pid), "sessions": 0, "stable_sessions": 0, "seconds": 0,
             "switches": 0, "last_at": 0, "_channels": {},
         })
         p["sessions"] += 1
+        if sw == 0:
+            p["stable_sessions"] += 1
         p["seconds"] += secs
         p["switches"] += sw
         p["last_at"] = max(p["last_at"], started)
@@ -1844,6 +1979,10 @@ def history_payload(history: list[dict], *, days: int = 30, now: float | None = 
     for row in sorted(prov_agg.values(), key=lambda r: (-r["seconds"], -r["sessions"], r["id"])):
         ch = row.pop("_channels")
         row["top_label"] = max(ch.items(), key=lambda kv: kv[1])[0] if ch else ""
+        sess = max(1, row["sessions"])
+        row["stability_pct"] = int(round(100 * row["stable_sessions"] / sess))
+        hours = row["seconds"] / 3600.0
+        row["switches_per_hour"] = round(row["switches"] / hours, 2) if hours >= 0.05 else float(row["switches"])
         by_provider.append(row)
 
     by_device = []

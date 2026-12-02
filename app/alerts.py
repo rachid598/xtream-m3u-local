@@ -19,25 +19,30 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from . import __version__, qrcode_svg, settings
+from . import __version__, access, backups, devices as devices_mod, qrcode_svg, settings
 
 LOG = logging.getLogger("xtream-m3u-local.alerts")
 DEFAULT_API_BASE = "https://api.telegram.org"
 TOKEN_RE = re.compile(r"^\d{5,15}:[A-Za-z0-9_-]{20,80}$")
 CHAT_ID_RE = re.compile(r"^-?\d{4,20}$")
 PAIRING_TTL = 300          # 5 min pour scanner le QR code et appuyer sur « Démarrer »
-WATCHDOG_INTERVAL = 300    # vérifications légères (tunnel) toutes les 5 min ; expiration toutes les 6 h
+WATCHDOG_INTERVAL = 60     # vérifications horaires (1 min), tunnel (5 min), expiration (6 h)
+TUNNEL_CHECK_EVERY = 300
 EXPIRY_CHECK_EVERY = 6 * 3600
 DEFAULT_EVENTS = {
     "expiry": True, "provider": True, "tunnel": True, "security": True,
     "unstable": True, "weekly": False,
 }
 BOT_COMMANDS = [
-    {"command": "statut", "description": "Lectures en cours, durée, bascules et état général"},
+    {"command": "statut", "description": "Lectures en cours, débit, durée, bascules et actions rapides"},
     {"command": "abos", "description": "État, connexions et expiration des abonnements"},
     {"command": "historique", "description": "Activité et bascules des dernières 24 h"},
-    {"command": "sante", "description": "Flux en quarantaine et chaînes instables (ou /sante reset)"},
-    {"command": "tunnel", "description": "Tunnel Cloudflare, domaines et appareils"},
+    {"command": "sante", "description": "Flux en quarantaine, fiabilité abonnements (/sante reset)"},
+    {"command": "tunnel", "description": "Tunnel Cloudflare, domaines, IP bloquées et appareils"},
+    {"command": "pause", "description": "Mettre un appareil en pause (/pause ou /pause <nom>)"},
+    {"command": "reprendre", "description": "Réactiver un appareil en pause (/reprendre <nom>)"},
+    {"command": "diag", "description": "Diagnostic rapide (abonnements, tunnel, EPG, sauvegardes)"},
+    {"command": "backup", "description": "Recevoir la sauvegarde JSON (playlists + appareils)"},
     {"command": "recap", "description": "Récapitulatif des 7 derniers jours"},
     {"command": "stop", "description": "Couper une lecture en cours (/stop <id ou nom>)"},
     {"command": "aide", "description": "Afficher la liste des commandes"},
@@ -66,6 +71,15 @@ def _fmt_bytes(nbytes: int | float) -> str:
         return f"{n / 1024 ** 2:.0f} Mo"
     if n >= 1024:
         return f"{n / 1024:.0f} Ko"
+    return ""
+
+
+def _fmt_rate(bps: int | float) -> str:
+    n = max(0, int(bps or 0))
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} Mo/s".replace(".", ",")
+    if n >= 1024:
+        return f"{n / 1024:.0f} Ko/s"
     return ""
 
 
@@ -371,20 +385,92 @@ class AlertManager:
             }
 
     # --------------------------------------------------------- envoi alertes
-    def send_message(self, text: str) -> None:
+    def send_message(self, text: str, *, reply_markup: dict | None = None) -> None:
         with self._lock:
             tok, cid = self._state.get("bot_token") or "", self._state.get("chat_id") or ""
         if not tok or not cid:
             raise AlertError("Telegram n'est pas encore connecté")
+        payload: dict = {"chat_id": cid, "text": text[:3800], "disable_web_page_preview": True}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         try:
-            self._tg_call(tok, "sendMessage", {
-                "chat_id": cid, "text": text[:3800], "disable_web_page_preview": True,
-            })
+            self._tg_call(tok, "sendMessage", payload)
         except AlertError as exc:
             with self._lock:
                 self._state["last_error"] = str(exc)
                 self._save_locked()
             raise
+        with self._lock:
+            self._state["last_sent_at"] = int(time.time())
+            self._state["last_error"] = ""
+            self._save_locked()
+
+    def edit_message(self, message_id: int, text: str, *, reply_markup: dict | None = None) -> None:
+        with self._lock:
+            tok, cid = self._state.get("bot_token") or "", self._state.get("chat_id") or ""
+        if not tok or not cid:
+            return
+        payload: dict = {
+            "chat_id": cid, "message_id": int(message_id),
+            "text": text[:3800], "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            self._tg_call(tok, "editMessageText", payload)
+        except AlertError as exc:
+            if "message is not modified" not in str(exc).lower():
+                self.send_message(text, reply_markup=reply_markup)
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        with self._lock:
+            tok = self._state.get("bot_token") or ""
+        if not tok or not callback_id:
+            return
+        payload: dict = {"callback_query_id": str(callback_id)}
+        if text:
+            payload["text"] = text[:180]
+        try:
+            self._tg_call(tok, "answerCallbackQuery", payload, timeout=6)
+        except AlertError:
+            pass
+
+    def send_document(self, filename: str, content: bytes, *, caption: str = "",
+                      content_type: str = "application/json") -> None:
+        """Envoie un fichier dans la discussion couplée (``multipart/form-data`` en stdlib pure)."""
+        with self._lock:
+            tok, cid = self._state.get("bot_token") or "", self._state.get("chat_id") or ""
+        if not tok or not cid:
+            raise AlertError("Telegram n'est pas encore connecté")
+        boundary = f"----XtreamM3U{secrets.token_hex(12)}"
+        parts: list[bytes] = []
+        for field, value in (("chat_id", cid), ("caption", caption[:900])):
+            if not value:
+                continue
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n".encode("utf-8")
+            )
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "backup.json")
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{safe_name}\"\r\n"
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+            + content + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        url = f"{self.api_base}/bot{tok}/sendDocument"
+        req = Request(url, data=body, method="POST", headers={
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(len(body)),
+        })
+        try:
+            with urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+            raise AlertError(f"Envoi du fichier Telegram impossible ({type(exc).__name__})") from exc
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            raise AlertError(str((parsed or {}).get("description") or "Réponse Telegram invalide"))
         with self._lock:
             self._state["last_sent_at"] = int(time.time())
             self._state["last_error"] = ""
@@ -551,18 +637,36 @@ class AlertManager:
     def build_help_text(self) -> str:
         return "\n".join([
             f"🤖 Commandes Xtream M3U Local (v{__version__})",
-            "• /statut — Qui regarde en ce moment, durée, bascules et état général",
+            "• /statut — Qui regarde, débit, durée, bascules + boutons rapides",
             "• /abos — Abonnements, connexions et dates d'expiration",
             "• /historique — Activité et bascules des dernières 24 h",
-            "• /sante — Flux en quarantaine et chaînes instables (/sante reset pour vider)",
-            "• /tunnel — Tunnel Cloudflare, domaines et appareils",
+            "• /sante — Quarantaine, fiabilité abonnements (/sante reset pour vider)",
+            "• /tunnel — Tunnel Cloudflare, domaines, IP bloquées et appareils",
+            "• /pause [nom] — Mettre un appareil en pause (ou choisir via boutons)",
+            "• /reprendre [nom] — Réactiver un appareil en pause",
+            "• /diag — Diagnostic rapide (abonnements, tunnel, EPG, sauvegardes)",
+            "• /backup — Recevoir la sauvegarde JSON (playlists + appareils)",
             "• /recap — Récapitulatif complet des 7 derniers jours",
             "• /stop <id ou nom> — Couper une lecture en cours (ex. /stop 4 ou /stop Chambre)",
             "• /aide — Afficher cette aide",
         ])
 
+    def _live_status_markup(self, active: list[dict]) -> dict:
+        rows: list[list[dict]] = [[
+            {"text": "🔄 Actualiser", "callback_data": "statut"},
+            {"text": "🩺 Santé", "callback_data": "sante"},
+            {"text": "🔑 Abos", "callback_data": "abos"},
+        ]]
+        stop_btns = []
+        for s in active[:4]:
+            who = str(s.get("device") or s.get("client") or f"#{s.get('id')}")[:18]
+            stop_btns.append({"text": f"⏹ Couper {who}", "callback_data": f"stop:{s.get('id')}"})
+        for i in range(0, len(stop_btns), 2):
+            rows.append(stop_btns[i:i + 2])
+        return {"inline_keyboard": rows}
+
     def build_live_status(self, api, tunnel_mgr=None, streams=None, devices=None) -> str:
-        """État en direct : lectures actives (qui, quoi, depuis combien de temps, bascules) + résumé serveur."""
+        """État en direct : lectures actives (qui, quoi, débit, durée, bascules) + résumé serveur."""
         pnames = _provider_names(api)
         active = streams.list() if streams is not None else []
         lines = [f"📡 Statut Xtream M3U Local (v{__version__})"]
@@ -575,11 +679,14 @@ class AlertManager:
                 label = s.get("label") or s.get("channel") or f"Flux {s.get('item_id', '?')}"
                 kind = _KIND_LABELS.get(str(s.get("kind") or "live"), str(s.get("kind") or "Direct"))
                 dur = _fmt_duration(s.get("seconds") or 0)
+                rate = _fmt_rate(s.get("bitrate_bps") or 0)
                 vol = _fmt_bytes(s.get("bytes") or 0)
                 switches = int(s.get("switches") or 0)
                 sw_txt = f"🔁 {switches} bascule{'s' if switches > 1 else ''}" if switches else "✅ stable"
                 prov = pnames.get(str(s.get("provider") or "1"), "")
                 meta = [kind, f"depuis {dur}"]
+                if rate:
+                    meta.append(rate)
                 if vol:
                     meta.append(vol)
                 if prov and len(pnames) > 1:
@@ -618,13 +725,16 @@ class AlertManager:
                 icon = "🟢" if state == "connected" else ("🟡" if state in ("starting", "connecting") else "🔴")
                 lines.append(f"🌐 Tunnel : {icon} {state or 'inconnu'}{f' ({host})' if host else ''}")
 
-        # Appareils en pause éventuels
+        # Appareils en pause / hors plage horaire
         if devices is not None:
             try:
                 all_devs = devices.list()
                 paused = sum(1 for d in all_devs if d.get("paused"))
+                sched = sum(1 for d in all_devs if not d.get("paused") and devices_mod.is_schedule_blocked(d))
                 if paused:
                     lines.append(f"⏸ {paused} appareil(s) en pause sur {len(all_devs)}")
+                if sched:
+                    lines.append(f"🌙 {sched} appareil(s) hors plage horaire")
             except Exception:
                 pass
 
@@ -709,10 +819,10 @@ class AlertManager:
         return "\n".join(lines)
 
     def build_health_status(self, streams=None, api=None) -> str:
-        """Flux en quarantaine (bascule adaptative) et chaînes ayant le plus basculé sur 7 jours."""
+        """Flux en quarantaine, classement fiabilité par abonnement et chaînes ayant le plus basculé (7 j)."""
         if streams is None:
             return "🩺 Suivi santé indisponible."
-        lines = ["🩺 Santé des flux & bascules"]
+        lines = ["🩺 Santé des flux & fiabilité"]
         quarantined = streams.health.snapshot() if hasattr(streams, "health") else {}
         if quarantined:
             lines.append(f"⚠️ {len(quarantined)} flux en quarantaine temporaire :")
@@ -725,19 +835,40 @@ class AlertManager:
         else:
             lines.append("✅ Aucun flux en quarantaine actuellement.")
         now = time.time()
+        pnames = _provider_names(api)
+        prov_stats: dict[str, list[int]] = {}  # pid -> [sessions, stable_sessions, seconds, switches]
         unstable: dict[str, int] = {}
         for h in streams.history():
-            if now - float(h.get("started_at") or 0) <= 7 * 86400 and h.get("switches"):
+            if now - float(h.get("started_at") or 0) > 7 * 86400:
+                continue
+            sw = int(h.get("switches") or 0)
+            sec = int(h.get("seconds") or 0)
+            pid = str(h.get("provider") or "1")
+            st = prov_stats.setdefault(pid, [0, 0, 0, 0])
+            st[0] += 1
+            if sw == 0:
+                st[1] += 1
+            st[2] += sec
+            st[3] += sw
+            if sw:
                 lbl = h.get("label") or h.get("item_id") or "?"
-                unstable[lbl] = unstable.get(lbl, 0) + int(h["switches"])
+                unstable[lbl] = unstable.get(lbl, 0) + sw
+        if prov_stats:
+            lines.append("📊 Fiabilité abonnements (7 j) :")
+            ranked = sorted(prov_stats.items(), key=lambda kv: (-(kv[1][1] / max(1, kv[1][0])), -kv[1][2]))
+            for pid, (sess, stable, sec, sw) in ranked:
+                pct = int(round(100 * stable / max(1, sess)))
+                sph = sw / max(0.1, sec / 3600) if sec >= 60 else float(sw)
+                pname = pnames.get(pid, f"Abonnement {pid}")
+                lines.append(f"• {pname} : {pct} % stable ({sess} lect., {sw} basc., {sph:.1f}/h)")
         if unstable:
             top = sorted(unstable.items(), key=lambda kv: -kv[1])[:5]
             lines.append("🔁 Plus de bascules (7 j) : " + " · ".join(f"{k} ({v})" for k, v in top))
         return "\n".join(lines)
 
-    def build_tunnel_status(self, tunnel_mgr=None, devices=None) -> str:
-        """État du tunnel Cloudflare, des domaines reverse proxy et des appareils."""
-        lines = ["🌐 Accès distant & appareils"]
+    def build_tunnel_status(self, tunnel_mgr=None, devices=None, guard=None) -> str:
+        """État du tunnel Cloudflare, des domaines reverse proxy, des IP bloquées et des appareils."""
+        lines = ["🌐 Accès distant, sécurité & appareils"]
         if tunnel_mgr is not None:
             st = tunnel_mgr.status()
             state = str(st.get("state") or "stopped")
@@ -749,15 +880,134 @@ class AlertManager:
         hosts = settings.public_hosts()
         if hosts:
             lines.append("• Domaines déclarés : " + ", ".join(f"https://{h}" for h in hosts[:5]))
+        g = guard or access.current_guard()
+        blocked = g.blocked() if g is not None else []
+        if blocked:
+            lines.append(f"🛡️ IP bloquées ({len(blocked)}) : " + ", ".join(
+                f"{b['ip']} ({_fmt_duration(b['seconds'])})" for b in blocked[:5]
+            ))
+        else:
+            lines.append("🛡️ Sécurité : aucune IP bloquée actuellement")
         if devices is not None:
             try:
                 all_devs = devices.list()
                 paused = [d.get("name") or d.get("id") for d in all_devs if d.get("paused")]
+                sched = [d.get("name") or d.get("id") for d in all_devs
+                         if not d.get("paused") and devices_mod.is_schedule_blocked(d)]
+                parts = []
+                if paused:
+                    parts.append(f"{len(paused)} en pause : {', '.join(paused[:4])}")
+                if sched:
+                    parts.append(f"{len(sched)} hors horaire : {', '.join(sched[:4])}")
                 lines.append(f"• Appareils : {len(all_devs)} configuré(s)"
-                             + (f" ({len(paused)} en pause : {', '.join(paused[:4])})" if paused else " (tous actifs)"))
+                             + (f" ({' ; '.join(parts)})" if parts else " (tous actifs)"))
             except Exception:
                 pass
         return "\n".join(lines)
+
+    def handle_pause_command(self, arg: str, *, pause: bool, devices=None, streams=None) -> tuple[str, dict | None]:
+        """Met un appareil en pause ou le réactive (/pause, /reprendre), avec boutons si aucun nom précisé."""
+        if devices is None:
+            return "📱 Gestion des appareils indisponible.", None
+        all_devs = devices.list()
+        if not all_devs:
+            return "📱 Aucun appareil configuré.", None
+        if not arg:
+            verb = "mettre en pause" if pause else "réactiver"
+            lines = [f"📱 Choisis un appareil à {verb} :"]
+            buttons: list[dict] = []
+            for d in all_devs[:10]:
+                is_p = bool(d.get("paused"))
+                sched_off = not is_p and devices_mod.is_schedule_blocked(d)
+                icon = "⏸" if is_p else ("🌙" if sched_off else "▶️")
+                sched_txt = f" ({d['schedule_start']}–{d['schedule_end']})" if d.get("schedule_start") and d.get("schedule_end") else ""
+                lines.append(f"{icon} {d['name']}{sched_txt}")
+                if is_p:
+                    buttons.append({"text": f"▶ Reprendre {d['name'][:16]}", "callback_data": f"resume:{d['id']}"})
+                else:
+                    buttons.append({"text": f"⏸ Pause {d['name'][:16]}", "callback_data": f"pause:{d['id']}"})
+            rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+            return "\n".join(lines), {"inline_keyboard": rows} if rows else None
+
+        needle = arg.strip().lower()
+        target = next((d for d in all_devs if str(d.get("id") or "").lower() == needle
+                       or str(d.get("name") or "").lower() == needle
+                       or str(d.get("username") or "").lower() == needle), None)
+        if target is None:
+            target = next((d for d in all_devs if needle in str(d.get("name") or "").lower()), None)
+        if target is None:
+            return f"❓ Aucun appareil trouvé pour « {arg} ».", None
+        updated = devices.update(target["id"], {"paused": pause})
+        stopped = 0
+        if pause and streams is not None:
+            stopped = streams.stop_device(target["id"])
+        if pause:
+            extra = f" ({stopped} lecture(s) coupée(s))" if stopped else ""
+            return (f"⏸ Appareil « {updated['name']} » mis en pause{extra}.",
+                    {"inline_keyboard": [[{"text": f"▶ Reprendre {updated['name'][:18]}", "callback_data": f"resume:{updated['id']}"}]]})
+        return (f"▶️ Appareil « {updated['name']} » réactivé.",
+                {"inline_keyboard": [[{"text": f"⏸ Pause {updated['name'][:18]}", "callback_data": f"pause:{updated['id']}"}]]})
+
+    def build_diag_status(self, api, tunnel_mgr=None, streams=None, epg=None, devices=None,
+                          guard=None, backup_mgr=None) -> str:
+        """Diagnostic rapide (sans consommer de connexion vidéo fournisseur)."""
+        lines = [f"🧪 Diagnostic rapide Xtream M3U Local (v{__version__})"]
+        # Abonnements & catalogues en mémoire
+        if api is not None:
+            try:
+                st_live = api.kind_state("live")
+                st_vod = api.kind_state("vod")
+                st_ser = api.kind_state("series")
+                lines.append(
+                    f"• Catalogues : {len(st_live.items or ())} live · "
+                    f"{len(st_vod.items or ())} films · {len(st_ser.items or ())} séries"
+                )
+            except Exception:
+                pass
+            lines.append(self.build_providers_status(api, streams))
+        # Tunnel & IP
+        if tunnel_mgr is not None:
+            st = tunnel_mgr.status()
+            state = str(st.get("state") or "stopped")
+            host = st.get("hostname") or ""
+            icon = "🟢" if state == "connected" else "🔴"
+            lines.append(f"• Tunnel : {icon} {state}{f' ({host})' if host else ''}")
+        g = guard or access.current_guard()
+        if g is not None:
+            blk = g.blocked()
+            lines.append(f"• IP bloquées : {len(blk)}" if blk else "• IP bloquées : 0")
+        # EPG
+        if epg is not None and hasattr(epg, "status"):
+            try:
+                es = epg.status()
+                if isinstance(es, dict):
+                    ext_n = len(es.get("external") or ())
+                    lines.append(f"• Guide TV (EPG) : {'actif' if es.get('enabled', True) else 'désactivé'} ({ext_n} guide(s) externe(s))")
+            except Exception:
+                pass
+        # Sauvegardes rotatives
+        bm = backup_mgr or backups.current()
+        if bm is not None:
+            snaps = bm.list()
+            lines.append(f"• Sauvegardes locales : {len(snaps)} instantané(s)")
+        return "\n".join(lines)
+
+    def handle_backup_command(self, store=None, devices=None, backup_mgr=None) -> str:
+        """Génère et envoie la sauvegarde JSON portable (playlists + appareils) en pièce jointe Telegram."""
+        if store is None:
+            return "💾 Sauvegarde indisponible (magasin de playlists non connecté)."
+        payload = backups.build_backup_payload(store, devices, reason="telegram")
+        raw = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(payload["exported_at"]))
+        filename = f"xtream-m3u-backup-{stamp}.json"
+        pl_n = len(payload.get("playlists") or ())
+        dev_n = len((payload.get("devices") or {}).get("devices") or ())
+        caption = f"💾 Sauvegarde Xtream M3U Local v{__version__} — {pl_n} playlist(s), {dev_n} appareil(s) (sans mots de passe fournisseur)"
+        bm = backup_mgr or backups.current()
+        if bm is not None:
+            bm.create(store, devices, reason="telegram")
+        self.send_document(filename, raw, caption=caption)
+        return ""
 
     def handle_stop_command(self, arg: str, streams=None, devices=None) -> str:
         """Coupe une lecture active par numéro (#id) ou par nom d'appareil."""
@@ -805,39 +1055,132 @@ class AlertManager:
             return f"⏹ {stopped} lecture(s) coupée(s) pour « {matched_label or token} »."
         return f"❓ Aucune lecture active trouvée pour « {token} »."
 
-    def handle_command(self, text: str, *, api=None, tunnel_mgr=None, streams=None, devices=None) -> str | None:
-        """Traite une commande slash Telegram (/statut, /abos, /historique, /sante, /tunnel, /recap, /stop, /aide)."""
+    def handle_command_rich(self, text: str, *, api=None, tunnel_mgr=None, streams=None, devices=None,
+                            store=None, epg=None, guard=None, backup_mgr=None) -> tuple[str | None, dict | None]:
+        """Traite une commande slash Telegram et retourne ``(texte, reply_markup_ou_None)``."""
         raw = str(text or "").strip()
         if not raw.startswith("/"):
-            return None
+            return None, None
         parts = raw.split(None, 1)
         cmd = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd in ("/statut", "/status", "/live", "/en_cours"):
-            return self.build_live_status(api, tunnel_mgr, streams, devices)
+            active = streams.list() if streams is not None else []
+            return self.build_live_status(api, tunnel_mgr, streams, devices), self._live_status_markup(active)
         if cmd in ("/abos", "/abonnements", "/providers", "/comptes"):
-            return self.build_providers_status(api, streams)
+            return (self.build_providers_status(api, streams),
+                    {"inline_keyboard": [[{"text": "🔄 Actualiser", "callback_data": "abos"},
+                                          {"text": "📡 Statut", "callback_data": "statut"}]]})
         if cmd in ("/historique", "/histo", "/aujourd_hui", "/today"):
-            return self.build_history_status(streams)
+            return self.build_history_status(streams), None
         if cmd in ("/sante", "/health", "/bascules", "/instables"):
             if arg.lower() in ("reset", "effacer", "vider"):
                 if streams is not None and hasattr(streams, "health"):
                     streams.health.reset()
-                    return "✅ Quarantaine des flux réinitialisée : toutes les versions repassent en tête."
-                return "🩺 Suivi santé indisponible."
-            return self.build_health_status(streams, api)
+                    return "✅ Quarantaine des flux réinitialisée : toutes les versions repassent en tête.", None
+                return "🩺 Suivi santé indisponible.", None
+            body = self.build_health_status(streams, api)
+            quarantined = streams.health.snapshot() if streams is not None and hasattr(streams, "health") else {}
+            btns = [{"text": "🔄 Actualiser", "callback_data": "sante"}]
+            if quarantined:
+                btns.insert(0, {"text": "↺ Vider la quarantaine", "callback_data": "sante_reset"})
+            return body, {"inline_keyboard": [btns]}
         if cmd in ("/tunnel", "/acces", "/distant"):
-            return self.build_tunnel_status(tunnel_mgr, devices)
+            g = guard or access.current_guard()
+            body = self.build_tunnel_status(tunnel_mgr, devices, guard=g)
+            btns = [{"text": "🔄 Actualiser", "callback_data": "tunnel"}]
+            if g is not None and g.blocked():
+                btns.insert(0, {"text": "🔓 Débloquer les IP", "callback_data": "unblock_ips"})
+            return body, {"inline_keyboard": [btns]}
+        if cmd in ("/pause",):
+            return self.handle_pause_command(arg, pause=True, devices=devices, streams=streams)
+        if cmd in ("/reprendre", "/resume", "/unpause"):
+            return self.handle_pause_command(arg, pause=False, devices=devices, streams=streams)
+        if cmd in ("/diag", "/diagnostic"):
+            return self.build_diag_status(api, tunnel_mgr, streams, epg, devices, guard, backup_mgr), None
+        if cmd in ("/backup", "/sauvegarde"):
+            msg = self.handle_backup_command(store=store, devices=devices, backup_mgr=backup_mgr)
+            return (msg or None), None
         if cmd in ("/recap", "/weekly", "/semaine"):
-            return self.build_weekly_summary(api, streams)
+            return self.build_weekly_summary(api, streams), None
         if cmd in ("/stop", "/couper"):
-            return self.handle_stop_command(arg, streams, devices)
+            return self.handle_stop_command(arg, streams, devices), None
         if cmd in ("/aide", "/help", "/start"):
-            return self.build_help_text()
-        return "❓ Commande inconnue. Envoie /aide pour la liste des commandes."
+            return self.build_help_text(), None
+        return "❓ Commande inconnue. Envoie /aide pour la liste des commandes.", None
 
-    def _poll_commands(self, api, tunnel_mgr=None, streams=None, devices=None) -> None:
-        """Écoute en long-polling les commandes slash envoyées UNIQUEMENT par le chat_id couplé."""
+    def handle_command(self, text: str, *, api=None, tunnel_mgr=None, streams=None, devices=None,
+                       store=None, epg=None, guard=None, backup_mgr=None) -> str | None:
+        reply, _ = self.handle_command_rich(
+            text, api=api, tunnel_mgr=tunnel_mgr, streams=streams, devices=devices,
+            store=store, epg=epg, guard=guard, backup_mgr=backup_mgr,
+        )
+        return reply
+
+    def handle_callback(self, data: str, *, api=None, tunnel_mgr=None, streams=None, devices=None,
+                        guard=None) -> tuple[str, str | None, dict | None]:
+        """Traite un clic sur un bouton inline. Retourne ``(toast, nouveau_texte_ou_None, nouveau_markup)``."""
+        cb = str(data or "").strip()
+        if cb == "statut":
+            active = streams.list() if streams is not None else []
+            return "Actualisé", self.build_live_status(api, tunnel_mgr, streams, devices), self._live_status_markup(active)
+        if cb == "abos":
+            return ("Actualisé", self.build_providers_status(api, streams),
+                    {"inline_keyboard": [[{"text": "🔄 Actualiser", "callback_data": "abos"},
+                                          {"text": "📡 Statut", "callback_data": "statut"}]]})
+        if cb == "sante":
+            quarantined = streams.health.snapshot() if streams is not None and hasattr(streams, "health") else {}
+            btns = [{"text": "🔄 Actualiser", "callback_data": "sante"}]
+            if quarantined:
+                btns.insert(0, {"text": "↺ Vider la quarantaine", "callback_data": "sante_reset"})
+            return "Actualisé", self.build_health_status(streams, api), {"inline_keyboard": [btns]}
+        if cb == "sante_reset":
+            if streams is not None and hasattr(streams, "health"):
+                streams.health.reset()
+            return ("Quarantaine réinitialisée", self.build_health_status(streams, api),
+                    {"inline_keyboard": [[{"text": "🔄 Actualiser", "callback_data": "sante"}]]})
+        if cb == "tunnel":
+            g = guard or access.current_guard()
+            btns = [{"text": "🔄 Actualiser", "callback_data": "tunnel"}]
+            if g is not None and g.blocked():
+                btns.insert(0, {"text": "🔓 Débloquer les IP", "callback_data": "unblock_ips"})
+            return "Actualisé", self.build_tunnel_status(tunnel_mgr, devices, guard=g), {"inline_keyboard": [btns]}
+        if cb == "unblock_ips":
+            g = guard or access.current_guard()
+            n = g.unblock(None) if g is not None else 0
+            return (f"{n} IP débloquée(s)", self.build_tunnel_status(tunnel_mgr, devices, guard=g),
+                    {"inline_keyboard": [[{"text": "🔄 Actualiser", "callback_data": "tunnel"}]]})
+        if cb.startswith("stop:"):
+            sid = cb.split(":", 1)[1].strip()
+            toast_txt = self.handle_stop_command(sid, streams, devices)
+            active = streams.list() if streams is not None else []
+            return toast_txt, self.build_live_status(api, tunnel_mgr, streams, devices), self._live_status_markup(active)
+        if cb.startswith("pause:"):
+            dev_id = cb.split(":", 1)[1].strip()
+            msg, markup = self.handle_pause_command(dev_id, pause=True, devices=devices, streams=streams)
+            return msg, msg, markup
+        if cb.startswith("resume:"):
+            dev_id = cb.split(":", 1)[1].strip()
+            msg, markup = self.handle_pause_command(dev_id, pause=False, devices=devices, streams=streams)
+            return msg, msg, markup
+        return "Action inconnue", None, None
+
+    def enforce_schedules(self, devices=None, streams=None) -> int:
+        """Coupe doucement les lectures des appareils venant de sortir de leur plage horaire autorisée."""
+        if devices is None or streams is None:
+            return 0
+        stopped = 0
+        try:
+            for d in devices.list():
+                if devices_mod.is_schedule_blocked(d):
+                    stopped += streams.stop_device(str(d.get("id") or ""))
+        except Exception:
+            pass
+        return stopped
+
+    def _poll_commands(self, api, tunnel_mgr=None, streams=None, devices=None,
+                       store=None, epg=None, guard=None, backup_mgr=None) -> None:
+        """Écoute en long-polling les commandes et boutons envoyés UNIQUEMENT par le chat_id couplé."""
         active_token = ""
         offset: int | None = None
         commands_registered = False
@@ -883,17 +1226,38 @@ class AlertManager:
                 uid = int(upd.get("update_id") or 0)
                 if uid >= offset:
                     offset = uid + 1
+                with self._lock:
+                    expected_cid = self._state.get("chat_id") or ""
+                cb = upd.get("callback_query")
+                if isinstance(cb, dict):
+                    cb_msg = cb.get("message") or {}
+                    cb_cid = str((cb_msg.get("chat") or {}).get("id") or "")
+                    if not cb_cid or cb_cid != expected_cid:
+                        continue
+                    try:
+                        toast_txt, new_text, new_markup = self.handle_callback(
+                            str(cb.get("data") or ""), api=api, tunnel_mgr=tunnel_mgr,
+                            streams=streams, devices=devices, guard=guard,
+                        )
+                        self.answer_callback(str(cb.get("id") or ""), toast_txt)
+                        mid = cb_msg.get("message_id")
+                        if new_text and mid:
+                            self.edit_message(int(mid), new_text, reply_markup=new_markup)
+                    except Exception as exc:
+                        LOG.debug("Erreur bouton Telegram : %s", exc)
+                    continue
                 msg = upd.get("message") or {}
                 msg_cid = str((msg.get("chat") or {}).get("id") or "")
                 text = str(msg.get("text") or "").strip()
-                with self._lock:
-                    expected_cid = self._state.get("chat_id") or ""
                 if not msg_cid or msg_cid != expected_cid or not text.startswith("/"):
                     continue
                 try:
-                    reply = self.handle_command(text, api=api, tunnel_mgr=tunnel_mgr, streams=streams, devices=devices)
+                    reply, markup = self.handle_command_rich(
+                        text, api=api, tunnel_mgr=tunnel_mgr, streams=streams, devices=devices,
+                        store=store, epg=epg, guard=guard, backup_mgr=backup_mgr,
+                    )
                     if reply:
-                        self.send_message(reply)
+                        self.send_message(reply, reply_markup=markup)
                 except AlertError as exc:
                     LOG.warning("Réponse commande Telegram non envoyée : %s", exc)
                 except Exception as exc:
@@ -902,17 +1266,26 @@ class AlertManager:
                 self._stop.wait(min(self._poll_interval, 0.2))
 
     def start_watchdog(self, api, tunnel_mgr=None, streams=None, devices=None, *,
+                       store=None, epg=None, guard=None, backup_mgr=None,
                        initial_delay: float = 120, start_commands: bool = True) -> None:
         def _loop() -> None:
             if self._stop.wait(initial_delay):
                 return
+            last_tunnel = 0.0
             while not self._stop.is_set():
                 try:
-                    if time.monotonic() - self._last_expiry_check >= EXPIRY_CHECK_EVERY:
-                        self._last_expiry_check = time.monotonic()
+                    now_m = time.monotonic()
+                    self.enforce_schedules(devices, streams)
+                    if now_m - last_tunnel >= TUNNEL_CHECK_EVERY:
+                        last_tunnel = now_m
+                        self.check_tunnel(tunnel_mgr)
+                        self.check_weekly(api, streams)
+                        bm = backup_mgr or backups.current()
+                        if bm is not None and store is not None:
+                            bm.create(store, devices, reason="daily", min_interval=23 * 3600)
+                    if now_m - self._last_expiry_check >= EXPIRY_CHECK_EVERY:
+                        self._last_expiry_check = now_m
                         self.check_expiries(api)
-                    self.check_tunnel(tunnel_mgr)
-                    self.check_weekly(api, streams)
                 except Exception as exc:  # ne doit jamais interrompre le serveur
                     LOG.debug("Surveillance alertes ignorée : %s", exc)
                 self._stop.wait(WATCHDOG_INTERVAL)
@@ -925,7 +1298,7 @@ class AlertManager:
             if not already:
                 threading.Thread(
                     target=self._poll_commands,
-                    args=(api, tunnel_mgr, streams, devices),
+                    args=(api, tunnel_mgr, streams, devices, store, epg, guard, backup_mgr),
                     name="telegram-commands",
                     daemon=True,
                 ).start()

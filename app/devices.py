@@ -33,10 +33,42 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,59}$")
 PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # sans caractères ambigus (saisie à la télécommande)
 MAX_DEVICES = 50
 PRIORITIES = ("high", "normal", "low")
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 class InvalidDevice(ValueError):
     pass
+
+
+def _to_minutes(hhmm: str) -> int | None:
+    m = TIME_RE.fullmatch(str(hhmm or "").strip())
+    return (int(m.group(1)) * 60 + int(m.group(2))) if m else None
+
+
+def in_schedule(start: str, end: str, *, now: time.struct_time | None = None) -> bool:
+    """Vrai si l'heure courante est dans la plage autorisée ``[start, end[`` (vide = 24 h/24).
+
+    Gère aussi les plages à cheval sur minuit (ex. ``20:00`` → ``02:00``).
+    """
+    s, e = _to_minutes(start), _to_minutes(end)
+    if s is None or e is None or s == e:
+        return True
+    lt = now or time.localtime()
+    cur = lt.tm_hour * 60 + lt.tm_min
+    return (s <= cur < e) if s < e else (cur >= s or cur < e)
+
+
+def is_schedule_blocked(device: dict | None, *, now: time.struct_time | None = None) -> bool:
+    if not device:
+        return False
+    return not in_schedule(str(device.get("schedule_start") or ""), str(device.get("schedule_end") or ""), now=now)
+
+
+def is_blocked(device: dict | None, *, now: time.struct_time | None = None) -> bool:
+    """Vrai si l'appareil est mis en pause manuellement ou hors de sa plage horaire autorisée."""
+    if not device:
+        return False
+    return bool(device.get("paused")) or is_schedule_blocked(device, now=now)
 
 
 def new_password(length: int = 10) -> str:
@@ -74,7 +106,8 @@ class DeviceStore:
             except (OSError, ValueError):
                 raise RuntimeError("devices.json illisible") from None
             data = {"require_token": bool(data.get("require_token")),
-                    "devices": [{"profile": "", "paused": False, **d} for d in data["devices"]
+                    "devices": [{"profile": "", "paused": False, "schedule_start": "", "schedule_end": "", **d}
+                                for d in data["devices"]
                                 if isinstance(d, dict) and d.get("password")]}
             self._cache = (mtime, data)
             return data
@@ -203,9 +236,20 @@ class DeviceStore:
             return text
         raise InvalidDevice("Espace (profil) d'appareil invalide")
 
+    @staticmethod
+    def _check_time(value: object) -> str:
+        if value in (None, ""):
+            return ""
+        text = str(value).strip()
+        if not text:
+            return ""
+        if TIME_RE.fullmatch(text):
+            return text
+        raise InvalidDevice("Horaire invalide : format HH:MM attendu (ex. 08:00)")
+
     def create(self, name: object, playlist: object = "", username: object = None,
                priority: object = "normal", ip: object = "", links: object = "lan",
-               profile: object = "") -> dict:
+               profile: object = "", schedule_start: object = "", schedule_end: object = "") -> dict:
         with self._lock:
             data = self._load()
             devices = data["devices"]
@@ -224,7 +268,10 @@ class DeviceStore:
                       "password": new_password(), "playlist": self._check_playlist(playlist),
                       "priority": self._check_priority(priority), "ip": self._check_ip(ip),
                       "links": self._check_links(links), "profile": self._check_profile(profile),
-                      "paused": False, "created_at": int(time.time())}
+                      "paused": False,
+                      "schedule_start": self._check_time(schedule_start),
+                      "schedule_end": self._check_time(schedule_end),
+                      "created_at": int(time.time())}
             self._write({"require_token": data["require_token"], "devices": devices + [device]})
             return dict(device)
 
@@ -249,6 +296,10 @@ class DeviceStore:
                 device["profile"] = self._check_profile(payload["profile"])
             if "paused" in payload:
                 device["paused"] = bool(payload["paused"])
+            if "schedule_start" in payload:
+                device["schedule_start"] = self._check_time(payload["schedule_start"])
+            if "schedule_end" in payload:
+                device["schedule_end"] = self._check_time(payload["schedule_end"])
             if payload.get("regenerate"):
                 device["password"] = new_password()
             self._write({"require_token": data["require_token"], "devices": devices})
@@ -302,6 +353,8 @@ class DeviceStore:
                 created = int(time.time())
             prof = raw.get("profile")
             clean_prof = str(prof).strip() if prof is not None else ""
+            s_start = str(raw.get("schedule_start") or "").strip()
+            s_end = str(raw.get("schedule_end") or "").strip()
             devices.append({"id": device_id, "name": name,
                             "username": username, "password": password,
                             "playlist": self._check_playlist(raw.get("playlist")),
@@ -310,6 +363,8 @@ class DeviceStore:
                             "links": self._safe_links(raw.get("links")),
                             "profile": clean_prof if clean_prof.isdigit() and 1 <= int(clean_prof) <= 9 else "",
                             "paused": bool(raw.get("paused", False)),
+                            "schedule_start": s_start if TIME_RE.fullmatch(s_start) else "",
+                            "schedule_end": s_end if TIME_RE.fullmatch(s_end) else "",
                             "created_at": created})
         if dry_run:
             return

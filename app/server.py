@@ -27,10 +27,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from . import __version__, access, alerts, hdhr, logos, provider_store, settings, tunnel
+from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
 from .httputil import accepts_gzip, encode_body, etag_matches, etag_of, gzip_stream
 from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, select_items
-from .devices import DeviceStore
+from .devices import DeviceStore, is_blocked as device_is_blocked
 from .providers import UnknownProvider
 from .hls import MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, rewrite_manifest, segment_ext
 from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager
@@ -492,6 +492,7 @@ class _KindState:
         self.updated_at: float | None = None
         self.last_error: str | None = None
         self.loaded_at = 0.0             # time.monotonic() du dernier chargement réussi
+        self.load_seq = 0                # compteur monotone de chargements réussis (évite les collisions d'horloge)
         self.lock = threading.Lock()      # protège l'échange des données (rapide)
         self.load_lock = threading.Lock()  # un seul chargement à la fois pour ce type
 
@@ -641,12 +642,12 @@ class XtreamAPI:
         if st.items is not None and not refresh:
             if now < st.expires_at:
                 return st.items, st.categories
-            if self.config.cache_seconds > 0:
+            if settings.effective_cache_seconds(self.config) > 0:
                 self._refresh_in_background(kind)
                 return st.items, st.categories
-        asked = time.monotonic()
+        seq_before = st.load_seq
         with st.load_lock:
-            if st.items is not None and st.loaded_at >= asked:
+            if st.items is not None and st.load_seq != seq_before:
                 return st.items, st.categories  # chargé par une autre requête pendant l'attente
             if st.items is None and not refresh and time.monotonic() < st.retry_at:
                 raise UpstreamError(st.last_error or "API Xtream indisponible")
@@ -718,7 +719,7 @@ class XtreamAPI:
             LOG.warning("Using stale %s catalog because upstream refresh failed", kind)
             return
         self._apply(kind, streams, categories_raw, categories_error, updated_at=time.time())
-        st.expires_at = time.monotonic() + self.config.cache_seconds
+        st.expires_at = time.monotonic() + settings.effective_cache_seconds(self.config)
         threading.Thread(target=self._save, args=(kind, streams, categories_raw, categories_error),
                          name=f"save-{kind}", daemon=True).start()
 
@@ -761,6 +762,7 @@ class XtreamAPI:
             st.updated_at = updated_at
             st.last_error = None
             st.loaded_at = time.monotonic()
+            st.load_seq += 1
         LOG.info("Catalogue %s chargé : %d %s, %d catégories", kind, len(items), label, len(categories))
 
     # ------------------------------------------------------- copie sur disque
@@ -806,9 +808,10 @@ class XtreamAPI:
             self._apply(kind, streams, categories, data.get("categories_error"),
                         updated_at=saved_at or time.time())
             remaining = 0.0
-            if saved_at > 0 and self.config.cache_seconds > 0:
+            ttl = settings.effective_cache_seconds(self.config)
+            if saved_at > 0 and ttl > 0:
                 age = max(0.0, time.time() - saved_at)
-                remaining = max(0.0, float(self.config.cache_seconds) - age)
+                remaining = max(0.0, float(ttl) - age)
             st.expires_at = (time.monotonic() + remaining) if remaining > 0 else 0.0
             if remaining > 0:
                 LOG.info("Catalogue %s repris de la copie disque (valide encore %d min)",
@@ -1431,7 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_busy(wait)
             return None
         client, device = self._viewer_identity()
-        if device.get("paused"):
+        if device_is_blocked(device):
             if not silent:
                 self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=False)
             return None
@@ -1614,7 +1617,7 @@ class Handler(BaseHTTPRequestHandler):
         index = ids.index(remembered["sid"]) if remembered else 0
 
         client, device = self._viewer_identity()
-        if device.get("paused"):
+        if device_is_blocked(device):
             self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=False)
             return
         caller = self._caller_profile(ids[0], primary_id=ids[0], device=device)
@@ -1966,7 +1969,7 @@ class Handler(BaseHTTPRequestHandler):
         if device is None:
             note_refused_login(self.client_ip or self.client_address[0], username)
             return self._error(403, "Identifiants d'appareil invalides", head_only=head_only)
-        if device.get("paused"):
+        if device_is_blocked(device):
             return self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=head_only)
         self.request_token = device["password"]
         item_id = self.emulator.internal(item_id, device)   # identifiant court (ou copie) des lecteurs Xtream
@@ -1995,7 +1998,7 @@ class Handler(BaseHTTPRequestHandler):
         device = self.device_from(username, password)
         if device is None:
             return self._error(403, "Identifiants d'appareil invalides", head_only=head_only)
-        if device.get("paused"):
+        if device_is_blocked(device):
             return self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=head_only)
         if not START_RE.fullmatch(start) or not minutes.isdigit() or not 1 <= int(minutes) <= 24 * 60:
             return self._error(400, "Période de replay invalide", head_only=head_only)
@@ -2355,8 +2358,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
-            if device is not None and device.get("paused"):
-                return self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=head_only)
+            if device is not None and device_is_blocked(device):
+                return self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
             if not self.device_allows("live", match.group(1)):
                 return self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
             if device is not None:
@@ -2580,11 +2583,13 @@ def make_server(config: Config, *, host: str = "0.0.0.0", port: int | None = Non
     if getattr(epg, "api_cache", None) is not None:
         epg.api_cache.defer = streams.start_delay  # priorité au flux vidéo qui démarre
     hub = LiveHub(streams) if config.share_streams else None
+    guard = access.FailureGuard()
+    access.install_guard(guard)
     handler = type("ConfiguredHandler", (Handler,),
                    {"api": api, "config": config, "store": store, "epg": epg, "series": series,
                     "streams": streams, "hub": hub, "hls": hls or HlsRegistry(), "devices": devices,
                     "emulator": emulator, "failover_memory": {}, "provider_busy": {},
-                    "guard": access.FailureGuard()})
+                    "guard": guard})
     server = ThreadingHTTPServer((host, config.port if port is None else port), handler)
     server.daemon_threads = True
     return server
@@ -2639,6 +2644,7 @@ def main() -> None:
     providers = provider_store.ProviderStore(config.data_dir)
     provider_store.install(providers)
     settings.install(settings.Settings(config.data_dir, default_epg_sources=tuple(DEFAULT_EPG_GUIDES)))
+    backups.install(backups.BackupManager(config.data_dir))
     # Tunnel Cloudflare de l'interface (Système → Accès à distance) : redémarré s'il était activé.
     tunnel.install(tunnel.Tunnel(config.data_dir, config.port))
     tunnel.current().start()
@@ -2666,9 +2672,12 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
     # Mises à jour lourdes (films, séries, épisodes) la nuit (NIGHTLY_REFRESH).
     from . import nightly
-    nightly.start(api, series, store, config)
+    nightly.start(api, series, store, config, streams=streams, alerts_mgr=alerts.current())
     if alerts.current() is not None:
-        alerts.current().start_watchdog(api, tunnel.current(), streams, devices=devices)
+        alerts.current().start_watchdog(
+            api, tunnel.current(), streams, devices=devices, store=store, epg=epg,
+            guard=access.current_guard(), backup_mgr=backups.current(),
+        )
     # Préchargement du catalogue pour que la première ouverture soit rapide.
     threading.Thread(target=_warmup, args=(api,), daemon=True).start()
     try:
