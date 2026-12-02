@@ -84,7 +84,7 @@ class Settings:
                 stamp = self.path.stat().st_mtime
             except OSError:
                 return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "public_hosts": [],
-                        "epg_sources": list(self._default_epg_sources)}
+                        "epg_sources": list(self._default_epg_sources), "cache_hours": 0, "nightly_probe": False}
             if self._cache and self._cache[0] == stamp:
                 return {**self._cache[1], "mixable": list(self._cache[1]["mixable"]),
                         "aux_providers": list(self._cache[1]["aux_providers"]),
@@ -105,6 +105,12 @@ class Settings:
             # Réservations de connexions (Option B garantie souple) par abonnement multi-connexions.
             values["reservations"] = _reservations(data.get("reservations"))
             values["public_hosts"] = _hosts(data.get("public_hosts"))
+            try:
+                ch = int(data.get("cache_hours") or 0)
+            except (TypeError, ValueError):
+                ch = 0
+            values["cache_hours"] = max(0, min(168, ch))
+            values["nightly_probe"] = bool(data.get("nightly_probe", False))
             sources = _urls(data.get("epg_sources"))
             if self._default_epg_sources and not data.get("epg_sources_initialized"):
                 sources = _urls([url for url in sources if url != RETIRED_EPG_SOURCE] + list(self._default_epg_sources))
@@ -124,6 +130,13 @@ class Settings:
             values["public_hosts"] = _hosts(changes["public_hosts"])
         if "epg_sources" in changes:
             values["epg_sources"] = _urls(changes["epg_sources"])
+        if "cache_hours" in changes:
+            try:
+                values["cache_hours"] = max(0, min(168, int(changes["cache_hours"] or 0)))
+            except (TypeError, ValueError):
+                values["cache_hours"] = 0
+        if "nightly_probe" in changes:
+            values["nightly_probe"] = bool(changes["nightly_probe"])
         with self._lock:
             had_init = False
             try:
@@ -249,3 +262,21 @@ def local_networks(config) -> tuple:
     if _SETTINGS is not None and _SETTINGS.get().get("tailscale_local"):
         extra += TAILSCALE
     return extra
+
+
+def cache_hours() -> int:
+    """Durée de cache choisie dans l'interface (en heures, 0 = valeur ``CACHE_SECONDS`` du conteneur)."""
+    return int(_SETTINGS.get().get("cache_hours") or 0) if _SETTINGS is not None else 0
+
+
+def effective_cache_seconds(config) -> int:
+    """Durée effective de validité des catalogues en secondes (réglage interface prioritaire si > 0)."""
+    hours = cache_hours()
+    if hours > 0:
+        return hours * 3600
+    return int(getattr(config, "cache_seconds", 1800) or 0)
+
+
+def nightly_probe() -> bool:
+    """Active la vérification nocturne douce des chaînes des groupes perso (désactivée par défaut)."""
+    return bool(_SETTINGS.get().get("nightly_probe")) if _SETTINGS is not None else False

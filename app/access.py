@@ -121,6 +121,31 @@ class FailureGuard:
         with self._lock:
             return [{"ip": ip, "seconds": int(until - now) + 1} for ip, until in self._blocked.items() if until > now]
 
+    def unblock(self, ip: str | None = None) -> int:
+        """Débloque une adresse IP précise, ou toutes les IP bannies si ``ip`` vaut ``None``."""
+        with self._lock:
+            if ip is None:
+                count = len(self._blocked)
+                self._blocked.clear()
+                self._failures.clear()
+                return count
+            clean = str(ip or "").strip()
+            removed = 1 if self._blocked.pop(clean, None) is not None else 0
+            self._failures.pop(clean, None)
+            return removed
+
+
+_GUARD: FailureGuard | None = None
+
+
+def install_guard(guard: FailureGuard | None) -> None:
+    global _GUARD
+    _GUARD = guard
+
+
+def current_guard() -> FailureGuard | None:
+    return _GUARD
+
 
 # ------------------------------------------------------------------ noms d'hôte
 # Protection contre le « DNS rebinding » : un site web piégé, ouvert sur un ordinateur de la maison, fait

@@ -52,10 +52,161 @@ def playlists_series_ids(api, store) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-def run_once(api, series, store, config) -> dict:
+AUDIT_MAX_CHANNELS = 60
+AUDIT_DELAY = 1.5
+_AUDIT_LOCK = threading.Lock()
+
+
+def audit_path(data_dir: str) -> Path:
+    return Path(data_dir) / "channel-audit.json"
+
+
+def read_audit(data_dir: str) -> dict | None:
+    try:
+        data = json.loads(audit_path(data_dir).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _probe_stream(url: str, *, timeout: float = 6.0) -> tuple[bool, str]:
+    """Vérifie brièvement qu'un flux répond (statut 200 et au moins un octet) puis ferme aussitôt."""
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; xtream-m3u-local)"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:  # noqa: S310 (URL fournisseur configurée)
+            chunk = resp.read(512)
+            if not chunk:
+                return False, "flux vide"
+            return True, f"HTTP {resp.status}"
+    except HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except (URLError, TimeoutError, OSError):
+        return False, "injoignable"
+
+
+def run_channel_audit(api, store, streams, config, *, max_channels: int = AUDIT_MAX_CHANNELS,
+                      delay: float = AUDIT_DELAY, sleep=time.sleep, alerts_mgr=None,
+                      probe_fn=_probe_stream, force: bool = False) -> dict:
+    """Audit doux des chaînes de tes groupes personnalisés : 1 flux à la fois, arrêt dès qu'une TV regarde."""
+    from .builder import CUSTOM_PREFIX, select_items
+    from .server import last_429
+
+    if not _AUDIT_LOCK.acquire(blocking=False):
+        return read_audit(config.data_dir) or {"running": True, "tested": 0, "ok": 0, "dead": []}
+    try:
+        started = int(time.time())
+        if not force and last_429(api) and time.time() - last_429(api) < 3600:
+            return {"checked_at": started, "tested": 0, "ok": 0, "dead": [], "stopped_reason": "pause 429 récente"}
+        if streams is not None and streams.busy() > 0:
+            return {"checked_at": started, "tested": 0, "ok": 0, "dead": [], "stopped_reason": "lecture en cours"}
+        candidates: list[dict] = []
+        seen_ids: set[str] = set()
+        try:
+            playlists = store.list() if store is not None else []
+        except RuntimeError:
+            playlists = []
+        for saved in playlists:
+            if not saved.get("custom_groups"):
+                continue
+            try:
+                entries, groups = select_items(api, saved, "live")
+            except Exception:
+                continue
+            for item, gkey in entries:
+                if not str(gkey).startswith(CUSTOM_PREFIX):
+                    continue
+                sid = str(item.get("stream_id") or "")
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                candidates.append({
+                    "stream_id": sid,
+                    "name": item.get("name") or f"Flux {sid}",
+                    "group": groups.get(gkey, ""),
+                    "playlist": saved.get("slug") or "",
+                    "alternates": [str(a) for a in (item.get("alternates") or [])[:2]],
+                })
+                if len(candidates) >= max_channels:
+                    break
+            if len(candidates) >= max_channels:
+                break
+
+        tested, ok_count = 0, 0
+        dead: list[dict] = []
+        stopped_reason = ""
+        lookup = getattr(api, "lookup", None)
+        for idx, cand in enumerate(candidates):
+            if streams is not None and streams.busy() > 0:
+                stopped_reason = "interrompu : une lecture vient de démarrer"
+                break
+            if not force and last_429(api) and time.time() - last_429(api) < 3600:
+                stopped_reason = "interrompu : limite fournisseur (429)"
+                break
+            sid = cand["stream_id"]
+            try:
+                url = api.direct_stream(sid)
+            except Exception:
+                continue
+            ok, detail = probe_fn(url)
+            tested += 1
+            if ok:
+                ok_count += 1
+            else:
+                entry = {
+                    "stream_id": sid, "name": cand["name"], "group": cand["group"],
+                    "playlist": cand["playlist"], "status": detail,
+                    "backup_id": "", "backup_name": "",
+                }
+                for alt_id in cand["alternates"]:
+                    if streams is not None and streams.busy() > 0:
+                        break
+                    try:
+                        alt_ok, _ = probe_fn(api.direct_stream(alt_id))
+                    except Exception:
+                        alt_ok = False
+                    if alt_ok:
+                        alt_item = lookup("live", alt_id) if lookup is not None else None
+                        entry["backup_id"] = alt_id
+                        entry["backup_name"] = (alt_item.get("name") if isinstance(alt_item, dict) else "") or f"Version #{alt_id}"
+                        break
+                dead.append(entry)
+            if idx + 1 < len(candidates) and delay > 0:
+                sleep(delay)
+
+        report = {
+            "checked_at": started, "tested": tested, "ok": ok_count,
+            "dead": dead, "stopped_reason": stopped_reason,
+        }
+        try:
+            dest = audit_path(config.data_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".tmp")
+            tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, dest)
+        except OSError:
+            pass
+        if dead and alerts_mgr is not None:
+            sample = ", ".join(d["name"] for d in dead[:5])
+            extra = f" (+{len(dead) - 5})" if len(dead) > 5 else ""
+            alerts_mgr.notify(
+                "unstable", f"audit:{time.strftime('%Y-%m-%d')}",
+                f"🩺 Contrôle des chaînes : {len(dead)}/{tested} chaîne(s) principale(s) indisponible(s) ({sample}{extra}).",
+                cooldown=20 * 3600,
+            )
+        LOG.info("Contrôle des chaînes : %d/%d OK, %d indisponible(s)%s",
+                 ok_count, tested, len(dead), f" ({stopped_reason})" if stopped_reason else "")
+        return report
+    finally:
+        _AUDIT_LOCK.release()
+
+
+def run_once(api, series, store, config, *, streams=None, alerts_mgr=None) -> dict:
     """Une passe de mise à jour (appelée la nuit). Retourne un petit bilan pour le journal."""
+    from . import settings
     from .server import UpstreamError, last_429
-    done = {"catalogs": [], "series": 0}
+    done: dict = {"catalogs": [], "series": 0}
     if last_429(api) and time.time() - last_429(api) < 3600:
         LOG.info("Mise à jour de nuit reportée : le fournisseur a limité les requêtes il y a moins d'une heure")
         return done
@@ -72,6 +223,8 @@ def run_once(api, series, store, config) -> dict:
     if series is not None:
         done["series"] = refresh_series(api, series, playlists_series_ids(api, store), config,
                                         known_path=Path(config.data_dir) / "cache" / "series_known.json")
+    if settings.nightly_probe():
+        done["audit"] = run_channel_audit(api, store, streams, config, alerts_mgr=alerts_mgr)
     return done
 
 
@@ -145,7 +298,7 @@ def refresh_series(api, series, ids: list[str], config, *, interval: float | Non
     return done
 
 
-def start(api, series, store, config) -> threading.Thread | None:
+def start(api, series, store, config, *, streams=None, alerts_mgr=None) -> threading.Thread | None:
     """Tâche de fond : une passe par nuit, pendant la fenêtre ``NIGHTLY_REFRESH``."""
     if not config.nightly_refresh:
         return None
@@ -159,7 +312,7 @@ def start(api, series, store, config) -> threading.Thread | None:
             if today != last_day and in_nightly_window(config):
                 last_day = today
                 try:
-                    run_once(api, series, store, config)
+                    run_once(api, series, store, config, streams=streams, alerts_mgr=alerts_mgr)
                 except Exception:  # la tâche de nuit ne doit jamais s'arrêter
                     LOG.exception("Mise à jour de nuit interrompue")
 

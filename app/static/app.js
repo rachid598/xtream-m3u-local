@@ -2640,7 +2640,7 @@
         h('span', { class: 'history-chip-sub', text: p.top_label ? `Top : ${p.top_label}` : 'Zapping (< 20 s)' })),
       h('span', { class: 'history-chip-stats' },
         h('strong', { text: formatDuration(p.seconds) }),
-        h('span', { text: `${plural(p.sessions, 'lecture', 'lectures')}${p.switches ? ` · ${plural(p.switches, 'bascule', 'bascules')}` : ''}` })));
+        h('span', { text: `${plural(p.sessions, 'lecture', 'lectures')}${typeof p.stability_pct === 'number' ? ` · ${p.stability_pct} % stable` : ''}${p.switches ? ` · ${plural(p.switches, 'bascule', 'bascules')}` : ''}` })));
     }));
 
     $('history-by-device').replaceChildren(...devs.map((d) => {
@@ -3010,13 +3010,16 @@
     });
     const seen = d.last_seen ? `vu le ${new Date(d.last_seen * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}` : 'jamais utilisé depuis le démarrage';
     const prioLabel = d.priority === 'high' ? 'priorité haute' : d.priority === 'low' ? 'priorité basse' : 'priorité normale';
-    const advSummary = `⚙️ Réglages (${prioLabel} · ${external ? 'externe' : 'réseau local'}${d.ip ? ` · IP ${d.ip}` : ''})`;
+    const schedLabel = d.schedule_start && d.schedule_end ? ` · ${d.schedule_start}–${d.schedule_end}` : '';
+    const advSummary = `⚙️ Réglages (${prioLabel} · ${external ? 'externe' : 'réseau local'}${d.ip ? ` · IP ${d.ip}` : ''}${schedLabel})`;
     const paused = Boolean(d.paused);
-    return h('section', { class: `card device-card${paused ? ' is-paused' : ''}` },
+    const schedBlocked = !paused && Boolean(d.schedule_blocked);
+    return h('section', { class: `card device-card${paused || schedBlocked ? ' is-paused' : ''}` },
       h('div', { class: 'card-head' },
         h('div', null,
           h('h3', { class: 'dev-title' }, h('span', { text: d.name }),
             paused ? h('span', { class: 'badge warn', text: '⏸ En pause' }) : null,
+            schedBlocked ? h('span', { class: 'badge warn', text: `🌙 Hors horaire (${d.schedule_start}–${d.schedule_end})` }) : null,
             h('span', { class: 'pill ok dev-live', id: `dev-live-${d.id}`, hidden: true },
               h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { class: 'dev-live-text' }))),
           h('p', { class: 'muted small', text: `Identifiant ${d.username} · ${seen}` })),
@@ -3053,7 +3056,8 @@
           h('div', { class: 'device-settings' },
             h('div', { class: 'field' }, h('label', { text: 'Priorité (limite de connexions)' }), prioritySelect(d)),
             h('div', { class: 'field' }, h('label', { text: 'Adresse IP de la TV (facultatif)' }), ipInput(d)),
-            h('div', { class: 'field' }, h('label', { text: 'Réseau / liens' }), linksSelect(d))))),
+            h('div', { class: 'field' }, h('label', { text: 'Réseau / liens' }), linksSelect(d)),
+            h('div', { class: 'field' }, h('label', { text: 'Plage horaire autorisée (vide = 24h/24)' }), scheduleInputs(d))))),
       external && !externalBase() ? h('p', { class: 'hint warn-text', text: 'Aucune adresse publique : active le tunnel Cloudflare ou ajoute ton adresse de reverse proxy (Réglages → Accès & Guides). Liens du réseau local affichés en attendant.' }) : null,
       h('div', { class: 'device-grid' },
         h('div', { class: 'device-mode' },
@@ -3105,6 +3109,25 @@
       catch (error) { toast(error.message, 'error'); input.value = d.ip || ''; }
     });
     return input;
+  }
+
+  function scheduleInputs(d) {
+    const start = h('input', { type: 'time', value: d.schedule_start || '', 'aria-label': `Début horaire de ${d.name}` });
+    const end = h('input', { type: 'time', value: d.schedule_end || '', 'aria-label': `Fin horaire de ${d.name}` });
+    const save = async () => {
+      try {
+        await request(`/api/devices/${d.id}`, 'PUT', { schedule_start: start.value, schedule_end: end.value });
+        toast(start.value && end.value ? `Plage horaire ${start.value}–${end.value} enregistrée` : 'Accès 24h/24 rétabli');
+        loadDevices();
+        loadStreams();
+      } catch (error) { toast(error.message, 'error'); loadDevices(); }
+    };
+    start.addEventListener('change', save);
+    end.addEventListener('change', save);
+    const clearBtn = d.schedule_start || d.schedule_end
+      ? h('button', { type: 'button', class: 'btn small ghost', text: '24h/24', onclick: () => { start.value = ''; end.value = ''; save(); } })
+      : null;
+    return h('div', { class: 'btn-row' }, start, h('span', { class: 'muted small', text: '→' }), end, clearBtn);
   }
 
   async function loadDevices({ quiet = false } = {}) {
@@ -3244,6 +3267,9 @@
         ? s.devices.join(', ')
         : (s.device ? `${s.device}${s.priority === 'high' ? ' (prioritaire)' : s.priority === 'low' ? ' (priorité basse)' : ''}` : `appareil ${s.client}`);
       const isBackup = s.consumer_profile && String(s.consumer_profile) !== String(s.provider);
+      const rateTxt = s.bitrate_bps >= 1024 * 1024
+        ? ` · ${(s.bitrate_bps / (1024 * 1024)).toFixed(1).replace('.', ',')} Mo/s`
+        : (s.bitrate_bps >= 1024 ? ` · ${Math.round(s.bitrate_bps / 1024)} Ko/s` : '');
       list.append(h('li', { class: 'stream-item' },
         h('span', { class: 'dot live-dot' }),
         h('span', { class: 'grow' },
@@ -3251,7 +3277,7 @@
             h('span', { text: s.label || s.item_id }),
             s.viewers > 1 ? h('span', { class: 'badge ok', text: `🔗 Partagé (${s.viewers} écrans · 1 connexion)` }) : null,
             isBackup ? h('span', { class: 'badge', text: `🛡️ Secours (${sourceName(s.consumer_profile)})` }) : null),
-          h('span', { class: 's-meta', text: `${KIND_LABEL[s.kind] || s.kind} · ${devicesLabel} · depuis ${formatDuration(s.seconds)} · ${formatBytes(s.bytes)}${s.switches ? ` · ${plural(s.switches, 'bascule', 'bascules')}` : ''}${hasMultipleSources() ? ` · ${sourceName(s.provider)}` : ''}` })),
+          h('span', { class: 's-meta', text: `${KIND_LABEL[s.kind] || s.kind} · ${devicesLabel} · depuis ${formatDuration(s.seconds)}${rateTxt} · ${formatBytes(s.bytes)}${s.switches ? ` · ${plural(s.switches, 'bascule', 'bascules')}` : ''}${hasMultipleSources() ? ` · ${sourceName(s.provider)}` : ''}` })),
         h('button', { type: 'button', class: 'btn small danger', text: 'Arrêter', onclick: async (event) => {
           event.target.disabled = true;
           try { await request(`/api/streams/${s.id}/stop`, 'POST'); toast('Lecture arrêtée'); } catch (error) { toast(error.message, 'error'); }
@@ -3269,6 +3295,9 @@
     loadSettings();
     loadTunnel();
     loadAlerts();
+    loadBlockedIps();
+    loadAutoBackups();
+    loadAudit();
   }
 
   let settingsData = null;
@@ -3319,8 +3348,106 @@
     renderGuides();
     $('tailscale-local').checked = data.tailscale_local;
     $('tailscale-local').disabled = !data.editable;
+    if ($('cache-hours-select')) {
+      $('cache-hours-select').value = String(data.cache_hours || 0);
+      $('cache-hours-select').disabled = !data.editable;
+    }
+    if ($('nightly-probe-toggle')) {
+      $('nightly-probe-toggle').checked = Boolean(data.nightly_probe);
+      $('nightly-probe-toggle').disabled = !data.editable;
+    }
     $('remote-hint').textContent = `Cette page est ouverte depuis ${data.client_ip}${data.client_tailscale ? ' (Tailscale)' : ''}.`
       + (data.remote_access ? ' Accès distant avec code d\'appareil : activé (REMOTE_ACCESS).' : '');
+  }
+
+  async function loadBlockedIps() {
+    const list = $('blocked-ips-list');
+    if (!list) return;
+    let data;
+    try { data = await request('/api/security/blocked'); } catch (_) { return; }
+    const rows = (data && data.blocked) || [];
+    if ($('blocked-ips-clear')) $('blocked-ips-clear').hidden = rows.length === 0;
+    if (!rows.length) {
+      list.replaceChildren(h('li', { class: 'empty', text: 'Aucune adresse IP bloquée actuellement.' }));
+      return;
+    }
+    list.replaceChildren(...rows.map((r) => h('li', null,
+      h('span', null, h('code', { text: r.ip }), h('span', { class: 'muted small', text: ` · reste ${formatDuration(r.seconds)}` })),
+      h('button', { type: 'button', class: 'btn small', text: 'Débloquer', onclick: async () => {
+        try {
+          await request('/api/security/unblock', 'POST', { ip: r.ip });
+          toast(`Adresse ${r.ip} débloquée`);
+          loadBlockedIps();
+        } catch (error) { toast(error.message, 'error'); }
+      } }))));
+  }
+
+  async function loadAutoBackups() {
+    const list = $('auto-backups-list');
+    if (!list) return;
+    let data;
+    try { data = await request('/api/backups'); } catch (_) { return; }
+    const rows = (data && data.backups) || [];
+    if (!rows.length) {
+      list.replaceChildren(h('li', { class: 'empty', text: 'Aucun instantané enregistré pour l\'instant.' }));
+      return;
+    }
+    list.replaceChildren(...rows.map((b) => {
+      const when = b.created_at ? new Date(b.created_at * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : b.name;
+      return h('li', null,
+        h('span', { class: 'grow' },
+          h('strong', { text: when }),
+          h('span', { class: 'muted small', text: ` · ${plural(b.playlists, 'playlist', 'playlists')}, ${plural(b.devices, 'appareil', 'appareils')} · ${formatBytes(b.size)} (${b.reason})` })),
+        h('span', { class: 'btn-row' },
+          h('button', { type: 'button', class: 'btn small', text: 'Restaurer', onclick: async () => {
+            if (!(await ask({ title: 'Restaurer cet instantané ?', text: `Tes playlists et appareils seront restaurés depuis ${when} (une copie de sécurité est prise juste avant).`, okLabel: 'Restaurer', danger: true }))) return;
+            try {
+              await request('/api/backups/restore', 'POST', { name: b.name, mode: 'replace', include_devices: true });
+              toast('Instantané restauré !');
+              state.playlists = await request('/api/playlists');
+              renderPlaylists();
+              loadDevices({ quiet: true });
+              loadAutoBackups();
+            } catch (error) { toast(error.message, 'error'); }
+          } }),
+          h('button', { type: 'button', class: 'btn small ghost danger', text: 'Supprimer', onclick: async () => {
+            try {
+              await request(`/api/backups/${encodeURIComponent(b.name)}`, 'DELETE');
+              toast('Instantané supprimé');
+              loadAutoBackups();
+            } catch (error) { toast(error.message, 'error'); }
+          } })));
+    }));
+  }
+
+  function renderAudit(report) {
+    const sum = $('audit-summary');
+    const list = $('audit-list');
+    if (!sum || !list) return;
+    if (!report) {
+      sum.textContent = 'Aucun contrôle effectué pour l\'instant.';
+      list.replaceChildren();
+      return;
+    }
+    const when = report.checked_at ? new Date(report.checked_at * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '';
+    const dead = report.dead || [];
+    sum.textContent = `Dernier contrôle (${when}) : ${report.ok}/${report.tested} chaîne(s) OK, ${dead.length} indisponible(s)${report.stopped_reason ? ` — ${report.stopped_reason}` : ''}.`;
+    if (!dead.length) {
+      list.replaceChildren(h('li', { class: 'empty', text: '✅ Toutes les chaînes testées répondent normalement.' }));
+      return;
+    }
+    list.replaceChildren(...dead.map((d) => h('li', null,
+      h('span', { class: 'grow' },
+        h('strong', { text: d.name }),
+        h('span', { class: 'muted small', text: ` · ${d.group || 'Groupe'} · ${d.status}${d.backup_name ? ` · secours OK : ${d.backup_name}` : ''}` })))));
+  }
+
+  async function loadAudit() {
+    if (!$('audit-summary')) return;
+    try {
+      const data = await request('/api/audit');
+      renderAudit(data && data.report);
+    } catch (_) { /* facultatif */ }
   }
 
   // ---------------------------------------------------- tunnel Cloudflare
@@ -4605,15 +4732,70 @@
     const name = $('device-name').value.trim();
     if (!name) { $('device-name').focus(); return; }
     try {
-      const device = await request('/api/devices', 'POST', { name, playlist: $('device-playlist').value, priority: $('device-priority').value,
-        links: $('device-links').value, profile: hasMultipleSources() ? state.profile : '' });
+      const device = await request('/api/devices', 'POST', {
+        name, playlist: $('device-playlist').value, priority: $('device-priority').value,
+        links: $('device-links').value, profile: hasMultipleSources() ? state.profile : '',
+        schedule_start: $('device-sched-start') ? $('device-sched-start').value : '',
+        schedule_end: $('device-sched-end') ? $('device-sched-end').value : '',
+      });
       $('device-name').value = '';
+      if ($('device-sched-start')) $('device-sched-start').value = '';
+      if ($('device-sched-end')) $('device-sched-end').value = '';
       deviceDrawerTouched = false;
       if ($('device-add-drawer')) $('device-add-drawer').open = false;
       toast(`Appareil « ${device.name} » ajouté`);
       loadDevices();
     } catch (error) { toast(error.message, 'error'); }
   });
+  if ($('cache-hours-select')) {
+    $('cache-hours-select').addEventListener('change', async () => {
+      try {
+        settingsData = { ...settingsData, ...(await request('/api/settings', 'PUT', { cache_hours: Number($('cache-hours-select').value) || 0 })) };
+        toast('Durée du cache catalogue enregistrée');
+      } catch (error) { toast(error.message, 'error'); loadSettings(); }
+    });
+  }
+  if ($('nightly-probe-toggle')) {
+    $('nightly-probe-toggle').addEventListener('change', async () => {
+      try {
+        settingsData = { ...settingsData, ...(await request('/api/settings', 'PUT', { nightly_probe: $('nightly-probe-toggle').checked })) };
+        toast($('nightly-probe-toggle').checked ? 'Contrôle nocturne activé' : 'Contrôle nocturne désactivé');
+      } catch (error) { toast(error.message, 'error'); loadSettings(); }
+    });
+  }
+  if ($('audit-run')) {
+    $('audit-run').addEventListener('click', async () => {
+      $('audit-run').disabled = true;
+      if ($('audit-summary')) $('audit-summary').textContent = 'Contrôle en cours (1 flux à la fois)…';
+      try {
+        const data = await request('/api/audit/run', 'POST');
+        renderAudit(data && data.report);
+        toast('Contrôle des chaînes terminé');
+      } catch (error) { toast(error.message, 'error'); }
+      $('audit-run').disabled = false;
+    });
+  }
+  if ($('blocked-ips-refresh')) $('blocked-ips-refresh').addEventListener('click', loadBlockedIps);
+  if ($('blocked-ips-clear')) {
+    $('blocked-ips-clear').addEventListener('click', async () => {
+      try {
+        const data = await request('/api/security/unblock', 'POST', {});
+        toast(`${data.unblocked || 0} adresse(s) IP débloquée(s)`);
+        loadBlockedIps();
+      } catch (error) { toast(error.message, 'error'); }
+    });
+  }
+  if ($('backups-create')) {
+    $('backups-create').addEventListener('click', async () => {
+      $('backups-create').disabled = true;
+      try {
+        await request('/api/backups', 'POST');
+        toast('Instantané enregistré dans /data/backups');
+        loadAutoBackups();
+      } catch (error) { toast(error.message, 'error'); }
+      $('backups-create').disabled = false;
+    });
+  }
   $('require-token').addEventListener('change', async () => {
     const value = $('require-token').checked;
     if (value && devicesData && !devicesData.devices.length && !devicesData.access_token_env

@@ -652,6 +652,14 @@
               <option value="external">Externe (hors domicile)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="device-sched-start">Horaire autorisé (début)</label>
+            <input id="device-sched-start" type="time" aria-label="Heure de début autorisée">
+          </div>
+          <div class="field">
+            <label for="device-sched-end">Horaire autorisé (fin)</label>
+            <input id="device-sched-end" type="time" aria-label="Heure de fin autorisée">
+          </div>
           <button type="submit" class="btn primary">+ Ajouter</button>
         </form>
       </details>
@@ -693,6 +701,30 @@
           </div>
         </div>
         <ul id="diag-results" class="diag-list"></ul>
+      </section>
+
+      <section class="card" id="cache-audit-card">
+        <div class="card-head">
+          <div>
+            <h2>Cache catalogue &amp; Contrôle des chaînes</h2>
+            <p class="muted small">Règle la fréquence de mise à jour du catalogue sans modifier Docker, et surveille automatiquement les chaînes de tes groupes perso.</p>
+          </div>
+          <button type="button" class="btn small" id="audit-run">🩺 Contrôle rapide</button>
+        </div>
+        <div class="field">
+          <label for="cache-hours-select">Durée du cache catalogue</label>
+          <select id="cache-hours-select">
+            <option value="0">Par défaut du conteneur (CACHE_SECONDS)</option>
+            <option value="6">Toutes les 6 heures</option>
+            <option value="12">Toutes les 12 heures</option>
+            <option value="24">1 fois par jour (24 h — recommandé)</option>
+            <option value="48">Tous les 2 jours (48 h)</option>
+            <option value="72">Tous les 3 jours (72 h)</option>
+          </select>
+        </div>
+        <label class="check-row"><input type="checkbox" id="nightly-probe-toggle"> <span><strong>Contrôle nocturne doux des groupes perso</strong> (teste la nuit, 1 flux à la fois, uniquement si personne ne regarde, et alerte sur Telegram si une chaîne principale est HS)</span></label>
+        <p class="hint" id="audit-summary"></p>
+        <ul class="sum-list" id="audit-list"></ul>
       </section>
     </div>
 
@@ -812,6 +844,20 @@
         </div>
       </section>
 
+      <section class="card" id="blocked-ips-card">
+        <div class="card-head">
+          <div>
+            <h2>🛡️ Adresses IP bloquées</h2>
+            <p class="muted small">Les adresses ayant saisi 10 codes faux sont automatiquement bloquées 15 min. Débloque un proche en 1 clic si besoin.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn small ghost" id="blocked-ips-refresh">Actualiser</button>
+            <button type="button" class="btn small danger" id="blocked-ips-clear" hidden>Tout débloquer</button>
+          </div>
+        </div>
+        <ul class="sum-list" id="blocked-ips-list"><li class="empty">Aucune adresse IP bloquée actuellement.</li></ul>
+      </section>
+
       <section class="card" id="guides-card">
         <div class="card-head">
           <div>
@@ -896,7 +942,7 @@
             <label class="check-row"><input type="checkbox" id="tg-ev-tunnel"> <span><strong>Tunnel Cloudflare</strong> (déconnexion inattendue)</span></label>
             <label class="check-row"><input type="checkbox" id="tg-ev-security"> <span><strong>Sécurité accès distant</strong> (adresse IP bloquée après trop d'essais)</span></label>
           </div>
-          <p class="hint">💬 <strong>Commandes dans Telegram</strong> : <code>/statut</code> (qui regarde, durée, bascules), <code>/abos</code>, <code>/historique</code>, <code>/sante</code>, <code>/tunnel</code>, <code>/recap</code>, <code>/stop</code>, <code>/aide</code></p>
+          <p class="hint">💬 <strong>Commandes dans Telegram</strong> (avec boutons interactifs) : <code>/statut</code>, <code>/abos</code>, <code>/historique</code>, <code>/sante</code>, <code>/tunnel</code>, <code>/pause</code>, <code>/reprendre</code>, <code>/diag</code>, <code>/backup</code>, <code>/recap</code>, <code>/stop</code>, <code>/aide</code></p>
         </div>
 
         <p class="hint" id="tg-hint"></p>
@@ -927,6 +973,17 @@
           <label class="check-row"><input type="checkbox" id="restore-devices"> <span>Restaurer aussi la liste des appareils et leurs codes d'accès</span></label>
           <button type="button" class="btn" id="restore-run">Restaurer la sauvegarde</button>
         </div>
+      </section>
+
+      <section class="card" id="auto-backups-card">
+        <div class="card-head">
+          <div>
+            <h2>🕒 Instantanés automatiques (7 derniers)</h2>
+            <p class="muted small">Copies locales enregistrées dans <code>/data/backups/</code> avant tes modifications et chaque jour. Restauration en 1 clic.</p>
+          </div>
+          <button type="button" class="btn small" id="backups-create">+ Créer un instantané</button>
+        </div>
+        <ul class="sum-list" id="auto-backups-list"><li class="empty">Aucun instantané enregistré pour l'instant.</li></ul>
       </section>
 
       <section class="card" id="channels-export-card">

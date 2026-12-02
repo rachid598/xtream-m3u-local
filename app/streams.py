@@ -71,8 +71,10 @@ class StreamSession:
         self.switches = 0               # bascules automatiques vers une autre version
         self.channel = label            # nom de la chaîne demandée (``label`` peut indiquer la version lue)
         self.started = time.time()
-        self.last_activity = time.monotonic()
+        self._started_mono = time.monotonic()
+        self.last_activity = self._started_mono
         self.bytes = 0
+        self._rate_samples: deque[tuple[float, int]] = deque()  # fenêtre glissante ~10 s pour le débit temps réel
         self.cancelled = threading.Event()
         self.closed = threading.Event()
         self._closer: Callable[[], None] | None = None
@@ -148,8 +150,32 @@ class StreamSession:
             self.closed.set()
 
     def touch(self, nbytes: int = 0) -> None:
+        now = time.monotonic()
         self.bytes += nbytes
-        self.last_activity = time.monotonic()
+        self.last_activity = now
+        if nbytes > 0:
+            with self._vlock:
+                if self._rate_samples and now - self._rate_samples[-1][0] < 0.5:
+                    ts, total = self._rate_samples[-1]
+                    self._rate_samples[-1] = (ts, total + nbytes)
+                else:
+                    self._rate_samples.append((now, nbytes))
+                cutoff = now - 10.0
+                while len(self._rate_samples) > 1 and self._rate_samples[0][0] < cutoff:
+                    self._rate_samples.popleft()
+
+    def bitrate_bps(self) -> int:
+        """Débit instantané approximatif en octets/seconde (fenêtre glissante des ~10 dernières secondes)."""
+        now = time.monotonic()
+        with self._vlock:
+            cutoff = now - 10.0
+            while self._rate_samples and self._rate_samples[0][0] < cutoff:
+                self._rate_samples.popleft()
+            if not self._rate_samples:
+                return 0
+            total = sum(b for _, b in self._rate_samples)
+            span = max(1.0, min(10.0, now - max(self._started_mono, cutoff)))
+            return int(total / span)
 
     def as_dict(self) -> dict:
         with self._vlock:
@@ -164,6 +190,7 @@ class StreamSession:
             "client": self.client, "provider": self.provider, "consumer_profile": self.consumer_profile,
             "started_at": int(self.started),
             "seconds": int(time.time() - self.started), "bytes": self.bytes,
+            "bitrate_bps": self.bitrate_bps(),
             "device": self.device, "priority": self.priority, "switches": self.switches,
             "device_id": self.device_id, "channel": self.channel,
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
