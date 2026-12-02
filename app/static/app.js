@@ -3057,6 +3057,7 @@
             h('div', { class: 'field' }, h('label', { text: 'Priorité (limite de connexions)' }), prioritySelect(d)),
             h('div', { class: 'field' }, h('label', { text: 'Adresse IP de la TV (facultatif)' }), ipInput(d)),
             h('div', { class: 'field' }, h('label', { text: 'Réseau / liens' }), linksSelect(d)),
+            h('div', { class: 'field' }, h('label', { text: 'Profil de qualité vidéo' }), qualitySelect(d)),
             h('div', { class: 'field' }, h('label', { text: 'Plage horaire autorisée (vide = 24h/24)' }), scheduleInputs(d))))),
       external && !externalBase() ? h('p', { class: 'hint warn-text', text: 'Aucune adresse publique : active le tunnel Cloudflare ou ajoute ton adresse de reverse proxy (Réglages → Accès & Guides). Liens du réseau local affichés en attendant.' }) : null,
       h('div', { class: 'device-grid' },
@@ -3109,6 +3110,22 @@
       catch (error) { toast(error.message, 'error'); input.value = d.ip || ''; }
     });
     return input;
+  }
+
+  function qualitySelect(d) {
+    const select = h('select', { 'aria-label': `Qualité vidéo de ${d.name}` },
+      h('option', { value: '', text: 'Auto (selon la playlist)' }),
+      h('option', { value: 'fhd', text: 'Préférer FHD / HD (sans 4K/HEVC)' }),
+      h('option', { value: 'hd', text: 'Éco / HD (mobile 4G, vieille TV)' }));
+    select.value = d.quality_profile || '';
+    select.addEventListener('change', async () => {
+      try {
+        await request(`/api/devices/${d.id}`, 'PUT', { quality_profile: select.value });
+        toast('Profil de qualité enregistré');
+        loadDevices();
+      } catch (error) { toast(error.message, 'error'); loadDevices(); }
+    });
+    return select;
   }
 
   function scheduleInputs(d) {
@@ -3355,6 +3372,10 @@
     if ($('nightly-probe-toggle')) {
       $('nightly-probe-toggle').checked = Boolean(data.nightly_probe);
       $('nightly-probe-toggle').disabled = !data.editable;
+    }
+    if ($('logo-proxy-toggle')) {
+      $('logo-proxy-toggle').checked = Boolean(data.logo_proxy);
+      $('logo-proxy-toggle').disabled = !data.editable;
     }
     $('remote-hint').textContent = `Cette page est ouverte depuis ${data.client_ip}${data.client_tailscale ? ' (Tailscale)' : ''}.`
       + (data.remote_access ? ' Accès distant avec code d\'appareil : activé (REMOTE_ACCESS).' : '');
@@ -4735,10 +4756,12 @@
       const device = await request('/api/devices', 'POST', {
         name, playlist: $('device-playlist').value, priority: $('device-priority').value,
         links: $('device-links').value, profile: hasMultipleSources() ? state.profile : '',
+        quality_profile: $('device-quality') ? $('device-quality').value : '',
         schedule_start: $('device-sched-start') ? $('device-sched-start').value : '',
         schedule_end: $('device-sched-end') ? $('device-sched-end').value : '',
       });
       $('device-name').value = '';
+      if ($('device-quality')) $('device-quality').value = '';
       if ($('device-sched-start')) $('device-sched-start').value = '';
       if ($('device-sched-end')) $('device-sched-end').value = '';
       deviceDrawerTouched = false;
@@ -4760,6 +4783,14 @@
       try {
         settingsData = { ...settingsData, ...(await request('/api/settings', 'PUT', { nightly_probe: $('nightly-probe-toggle').checked })) };
         toast($('nightly-probe-toggle').checked ? 'Contrôle nocturne activé' : 'Contrôle nocturne désactivé');
+      } catch (error) { toast(error.message, 'error'); loadSettings(); }
+    });
+  }
+  if ($('logo-proxy-toggle')) {
+    $('logo-proxy-toggle').addEventListener('change', async () => {
+      try {
+        settingsData = { ...settingsData, ...(await request('/api/settings', 'PUT', { logo_proxy: $('logo-proxy-toggle').checked })) };
+        toast($('logo-proxy-toggle').checked ? 'Cache local des logos activé' : 'Cache local des logos désactivé');
       } catch (error) { toast(error.message, 'error'); loadSettings(); }
     });
   }

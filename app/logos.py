@@ -203,6 +203,7 @@ class LogoLibrary:
         self.images = self.root / "img"
         self._lock = threading.Lock()
         self._logos: dict[str, list] = {}
+        self._proxy_urls: dict[str, str] = {}
         self._names: dict[str, list[str]] = {}
         self._built_at = 0.0
         self._error = ""
@@ -325,9 +326,27 @@ class LogoLibrary:
                     return key
         return keys[0]
 
+    def register_proxy(self, url: str) -> str | None:
+        """Enregistre une URL de logo fournisseur http(s) dans la liste autorisée locale (sans SSRF)."""
+        raw = str(url or "").strip()
+        parts = urlsplit(raw)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return None
+        key = logo_key(raw)
+        with self._lock:
+            if key not in self._proxy_urls:
+                if len(self._proxy_urls) >= 15_000:
+                    # Purge légère des plus anciennes entrées pour borner la RAM
+                    for old_k in list(self._proxy_urls.keys())[:3000]:
+                        self._proxy_urls.pop(old_k, None)
+                self._proxy_urls[key] = raw
+        return key
+
     def url_of(self, key: str) -> str | None:
         entry = self._logos.get(key)
-        return entry[0] if entry else None
+        if entry:
+            return entry[0]
+        return self._proxy_urls.get(key)
 
     # ----------------------------------------------------------------- images
     def _cached(self, key: str) -> Path | None:
@@ -434,11 +453,20 @@ def serve(handler, path: str, *, head_only: bool) -> bool:
     library = current()
     cached, url = library.image(found.group(1), download=not head_only) if library else (None, None)
     if cached:
+        from .httputil import etag_matches, etag_of
         data = cached.read_bytes()
+        etag = etag_of(data)
+        if etag_matches(handler.headers, etag):
+            handler.send_response(304)
+            handler.send_header("ETag", etag)
+            handler.send_header("Cache-Control", "public, max-age=604800")
+            handler.end_headers()
+            return True
         kind = _image_type(data) or "application/octet-stream"
         handler.send_response(200)
         handler.send_header("Content-Type", kind)
         handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("ETag", etag)
         handler.send_header("Cache-Control", "public, max-age=604800")
         handler.end_headers()
         if not head_only:

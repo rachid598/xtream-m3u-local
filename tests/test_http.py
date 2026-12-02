@@ -87,8 +87,16 @@ class LargeGuideTests(StackTestCase):
             status, packed, headers = self.get(self.stack.proxy_base + "/p/big.xml", {"Accept-Encoding": "gzip"})
             self.assertEqual(status, 200)
             self.assertEqual(headers["Content-Encoding"], "gzip")
-            self.assertNotIn("Content-Length", headers)
+            self.assertEqual(headers.get("Content-Length"), str(len(packed)))
             self.assertIn(b"Programme 399", gzip.decompress(packed))
+            # Sans compagnon .xml.gz : repli en compression en flux sans Content-Length.
+            for gz in (self.stack.epg.directory).glob("*.xml.gz"):
+                gz.unlink()
+            status2, packed2, headers2 = self.get(self.stack.proxy_base + "/p/big.xml", {"Accept-Encoding": "gzip"})
+            self.assertEqual(status2, 200)
+            self.assertEqual(headers2["Content-Encoding"], "gzip")
+            self.assertNotIn("Content-Length", headers2)
+            self.assertIn(b"Programme 399", gzip.decompress(packed2))
         finally:
             fake.XMLTV = original
 

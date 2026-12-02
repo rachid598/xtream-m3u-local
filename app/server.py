@@ -28,12 +28,14 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
-from .httputil import accepts_gzip, encode_body, etag_matches, etag_of, gzip_stream
-from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, select_items
-from .devices import DeviceStore, is_blocked as device_is_blocked
+from .httputil import (ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
+                       gzip_stream, tune_stream_socket)
+from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, quality as channel_quality, select_items
+from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
-from .hls import MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, rewrite_manifest, segment_ext
-from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager
+from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
+                  rewrite_manifest, segment_ext)
+from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager, _ts_align
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
 from .epg import (DEFAULT_EPG_GUIDES, EPG_MODES, GENERIC_EPG_CHANNELS, EpgCache, EpgUnavailable,
                   normalize_listings, xml_channel_id)
@@ -82,7 +84,7 @@ def log_device_login(emu, device: dict, ip: str) -> None:
         *args)
 DEFAULT_USER_AGENT = f"XtreamM3ULocal/{__version__}"
 STREAM_RE = re.compile(r"^/stream/([0-9]{1,12})\.ts$")
-HLS_LIVE_RE = re.compile(r"^/hls/([0-9]{1,12})\.m3u8$")
+HLS_LIVE_RE = re.compile(r"^/hls/([0-9]{1,12}(?:,[0-9]{1,12}){0,8})\.m3u8$")
 HLS_SUB_RE = re.compile(r"^/hls/v/([A-Za-z0-9_-]{16,32})\.m3u8$")
 HLS_SEG_RE = re.compile(r"^/hls/s/([A-Za-z0-9_-]{16,32})\.([A-Za-z0-9]{1,5})$")
 XC_STREAM_RE = re.compile(r"^/(live|movie|series)/([A-Za-z0-9_.-]{1,64})/([A-Za-z0-9_-]{1,64})/([0-9]{1,12})\.([A-Za-z0-9]{1,5})$")
@@ -308,10 +310,13 @@ class Config:
     stream_takeover: bool = True
     share_streams: bool = True       # SHARE_STREAMS : 1 connexion fournisseur partagée si 2 TV regardent la même chaîne
     failover_stall_seconds: float = 6.0   # bascule automatique : flux muet pendant N s → version suivante
+    failover_connect_seconds: float = 8.0 # timeout d'ouverture rapide quand une version de secours existe
     failover_slow_ratio: float = 0.35     # … ou débit < 35 % du meilleur débit observé (2 fenêtres de suite) ; 0 = jamais
     failover_return_minutes: int = 10     # sur une version de secours : retenter la meilleure après N min (0 = jamais)
     failover_mode: str = "reconnect"      # reconnect : couper la connexion, le lecteur se reconnecte sur la bonne version ;
                                           # splice : enchaîner les versions dans le même flux (lecteurs sans reconnexion)
+    live_buffer_kb: int = 2048            # LIVE_BUFFER_KB : tampon circulaire MPEG-TS en RAM par flux partagé (Kio)
+    live_grace_seconds: float = 3.0       # LIVE_GRACE_SECONDS : maintien bref (s) d'une pompe LiveHub (sonde -> lecture)
     provider_timezone: str = ""      # vide = fuseau annoncé par le fournisseur (server_info.timezone)
     provider_name: str = ""          # XTREAM_NAME : nom affiché du fournisseur principal
     extra_providers: tuple = ()      # ((nom, url, utilisateur, mot de passe), …) : XTREAM_URL_2 … _9
@@ -398,9 +403,12 @@ class Config:
             stream_takeover=_env_bool("STREAM_TAKEOVER", True),
             share_streams=_env_bool("SHARE_STREAMS", True),
             failover_stall_seconds=float(min(60, max(2, _env_int("FAILOVER_STALL_SECONDS", 6)))),
+            failover_connect_seconds=float(min(45, max(3, _env_int("FAILOVER_CONNECT_SECONDS", 8)))),
             failover_slow_ratio=min(90, max(0, _env_int("FAILOVER_SLOW_PERCENT", 35))) / 100,
             failover_return_minutes=min(240, max(0, _env_int("FAILOVER_RETURN_MINUTES", 10))),
             failover_mode=_failover_mode(),
+            live_buffer_kb=min(16384, max(0, _env_int("LIVE_BUFFER_KB", 2048))),
+            live_grace_seconds=float(min(15, max(0, _env_int("LIVE_GRACE_SECONDS", 3)))),
             provider_timezone=_timezone_env(),
             provider_name=os.environ.get("XTREAM_NAME", "").strip()[:40],
             extra_providers=_extra_providers(),
@@ -1039,12 +1047,19 @@ def playlist(config: Config, entries: list[tuple[dict, str]], categories: dict[s
                      "episode": ("series", channel.get("ext", "mp4"))}.get(kind, ("live", fmt))
         if mode == "proxy":
             if path == "live":
-                local = f"hls/{play_id}.m3u8" if live_format == "hls" else f"stream/{play_id}.ts"
-                if failover and live_format != "hls" and channel.get("alternates"):
-                    # Bascule automatique : versions de secours (meilleure qualité d'abord).
-                    local += "?alt=" + ",".join(channel["alternates"])
-                    if adaptive_failover:
-                        local += "&af=1"
+                if live_format == "hls":
+                    if failover and channel.get("alternates"):
+                        hls_ids = ",".join(dict.fromkeys([play_id, *channel["alternates"]]))
+                        local = f"hls/{hls_ids}.m3u8"
+                    else:
+                        local = f"hls/{play_id}.m3u8"
+                else:
+                    local = f"stream/{play_id}.ts"
+                    if failover and channel.get("alternates"):
+                        # Bascule automatique : versions de secours (meilleure qualité d'abord).
+                        local += "?alt=" + ",".join(channel["alternates"])
+                        if adaptive_failover:
+                            local += "&af=1"
             else:
                 local = f"{path}/{stream_id}.{ext}"
             target = decorate(f"{base}/{local}")
@@ -1253,6 +1268,31 @@ class Handler(BaseHTTPRequestHandler):
             status, message = 404, "Introuvable"
         self.response(status, (message + "\n").encode(), "text/plain; charset=utf-8", head_only=head_only)
 
+    def send_cached(self, raw: bytes, packed: bytes | None, etag: str, content_type: str, *,
+                    head_only: bool = False, filename: str | None = None, allow_304: bool = True) -> None:
+        """Envoie une réponse pré-sérialisée et pré-compressée en RAM (ETag + 304 + gzip sans CPU)."""
+        if allow_304 and etag_matches(self.headers, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            return
+        use_gz = packed is not None and accepts_gzip(self.headers)
+        body = packed if use_gz else raw
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-cache")
+        if filename:
+            self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
     def send_file(self, path: Path, content_type: str, *, head_only: bool, filename: str) -> None:
         try:
             handle = path.open("rb")
@@ -1268,7 +1308,32 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 return
-            compress = size >= 64 * 1024 and accepts_gzip(self.headers)
+            wants_gz = accepts_gzip(self.headers)
+            # Guide XMLTV pré-compressé sur disque (<path>.gz) : servi tel quel avec Content-Length exact (0 % CPU).
+            gz_path = Path(str(path) + ".gz")
+            if wants_gz and size >= 1024 and gz_path.is_file():
+                try:
+                    gz_stat = gz_path.stat()
+                    if gz_stat.st_mtime_ns >= stat.st_mtime_ns and gz_stat.st_size > 0:
+                        with gz_path.open("rb") as gz_handle:
+                            self.send_response(200)
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Content-Encoding", "gzip")
+                            self.send_header("Content-Length", str(gz_stat.st_size))
+                            self.send_header("Vary", "Accept-Encoding")
+                            self.send_header("ETag", etag)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+                            self.end_headers()
+                            if not head_only:
+                                shutil_copy(gz_handle, self.wfile)
+                            return
+                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                    self.close_connection = True
+                    return
+                except OSError:
+                    pass
+            compress = size >= 64 * 1024 and wants_gz
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             if compress:
@@ -1439,6 +1504,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=False)
             return None
         caller = consumer_profile or self._caller_profile(item_id, device=device)
+        if self.hub is not None:
+            self.hub.evict_idle(provider, except_sid=item_id if kind == "live" else "")
         try:
             return self.streams.acquire(kind=kind, item_id=item_id, client=client,
                                         label=label, virtual=virtual, provider=provider,
@@ -1475,6 +1542,8 @@ class Handler(BaseHTTPRequestHandler):
     def relay(self, upstream_url: str, *, head_only: bool, default_type: str = "video/mp2t",
               track: tuple[str, str] | None = None, touch=None) -> None:
         """Relaie un flux fournisseur. ``track=(type, id)`` : lecture comptée dans la limite de connexions."""
+        if not head_only:
+            tune_stream_socket(getattr(self, "connection", None))
         has_range = bool(self.headers.get("Range") or self.headers.get("If-Range"))
         use_hub = bool(self.hub is not None and track and track[0] == "live" and not head_only and not has_range)
         client, device = ("", {})
@@ -1511,7 +1580,15 @@ class Handler(BaseHTTPRequestHandler):
         session_transferred = False
         try:
             if use_hub and session is not None:
+                t0 = time.monotonic()
                 upstream = urlopen(request, timeout=45)
+                try:
+                    tune_stream_socket(upstream.fp.raw._sock)
+                except AttributeError:
+                    pass
+                health = getattr(self.streams, "health", None)
+                if health is not None:
+                    health.record_metrics(track[1], ttfb_ms=(time.monotonic() - t0) * 1000.0)
                 pump, entry = self.hub.register(
                     track[1], upstream, session, client=client, device=device.get("name", ""),
                     priority=device.get("priority", "normal"), device_id=device.get("id", ""),
@@ -1526,6 +1603,10 @@ class Handler(BaseHTTPRequestHandler):
                 _, session_transferred = pump.stream_to(self.wfile, entry, on_start=send_initial_headers)
                 return
             with urlopen(request, timeout=45) as upstream:
+                try:
+                    tune_stream_socket(upstream.fp.raw._sock)
+                except AttributeError:
+                    pass
                 if session is not None:
                     session.attach(upstream.close)
                 self.send_response(upstream.status)
@@ -1597,11 +1678,20 @@ class Handler(BaseHTTPRequestHandler):
         Si l'abonnement principal est saturé (limite atteinte ou HTTP 429/458/509) et qu'une version de
         secours appartient à un second abonnement disponible, la lecture déborde automatiquement dessus.
         """
+        tune_stream_socket(getattr(self, "connection", None))
         ids = list(dict.fromkeys(ids))
+        names = {sid: self.item_label("live", sid) for sid in ids}
+        client, device = self._viewer_identity()
+        if device_is_blocked(device):
+            self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=False)
+            return
+        q_prof = str(device.get("quality_profile") or "").strip().lower()
+        if q_prof and len(ids) > 1:
+            ids = order_by_quality_profile(ids, names, q_prof)
         health = getattr(self.streams, "health", None)
         if adaptive and health is not None and len(ids) > 1:
-            ids = health.reorder(ids)
-        names = {sid: self.item_label("live", sid) for sid in ids}
+            q_scores = {sid: channel_quality(names[sid]) for sid in ids}
+            ids = health.reorder(ids, quality_scores=q_scores)
         providers_in_ids = [self.api.provider_of(sid) for sid in ids]
         multi_provider = len(set(providers_in_ids)) > 1
         reconnect = self.config.failover_mode == "reconnect"
@@ -1616,10 +1706,6 @@ class Handler(BaseHTTPRequestHandler):
                 remembered = None
         index = ids.index(remembered["sid"]) if remembered else 0
 
-        client, device = self._viewer_identity()
-        if device_is_blocked(device):
-            self._error(403, "Appareil mis en pause depuis l'interface Web", head_only=False)
-            return
         caller = self._caller_profile(ids[0], primary_id=ids[0], device=device)
         headers_done = False
         if self.hub is not None:
@@ -1709,7 +1795,8 @@ class Handler(BaseHTTPRequestHandler):
                     outcome = "full"
                 else:
                     outcome = self._pump_live(sid, session, state, return_after=wait_best if index else 0,
-                                              multi_provider=multi_provider)
+                                              multi_provider=multi_provider,
+                                              has_backup=(len(ids) > 1 and tried < max_switches))
                 if state.get("transferred") and outcome == "best" and not reconnect:
                     # Le secours reste partagé avec un autre écran (qui garde la connexion) :
                     # cet écran retente la meilleure version avec une nouvelle connexion.
@@ -1776,13 +1863,16 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
     def _pump_live(self, sid: str, session, state: dict, *, return_after: float = 0,
-                   multi_provider: bool = False) -> str:
+                   multi_provider: bool = False, has_backup: bool = False) -> str:
         """Relaie une version. Retourne client | cancelled | failed | stalled | slow | ended | best | busy."""
         stall = self.config.failover_stall_seconds
+        connect_timeout = (min(stall + 4, self.config.failover_connect_seconds)
+                           if (has_backup and not state.get("headers_sent")) else (stall + 4))
         url = self.api.direct_stream(sid)
         request = Request(url, headers={"User-Agent": self.user_agent_for(url), "Accept": "*/*"})
+        t0 = time.monotonic()
         try:
-            upstream = urlopen(request, timeout=stall + 4)
+            upstream = urlopen(request, timeout=connect_timeout)
         except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
             LOG.warning("Version %s indisponible (%s)", sid, getattr(exc, "code", type(exc).__name__))
             if isinstance(exc, HTTPError) and exc.code in BUSY_CODES:
@@ -1793,6 +1883,13 @@ class Handler(BaseHTTPRequestHandler):
                 state["last_busy"] = (pause, exc.code)
                 return "failed"
             return "failed"
+        try:
+            tune_stream_socket(upstream.fp.raw._sock)
+        except AttributeError:
+            pass
+        health = getattr(self.streams, "health", None)
+        if health is not None:
+            health.record_metrics(sid, ttfb_ms=(time.monotonic() - t0) * 1000.0)
         if self.hub is not None and not (self.headers.get("Range") or self.headers.get("If-Range")):
             client, device = self._viewer_identity()
             pump, entry = self.hub.register(
@@ -1822,6 +1919,7 @@ class Handler(BaseHTTPRequestHandler):
                 upstream.fp.raw._sock.settimeout(stall)
             except AttributeError:
                 pass
+            was_already_streaming = bool(state["headers_sent"])
             if not state["headers_sent"]:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
@@ -1833,6 +1931,7 @@ class Handler(BaseHTTPRequestHandler):
             rates: list[float] = []
             started = window_start
             ratio = self.config.failover_slow_ratio
+            need_align = was_already_streaming
             while True:
                 if session.cancelled.is_set():
                     return "cancelled"
@@ -1844,6 +1943,11 @@ class Handler(BaseHTTPRequestHandler):
                     return "cancelled" if session.cancelled.is_set() else "failed"
                 if not chunk:
                     return "ended"
+                if need_align:
+                    aligned = _ts_align(chunk)
+                    if aligned:
+                        chunk = aligned
+                    need_align = False
                 try:
                     self.wfile.write(chunk)
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
@@ -1930,9 +2034,35 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=log_device_login, args=(emu, device, self.client_ip or self.client_address[0]),
                                  daemon=True, name="device-login-log").start()
             elif action.endswith("_categories") and action in kind_of:
-                data = emu.categories(device, kind_of[action])
+                kind = kind_of[action]
+                cache = getattr(self, "response_cache", None)
+                if cache is not None:
+                    base = self.public_base()
+                    sig = emu.response_signature(device, kind, base=base, api_epg_ids=self.config.guide_ids)
+                    raw, packed, etag = cache.get_or_build(
+                        ("xc", device.get("id"), action, ""),
+                        sig,
+                        lambda: json.dumps(emu.categories(device, kind),
+                                           ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    )
+                    return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", head_only=head_only)
+                data = emu.categories(device, kind)
             elif action in kind_of:
-                data = emu.items(device, kind_of[action], arg("category_id") or None,
+                kind = kind_of[action]
+                cat_id = arg("category_id") or ""
+                cache = getattr(self, "response_cache", None)
+                if cache is not None:
+                    base = self.public_base()
+                    sig = emu.response_signature(device, kind, base=base, api_epg_ids=self.config.guide_ids)
+                    raw, packed, etag = cache.get_or_build(
+                        ("xc", device.get("id"), action, cat_id),
+                        sig,
+                        lambda: json.dumps(emu.items(device, kind, cat_id or None,
+                                                     api_epg_ids=self.config.guide_ids, base=base),
+                                           ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    )
+                    return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", head_only=head_only)
+                data = emu.items(device, kind, cat_id or None,
                                  api_epg_ids=self.config.guide_ids,
                                  base=self.public_base())
             elif action == "get_series_info" and arg("series_id").isdigit():
@@ -1946,14 +2076,11 @@ class Handler(BaseHTTPRequestHandler):
                     data = {}
             elif action == "get_vod_info" and arg("vod_id").isdigit():
                 sid = emu.internal(arg("vod_id"))
-                data = (emu.public_vod_info(emu.passthrough("get_vod_info", vod_id=sid))
-                        if emu.allows(device, "vod", sid) else {})
+                data = emu.cached_vod_info(sid) if emu.allows(device, "vod", sid) else {}
             elif action in ("get_short_epg", "get_simple_data_table") and arg("stream_id").isdigit():
                 sid = emu.internal(arg("stream_id"), device)
-                params = {"stream_id": sid}
-                if arg("limit").isdigit():
-                    params["limit"] = arg("limit")
-                data = (emu.passthrough(action, **params)
+                lim = arg("limit") if arg("limit").isdigit() else ""
+                data = (emu.cached_short_epg(action, sid, lim)
                         if emu.allows(device, "live", sid) else {"epg_listings": []})
             else:
                 data = []
@@ -1983,7 +2110,8 @@ class Handler(BaseHTTPRequestHandler):
             plan, adaptive = self.emulator.stream_plan(device, item_id)
             primary = plan[0] if plan else item_id
             if ext == "m3u8":
-                self.handle_hls(f"/hls/{primary}.m3u8", head_only=head_only)
+                target = ",".join(plan[:9]) if len(plan) > 1 else primary
+                self.handle_hls(f"/hls/{target}.m3u8", head_only=head_only)
                 return None
             if head_only:
                 return self.response(200, b"", "video/mp2t", head_only=True)
@@ -2114,24 +2242,33 @@ class Handler(BaseHTTPRequestHandler):
     def token_suffix(self) -> str:
         return f"?{urlencode({'token': self.request_token})}" if self.request_token else ""
 
-    def hls_manifest(self, upstream_url: str, session, *, head_only: bool) -> None:
-        """Télécharge un manifeste HLS chez le fournisseur et le réécrit vers des adresses locales."""
-        request = Request(upstream_url, headers={"User-Agent": self.user_agent_for(upstream_url), "Accept": "*/*"})
-        try:
-            with urlopen(request, timeout=20) as upstream:
-                raw = upstream.read(MAX_MANIFEST_BYTES + 1)
-                final_url = upstream.geturl()
-        except HTTPError as exc:
-            LOG.warning("Upstream HLS error status=%s", exc.code)
-            if exc.code in BUSY_CODES and session is not None:
-                return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
-            hint = " (limite de connexions simultanées atteinte ?)" if exc.code in (403, 429, 458, 503, 509) else ""
-            return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}{hint}", head_only=head_only)
-        except (URLError, TimeoutError, OSError, HTTPException, ValueError):
-            LOG.warning("Upstream HLS network failure")
-            return self._error(502, "Flux HLS du fournisseur inaccessible", head_only=head_only)
-        if len(raw) > MAX_MANIFEST_BYTES:
-            return self._error(502, "Manifeste HLS trop volumineux", head_only=head_only)
+    def _fetch_hls_manifest(self, upstream_url: str, *, timeout: float = 20.0,
+                            use_cache: bool = True) -> tuple[bytes, str]:
+        """Télécharge un manifeste HLS via le pool Keep-Alive (avec micro-cache partagé 1,5 s)."""
+        cache = getattr(self.hls, "cache", None)
+        cache_key = "m:" + upstream_url
+        if use_cache and self.config.share_streams and cache is not None and cache.manifest_ttl > 0:
+            hit = cache.get(cache_key)
+            if hit is not None:
+                return hit[3], hit[1]
+        pool = getattr(self.hls, "pool", None)
+        hdrs = {"User-Agent": self.user_agent_for(upstream_url), "Accept": "*/*"}
+        if pool is not None:
+            status, final_url, resp_hdrs, raw = pool.fetch(
+                upstream_url, headers=hdrs, timeout=timeout, max_bytes=MAX_MANIFEST_BYTES,
+            )
+            if use_cache and self.config.share_streams and cache is not None and cache.manifest_ttl > 0:
+                cache.put(cache_key, status, final_url, resp_hdrs, raw, ttl=cache.manifest_ttl)
+            return raw, final_url
+        request = Request(upstream_url, headers=hdrs)
+        with urlopen(request, timeout=timeout) as upstream:
+            raw = upstream.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw) > MAX_MANIFEST_BYTES:
+                raise ValueError("Manifeste HLS trop volumineux")
+            return raw, upstream.geturl()
+
+    def _rewrite_and_send_hls(self, raw: bytes, final_url: str, session, *, head_only: bool,
+                              discontinuity: bool = False) -> bool:
         suffix = self.token_suffix()
 
         def link(url: str, is_playlist: bool) -> str:
@@ -2139,28 +2276,224 @@ class Handler(BaseHTTPRequestHandler):
                 return f"/hls/v/{self.hls.register(url, 'p', session)}.m3u8{suffix}"
             return f"/hls/s/{self.hls.register(url, 's', session)}.{segment_ext(url)}{suffix}"
 
-        try:
-            body = rewrite_manifest(raw.decode("utf-8", "replace"), final_url, link)
-        except ValueError as exc:
-            return self._error(502, str(exc), head_only=head_only)
+        body = rewrite_manifest(raw.decode("utf-8", "replace"), final_url, link)
+        if discontinuity:
+            body = inject_discontinuity(body)
         if session is not None:
             session.touch(len(raw))
-        return self.response(200, body.encode("utf-8"), "application/vnd.apple.mpegurl", head_only=head_only)
+        self.response(200, body.encode("utf-8"), "application/vnd.apple.mpegurl", head_only=head_only)
+        return True
+
+    def hls_manifest(self, upstream_url: str, session, *, head_only: bool, timeout: float = 20.0) -> None:
+        """Télécharge un manifeste HLS chez le fournisseur et le réécrit vers des adresses locales."""
+        try:
+            raw, final_url = self._fetch_hls_manifest(upstream_url, timeout=timeout)
+        except HTTPError as exc:
+            LOG.warning("Upstream HLS error status=%s", exc.code)
+            if exc.code in BUSY_CODES and session is not None:
+                return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
+            hint = " (limite de connexions simultanées atteinte ?)" if exc.code in (403, 429, 458, 503, 509) else ""
+            return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}{hint}", head_only=head_only)
+        except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+            LOG.warning("Upstream HLS network failure")
+            msg = str(exc) if isinstance(exc, ValueError) and "volumineux" in str(exc) else "Flux HLS du fournisseur inaccessible"
+            return self._error(502, msg, head_only=head_only)
+        try:
+            self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only)
+        except ValueError as exc:
+            return self._error(502, str(exc), head_only=head_only)
+
+    def hls_segment(self, upstream_url: str, session, *, head_only: bool, default_type: str) -> None:
+        """Relaie un segment HLS via le pool Keep-Alive et le micro-cache RAM partagé."""
+        has_range = bool(self.headers.get("Range") or self.headers.get("If-Range"))
+        pool = getattr(self.hls, "pool", None)
+        cache = getattr(self.hls, "cache", None)
+        if head_only or has_range or pool is None:
+            return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
+        tune_stream_socket(getattr(self, "connection", None))
+        cache_key = "s:" + upstream_url
+        if cache is not None:
+            hit = cache.get(cache_key)
+            if hit is not None:
+                status, _, hdrs, body = hit
+                ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
+                if session is not None:
+                    session.touch(len(body))
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                    self.close_connection = True
+                return
+        try:
+            status, final_url, hdrs, body = pool.fetch(
+                upstream_url,
+                headers={"User-Agent": self.user_agent_for(upstream_url), "Accept": "*/*"},
+                timeout=20.0,
+            )
+        except HTTPError as exc:
+            LOG.warning("Upstream HLS segment error status=%s", exc.code)
+            if exc.code in BUSY_CODES and session is not None:
+                return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
+            return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}", head_only=head_only)
+        except ValueError:
+            # Segment très gros (> 8 Mo) : relais en flux classique sans mise en cache RAM.
+            return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
+        except (URLError, TimeoutError, OSError, HTTPException):
+            LOG.warning("Upstream HLS segment network failure")
+            return self._error(502, "Segment HLS fournisseur inaccessible", head_only=head_only)
+        if cache is not None:
+            cache.put(cache_key, status, final_url, hdrs, body)
+        ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
+        if session is not None:
+            session.touch(len(body))
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+            self.close_connection = True
+
+    def _hls_live_failover(self, ids: list[str], *, head_only: bool) -> None:
+        """Direct HLS avec partage multi-écrans, profil qualité, débordement multi-abos et bascule automatique."""
+        ids = list(dict.fromkeys(ids))
+        primary_id = ids[0]
+        client, device = self._viewer_identity()
+        if device_is_blocked(device):
+            self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
+            return
+        names = {sid: self.item_label("hls", sid) for sid in ids}
+        q_prof = str(device.get("quality_profile") or "").strip().lower()
+        if q_prof and len(ids) > 1:
+            ids = order_by_quality_profile(ids, names, q_prof)
+        health = getattr(self.streams, "health", None)
+        if health is not None and len(ids) > 1:
+            q_scores = {sid: channel_quality(names[sid]) for sid in ids}
+            ids = health.reorder(ids, quality_scores=q_scores)
+        # Mémoire de secours HLS : si une version de secours fonctionne déjà pour cette chaîne, partir dessus.
+        mem_key = f"hls:{primary_id}"
+        mem = self.failover_memory.get(mem_key)
+        now = time.monotonic()
+        if mem and mem.get("sid") in ids and now < mem.get("until", 0.0):
+            chosen = mem["sid"]
+            ids = [chosen, *(s for s in ids if s != chosen)]
+        caller = self._caller_profile(primary_id, primary_id=primary_id, device=device)
+
+        # Partage multi-écrans HLS : si une session HLS active tourne déjà sur cette chaîne, la rejoindre.
+        session = None
+        if self.config.share_streams:
+            for cand in ids:
+                session = self.streams.try_join_hls(
+                    cand, client=client, device=device.get("name", ""),
+                    priority=device.get("priority", "normal"), device_id=device.get("id", ""),
+                    consumer_profile=caller,
+                )
+                if session is not None:
+                    ids = [cand, *(s for s in ids if s != cand)]
+                    break
+        providers_in_ids = [self.api.provider_of(sid) for sid in ids]
+        multi_provider = len(set(providers_in_ids)) > 1
+        if session is None:
+            session = self.open_session("hls", ids[0], names[ids[0]], provider=providers_in_ids[0],
+                                        virtual=True, silent=multi_provider, consumer_profile=caller)
+            if session is None and multi_provider:
+                for idx in range(1, len(ids)):
+                    cand_prov = providers_in_ids[idx]
+                    if cand_prov == providers_in_ids[0]:
+                        continue
+                    session = self.open_session("hls", ids[idx], names[ids[idx]], provider=cand_prov,
+                                                virtual=True, silent=True, consumer_profile=caller)
+                    if session is not None:
+                        ids = [ids[idx], *(s for s in ids if s != ids[idx])]
+                        break
+                if session is None:
+                    self.open_session("hls", ids[0], names[ids[0]], provider=providers_in_ids[0],
+                                      virtual=True, silent=False, consumer_profile=caller)
+                    return
+            elif session is None:
+                return
+
+        prev_sid = getattr(session, "_hls_active_sid", "")
+        last_busy: tuple[int, int] | None = None
+        last_err = "Flux HLS du fournisseur inaccessible"
+        for idx, sid in enumerate(ids):
+            has_next = idx + 1 < len(ids)
+            provider = self.api.provider_of(sid)
+            if provider != session.provider:
+                if self.busy_wait(provider) or not self.streams.move(session, provider):
+                    continue
+            url = self.api.direct_url("live", sid, "m3u8")
+            timeout = self.config.failover_connect_seconds if has_next else 20.0
+            t0 = time.monotonic()
+            try:
+                raw, final_url = self._fetch_hls_manifest(url, timeout=timeout, use_cache=(idx == 0))
+                if not raw.decode("utf-8", "replace").lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
+                    raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")
+            except HTTPError as exc:
+                LOG.warning("Upstream HLS error status=%s", exc.code)
+                if exc.code in BUSY_CODES:
+                    pause = self.mark_busy(sid, exc)
+                    if not multi_provider or not has_next:
+                        self.send_busy(pause, exc.code, head_only=head_only)
+                        return
+                    last_busy = (pause, exc.code)
+                    continue
+                if health is not None and len(ids) > 1:
+                    health.record_failure(sid)
+                hint = " (limite de connexions simultanées atteinte ?)" if exc.code in (403, 429, 458, 503, 509) else ""
+                last_err = f"Le fournisseur a renvoyé HTTP {exc.code}{hint}"
+                continue
+            except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+                LOG.warning("Upstream HLS network failure")
+                if health is not None and len(ids) > 1:
+                    health.record_failure(sid)
+                last_err = str(exc) if isinstance(exc, ValueError) else "Flux HLS du fournisseur inaccessible"
+                continue
+            if health is not None:
+                health.record_metrics(sid, ttfb_ms=(time.monotonic() - t0) * 1000.0)
+            switched = bool(prev_sid and prev_sid != sid) or (idx > 0)
+            if idx > 0:
+                session.switches += 1
+                session.label = f"{names[primary_id]} → secours HLS ({names[sid]})"
+                self.failover_memory[mem_key] = {
+                    "sid": sid, "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
+                }
+                LOG.info("Bascule automatique HLS : %s → %s", ids[0], sid)
+            session._hls_active_sid = sid
+            session._hls_fallback_ids = ids
+            session._hls_primary_id = primary_id
+            try:
+                self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
+                                           discontinuity=bool(prev_sid and prev_sid != sid))
+                return
+            except ValueError as exc:
+                last_err = str(exc)
+                continue
+        if last_busy is not None:
+            self.send_busy(last_busy[0], last_busy[1], head_only=head_only)
+            return
+        self._error(502, last_err, head_only=head_only)
 
     def handle_hls(self, path: str, *, head_only: bool) -> bool:
         """Routes /hls/... ; retourne False si le chemin n'est pas une route HLS."""
         live = HLS_LIVE_RE.fullmatch(path)
         if live:
-            stream_id = live.group(1)
-            if not self.device_allows("live", stream_id):
+            ids = live.group(1).split(",")
+            primary_id = ids[0]
+            if not self.device_allows("live", primary_id):
                 self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
                 return True
             if head_only:
                 self.response(200, b"", "application/vnd.apple.mpegurl", head_only=True)
                 return True
-            session = self.open_session("hls", stream_id, self.item_label("hls", stream_id), virtual=True)
-            if session is not None:
-                self.hls_manifest(self.api.direct_url("live", stream_id, "m3u8"), session, head_only=False)
+            self._hls_live_failover(ids, head_only=False)
             return True
         sub = HLS_SUB_RE.fullmatch(path)
         seg = HLS_SEG_RE.fullmatch(path)
@@ -2178,11 +2511,39 @@ class Handler(BaseHTTPRequestHandler):
         if session is not None:
             session.touch()
         if sub:
+            fallback_ids = list(getattr(session, "_hls_fallback_ids", ()) or ())
+            active_sid = getattr(session, "_hls_active_sid", "")
+            if len(fallback_ids) > 1:
+                try:
+                    raw, final_url = self._fetch_hls_manifest(url, timeout=self.config.failover_connect_seconds)
+                    self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only)
+                    return True
+                except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
+                    # Sous-manifeste HS en cours de lecture : tenter une source de secours avec EXT-X-DISCONTINUITY.
+                    alts = [s for s in fallback_ids if s != active_sid]
+                    if alts:
+                        health = getattr(self.streams, "health", None)
+                        if health is not None and active_sid:
+                            health.record_failure(active_sid)
+                        for alt_sid in alts:
+                            alt_url = self.api.direct_url("live", alt_sid, "m3u8")
+                            try:
+                                raw, final_url = self._fetch_hls_manifest(
+                                    alt_url, timeout=self.config.failover_connect_seconds, use_cache=False,
+                                )
+                                session._hls_active_sid = alt_sid
+                                session.switches += 1
+                                LOG.info("Bascule automatique HLS (sous-manifeste) : %s → %s", active_sid, alt_sid)
+                                self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
+                                                           discontinuity=True)
+                                return True
+                            except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
+                                continue
             self.hls_manifest(url, session, head_only=head_only)
         else:
             ext = seg.group(2).lower()
-            self.relay(url, head_only=head_only, default_type=SEGMENT_MIME.get(ext, "application/octet-stream"),
-                       touch=session)
+            self.hls_segment(url, session, head_only=head_only,
+                             default_type=SEGMENT_MIME.get(ext, "application/octet-stream"))
         return True
 
     def full_guide(self, *, refresh: bool = False, budget: float = 15) -> Path:
@@ -2322,6 +2683,37 @@ class Handler(BaseHTTPRequestHandler):
                         slug, selected, budget=0 if head_only else self.config.epg_fetch_seconds)
                     return self.send_file(path_out, "application/xml; charset=utf-8",
                                           head_only=head_only, filename=f"{slug}.xml")
+                cache = getattr(self, "response_cache", None)
+                can_cache = (cache is not None and not refresh and not uses(saved, "series"))
+                if can_cache:
+                    kinds = parse_content(qs.get("content", [""])[0], tuple(KINDS))
+                    fmt_q = qs.get("format", [""])[0] or qs.get("output", [""])[0]
+                    base = self.public_base()
+                    library = logos.current()
+                    logos_sig = (
+                        (id(library), round(float(getattr(library, "_built_at", 0) or 0), 3),
+                         len(getattr(library, "_logos", ())))
+                        if library is not None else None
+                    )
+                    states_sig = tuple(
+                        (k, id(self.api.kind_state(k).items), getattr(self.api.kind_state(k), "load_seq", 0))
+                        for k in kinds
+                    )
+                    sig = (
+                        states_sig,
+                        json.dumps(saved, sort_keys=True, default=str),
+                        base, fmt_q, self.request_token,
+                        self.config.guide_ids, self.config.enable_epg,
+                        settings.logo_proxy(), settings.reservations(), logos_sig,
+                    )
+                    raw, packed, etag = cache.get_or_build(
+                        ("m3u", slug, kinds, fmt_q, self.request_token, base),
+                        sig,
+                        lambda: self.build_custom_m3u(saved, qs, epg_path=f"/p/{slug}.xml",
+                                                      refresh=False, head_only=head_only)[0],
+                    )
+                    return self.send_cached(raw, packed, etag, "audio/x-mpegurl; charset=utf-8",
+                                            head_only=head_only, filename=f"{slug}.m3u")
                 content, incomplete = self.build_custom_m3u(saved, qs, epg_path=f"/p/{slug}.xml",
                                                             refresh=refresh, head_only=head_only)
             except EpgUnavailable as exc:
@@ -2582,14 +2974,15 @@ def make_server(config: Config, *, host: str = "0.0.0.0", port: int | None = Non
     emulator = XtreamEmulator(api, store, config, streams, redact=lambda value: redact(value, config))
     if getattr(epg, "api_cache", None) is not None:
         epg.api_cache.defer = streams.start_delay  # priorité au flux vidéo qui démarre
-    hub = LiveHub(streams) if config.share_streams else None
+    hub = (LiveHub(streams, buffer_bytes=config.live_buffer_kb * 1024,
+                   grace_seconds=config.live_grace_seconds) if config.share_streams else None)
     guard = access.FailureGuard()
     access.install_guard(guard)
     handler = type("ConfiguredHandler", (Handler,),
                    {"api": api, "config": config, "store": store, "epg": epg, "series": series,
                     "streams": streams, "hub": hub, "hls": hls or HlsRegistry(), "devices": devices,
                     "emulator": emulator, "failover_memory": {}, "provider_busy": {},
-                    "guard": guard})
+                    "guard": guard, "response_cache": ResponseCache()})
     server = ThreadingHTTPServer((host, config.port if port is None else port), handler)
     server.daemon_threads = True
     return server

@@ -12,14 +12,21 @@ Aucune URL du fournisseur (ni identifiant, ni jeton) n'est transmise au lecteur.
 """
 from __future__ import annotations
 
+import http.client
 import re
 import secrets
+import socket
+import ssl
 import threading
 import time
 from collections import OrderedDict
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 
+from .httputil import tune_stream_socket
+
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_CACHED_SEGMENT_BYTES = 8 * 1024 * 1024
 HANDLE_RE = re.compile(r"^[A-Za-z0-9_-]{16,32}$")
 URI_ATTR_RE = re.compile(r'URI="([^"]*)"')
 # Balises dont l'attribut URI désigne un autre manifeste (sinon : segment / clé / init).
@@ -29,17 +36,189 @@ SEGMENT_MIME = {
     "ts": "video/mp2t", "aac": "audio/aac", "mp4": "video/mp4", "m4s": "video/iso.segment",
     "m4a": "audio/mp4", "mp3": "audio/mpeg", "vtt": "text/vtt", "webvtt": "text/vtt", "key": "application/octet-stream",
 }
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+
+class UpstreamPool:
+    """Pool HTTP/1.1 Keep-Alive léger (stdlib) pour les manifestes et segments HLS.
+
+    Évite de recréer une connexion TCP + négociation TLS pour chaque segment de 4–6 s.
+    """
+
+    def __init__(self, *, max_per_host: int = 4, idle_ttl: float = 45.0):
+        self.max_per_host = max(1, int(max_per_host))
+        self.idle_ttl = max(5.0, float(idle_ttl))
+        self._lock = threading.Lock()
+        self._pools: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self._ssl_ctx = ssl.create_default_context()
+
+    def _borrow(self, scheme: str, host: str, port: int, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.get(key)
+            while bucket:
+                conn, used = bucket.pop()
+                if now - used <= self.idle_ttl and conn.sock is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_quiet(conn)
+                        continue
+                    return conn, True
+                self._close_quiet(conn)
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def _release(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            self._close_quiet(conn)
+            return
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._pools.setdefault(key, [])
+            if len(bucket) < self.max_per_host:
+                bucket.append((conn, now))
+                return
+        self._close_quiet(conn)
+
+    @staticmethod
+    def _close_quiet(conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            all_conns = [c for bucket in self._pools.values() for c, _ in bucket]
+            self._pools.clear()
+        for conn in all_conns:
+            self._close_quiet(conn)
+
+    def fetch(self, url: str, *, headers: dict[str, str] | None = None, timeout: float = 20.0,
+              max_bytes: int = MAX_CACHED_SEGMENT_BYTES, max_redirects: int = 5
+              ) -> tuple[int, str, dict[str, str], bytes]:
+        """GET HTTP/1.1 avec réutilisation Keep-Alive et suivi de redirections.
+
+        Lève :class:`urllib.error.HTTPError` pour les statuts >= 400 (compatible avec ``urlopen``).
+        """
+        current_url = url
+        req_headers = {"Connection": "keep-alive", **(headers or {})}
+        for _ in range(max_redirects + 1):
+            parts = urlsplit(current_url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError("URL HLS invalide")
+            host = parts.hostname
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+            attempt = 0
+            while True:
+                attempt += 1
+                conn, reused = self._borrow(parts.scheme, host, port, timeout)
+                try:
+                    conn.request("GET", target, headers=req_headers)
+                    if conn.sock is not None:
+                        tune_stream_socket(conn.sock)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    resp_headers = {k: v for k, v in resp.getheaders()}
+                    if status in _REDIRECT_CODES and resp.getheader("Location"):
+                        resp.read(4096)
+                        if resp.will_close:
+                            self._close_quiet(conn)
+                        else:
+                            self._release(parts.scheme, host, port, conn)
+                        current_url = urljoin(current_url, resp.getheader("Location"))
+                        break
+                    data = resp.read(max_bytes + 1)
+                    if len(data) > max_bytes:
+                        self._close_quiet(conn)
+                        raise ValueError("Réponse HLS trop volumineuse")
+                    if resp.will_close:
+                        self._close_quiet(conn)
+                    else:
+                        self._release(parts.scheme, host, port, conn)
+                    if status >= 400:
+                        raise HTTPError(current_url, status, resp.reason, resp.headers, None)
+                    return status, current_url, resp_headers, data
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                        ConnectionResetError, BrokenPipeError, OSError):
+                    self._close_quiet(conn)
+                    if reused and attempt == 1:
+                        continue  # connexion Keep-Alive expirée côté serveur : on réessaie à neuf une fois
+                    raise
+        raise ValueError("Trop de redirections HLS")
+
+
+class HlsSegmentCache:
+    """Micro-cache RAM partagé (LRU borné) pour segments HLS et manifestes frais.
+
+    Permet à plusieurs écrans locaux regardant la même chaîne HLS de partager une seule requête fournisseur.
+    """
+
+    def __init__(self, *, max_bytes: int = 32 * 1024 * 1024, segment_ttl: float = 25.0,
+                 manifest_ttl: float = 1.5):
+        self.max_bytes = max(1024 * 1024, int(max_bytes))
+        self.segment_ttl = max(1.0, float(segment_ttl))
+        self.manifest_ttl = max(0.0, float(manifest_ttl))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, tuple[float, int, str, dict[str, str], bytes]] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key: str) -> tuple[int, str, dict[str, str], bytes] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                return None
+            expires, status, final_url, hdrs, body = entry
+            if expires <= now:
+                self._items.pop(key, None)
+                self._bytes -= len(body)
+                return None
+            self._items.move_to_end(key)
+            return status, final_url, hdrs, body
+
+    def put(self, key: str, status: int, final_url: str, hdrs: dict[str, str], body: bytes,
+            *, ttl: float | None = None) -> None:
+        size = len(body)
+        if size <= 0 or size > MAX_CACHED_SEGMENT_BYTES or size > self.max_bytes:
+            return
+        expires = time.monotonic() + (self.segment_ttl if ttl is None else ttl)
+        with self._lock:
+            prev = self._items.pop(key, None)
+            if prev is not None:
+                self._bytes -= len(prev[4])
+            self._items[key] = (expires, status, final_url, dict(hdrs), body)
+            self._bytes += size
+            while self._bytes > self.max_bytes and self._items:
+                _, evicted = self._items.popitem(last=False)
+                self._bytes -= len(evicted[4])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._bytes = 0
 
 
 class HlsRegistry:
     """Codes opaques -> URL d'origine (expiration 15 min sans usage, 50 000 entrées au maximum)."""
 
-    def __init__(self, ttl: int = 900, max_entries: int = 50_000):
+    def __init__(self, ttl: int = 900, max_entries: int = 50_000, *,
+                 pool: UpstreamPool | None = None, cache: HlsSegmentCache | None = None):
         self.ttl = ttl
         self.max_entries = max_entries
         self._entries: OrderedDict[str, tuple[str, str, object, float]] = OrderedDict()
         self._by_key: dict[tuple[str, str, int], str] = {}
         self._lock = threading.Lock()
+        self.pool = pool if pool is not None else UpstreamPool()
+        self.cache = cache if cache is not None else HlsSegmentCache()
 
     def register(self, url: str, kind: str, session) -> str:
         key = (url, kind, id(session))
@@ -91,9 +270,25 @@ def segment_ext(url: str) -> str:
     return ext if ext not in ("m3u8", "m3u") else "ts"
 
 
+def inject_discontinuity(manifest_text: str) -> str:
+    """Insère ``#EXT-X-DISCONTINUITY`` avant le premier segment média après une bascule de source HLS.
+
+    Indique aux lecteurs (AVPlayer/Apple TV, ExoPlayer, TiviMate, VLC) de réinitialiser proprement
+    le décodeur sans figer l'image. Sans effet sur un manifeste maître (``#EXT-X-STREAM-INF``).
+    """
+    if "#EXT-X-STREAM-INF" in manifest_text or "#EXT-X-DISCONTINUITY" in manifest_text:
+        return manifest_text
+    lines = manifest_text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip().startswith("#EXTINF"):
+            lines.insert(idx, "#EXT-X-DISCONTINUITY")
+            return "\n".join(lines) + "\n"
+    return manifest_text
+
+
 def rewrite_manifest(text: str, base_url: str, link) -> str:
     """Réécrit un manifeste HLS. ``link(url_absolue, est_un_manifeste) -> url_locale``."""
-    if not text.lstrip("﻿").lstrip().startswith("#EXTM3U"):
+    if not text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
         raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")
     out: list[str] = []
     expect_playlist = False
@@ -124,3 +319,4 @@ def rewrite_manifest(text: str, base_url: str, link) -> str:
             out.append(line)
         expect_playlist = False
     return "\n".join(out) + "\n"
+

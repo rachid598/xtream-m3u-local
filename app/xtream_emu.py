@@ -9,19 +9,25 @@ fournisseur restent sur le serveur : toutes les URL de lecture pointent vers ce 
 from __future__ import annotations
 
 import json
-
 import logging
+import os
+import threading
 import time
 import zlib
+from collections import OrderedDict
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .builder import CUSTOM_PREFIX, GROUP_PREFIX, display_logo, select_items
 from .custom import UNCATEGORIZED
+from .devices import order_by_quality_profile
 from .providers import from_public, to_public
 
 LOG = logging.getLogger("xtream-m3u-local.xtream")
 EMPTY_AUTH = {"user_info": {"auth": 0, "status": "Disabled", "message": "Identifiants invalides"}}
 EXPOSED_KINDS = ("live", "vod", "series")
+VOD_INFO_TTL = 24 * 3600
+SHORT_EPG_TTL = 5 * 60
 
 
 def everything(profile: str = "") -> dict:
@@ -61,6 +67,11 @@ class XtreamEmulator:
         self.streams = streams
         self._redact = redact or (lambda value: value)
         self._cache: dict[tuple, tuple] = {}
+        self._meta_lock = threading.Lock()
+        self._vod_cache: OrderedDict[str, tuple[float, object]] = OrderedDict()
+        self._epg_cache: OrderedDict[tuple[str, str, str], tuple[float, object]] = OrderedDict()
+        data_dir = getattr(config, "data_dir", "") if config is not None else ""
+        self._vod_dir = (Path(data_dir) / "cache" / "vod_info") if data_dir else None
 
     # ------------------------------------------------------------ sélection
     def saved_for(self, device: dict) -> dict:
@@ -147,7 +158,33 @@ class XtreamEmulator:
         primary = item.get("pinned_stream") or item_id
         alts = list(item.get("alternates") or []) if saved.get("failover") else []
         ordered = list(dict.fromkeys([primary, *alts]))
+        q_prof = str(device.get("quality_profile") or "").strip().lower()
+        if q_prof and len(ordered) > 1 and not item.get("pinned_stream"):
+            names = {sid: (self.api.lookup("live", sid) or {}).get("name", "") for sid in ordered}
+            ordered = order_by_quality_profile(ordered, names, q_prof)
         return ordered, bool(saved.get("adaptive_failover"))
+
+    def response_signature(self, device: dict, kind: str, *, base: str = "", api_epg_ids: bool = False) -> tuple:
+        """Signature d'invalidation pour le cache RAM pré-compressé de ``player_api.php``."""
+        from . import logos, settings
+        saved = self.saved_for(device)
+        st = self.api.kind_state(kind)
+        library = logos.current() if kind == "live" else None
+        logos_sig = (
+            (id(library), round(float(getattr(library, "_built_at", 0) or 0), 3),
+             len(getattr(library, "_logos", ())))
+            if library is not None else None
+        )
+        return (
+            id(st.items),
+            getattr(st, "load_seq", 0),
+            round(float(getattr(st, "updated_at", 0) or 0), 3),
+            json.dumps(saved, sort_keys=True, default=str),
+            base,
+            bool(api_epg_ids),
+            settings.logo_proxy(),
+            logos_sig,
+        )
 
     # --------------------------------------------------------------- réponses
     def categories(self, device: dict, kind: str) -> list[dict]:
@@ -286,3 +323,65 @@ class XtreamEmulator:
     def passthrough(self, action: str, **params: str):
         """Actions détaillées relayées au fournisseur (fiche film/série, guide court), sans identifiants."""
         return self._redact(self.api.raw_action(action, **params))
+
+    def cached_vod_info(self, sid: str) -> object:
+        """Fiche détaillée d'un film mise en cache local (RAM + disque 24 h, déjà expurgée des secrets)."""
+        key = str(sid)
+        now = time.time()
+        with self._meta_lock:
+            hit = self._vod_cache.get(key)
+            if hit is not None and hit[0] > now:
+                self._vod_cache.move_to_end(key)
+                return hit[1]
+        disk_path = None
+        if self._vod_dir is not None:
+            safe = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in key)[:64]
+            disk_path = self._vod_dir / f"{safe}.json"
+            try:
+                st = disk_path.stat()
+                if now - st.st_mtime < VOD_INFO_TTL:
+                    data = json.loads(disk_path.read_text(encoding="utf-8"))
+                    with self._meta_lock:
+                        self._vod_cache[key] = (st.st_mtime + VOD_INFO_TTL, data)
+                        self._vod_cache.move_to_end(key)
+                        while len(self._vod_cache) > 1000:
+                            self._vod_cache.popitem(last=False)
+                    return data
+            except (OSError, ValueError):
+                pass
+        data = self.public_vod_info(self.passthrough("get_vod_info", vod_id=key))
+        with self._meta_lock:
+            self._vod_cache[key] = (now + VOD_INFO_TTL, data)
+            self._vod_cache.move_to_end(key)
+            while len(self._vod_cache) > 1000:
+                self._vod_cache.popitem(last=False)
+        if disk_path is not None and isinstance(data, dict) and data:
+            try:
+                self._vod_dir.mkdir(parents=True, exist_ok=True)
+                tmp = disk_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, disk_path)
+            except OSError:
+                pass
+        return data
+
+    def cached_short_epg(self, action: str, sid: str, limit: str = "") -> object:
+        """Mini-EPG d'une chaîne mis en cache 5 min en RAM pour éviter de solliciter le fournisseur au zapping."""
+        key = (action, str(sid), str(limit))
+        now = time.monotonic()
+        with self._meta_lock:
+            hit = self._epg_cache.get(key)
+            if hit is not None and hit[0] > now:
+                self._epg_cache.move_to_end(key)
+                return hit[1]
+        params = {"stream_id": str(sid)}
+        if limit:
+            params["limit"] = str(limit)
+        data = self.passthrough(action, **params)
+        with self._meta_lock:
+            self._epg_cache[key] = (now + SHORT_EPG_TTL, data)
+            self._epg_cache.move_to_end(key)
+            while len(self._epg_cache) > 500:
+                self._epg_cache.popitem(last=False)
+        return data
