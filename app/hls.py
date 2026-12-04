@@ -101,15 +101,20 @@ class UpstreamPool:
         for conn in all_conns:
             self._close_quiet(conn)
 
-    def fetch(self, url: str, *, headers: dict[str, str] | None = None, timeout: float = 20.0,
-              max_bytes: int = MAX_CACHED_SEGMENT_BYTES, max_redirects: int = 5
-              ) -> tuple[int, str, dict[str, str], bytes]:
-        """GET HTTP/1.1 avec réutilisation Keep-Alive et suivi de redirections.
+    TRANSIENT_HTTP = (502, 503, 504)
 
+    def fetch(self, url: str, *, headers: dict[str, str] | None = None, timeout: float = 20.0,
+              max_bytes: int = MAX_CACHED_SEGMENT_BYTES, max_redirects: int = 5,
+              retries: int = 1, retry_delay: float = 0.35
+              ) -> tuple[int, str, dict[str, str], bytes]:
+        """GET HTTP/1.1 avec réutilisation Keep-Alive, suivi de redirections et 1 mini-retry transitoire.
+
+        Ne retente JAMAIS sur 429/458/509/401/403/404 : uniquement sur 502/503/504 ou coupure TCP.
         Lève :class:`urllib.error.HTTPError` pour les statuts >= 400 (compatible avec ``urlopen``).
         """
         current_url = url
         req_headers = {"Connection": "keep-alive", **(headers or {})}
+        transient_left = max(0, int(retries))
         for _ in range(max_redirects + 1):
             parts = urlsplit(current_url)
             if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -144,14 +149,26 @@ class UpstreamPool:
                         self._close_quiet(conn)
                     else:
                         self._release(parts.scheme, host, port, conn)
+                    if status in self.TRANSIENT_HTTP and transient_left > 0:
+                        transient_left -= 1
+                        if retry_delay > 0:
+                            time.sleep(retry_delay)
+                        continue
                     if status >= 400:
                         raise HTTPError(current_url, status, resp.reason, resp.headers, None)
                     return status, current_url, resp_headers, data
+                except HTTPError:
+                    raise
                 except (http.client.RemoteDisconnected, http.client.BadStatusLine,
                         ConnectionResetError, BrokenPipeError, OSError):
                     self._close_quiet(conn)
                     if reused and attempt == 1:
                         continue  # connexion Keep-Alive expirée côté serveur : on réessaie à neuf une fois
+                    if transient_left > 0:
+                        transient_left -= 1
+                        if retry_delay > 0:
+                            time.sleep(retry_delay)
+                        continue
                     raise
         raise ValueError("Trop de redirections HLS")
 
@@ -207,11 +224,84 @@ class HlsSegmentCache:
             self._bytes = 0
 
 
+def parse_hls_progress(manifest_text: str) -> tuple[str, float] | None:
+    """Extrait ``(signature_progression, target_duration)`` d'un manifeste média HLS en direct.
+
+    Retourne ``None`` pour les manifestes maîtres (``#EXT-X-STREAM-INF``) ou VOD (``#EXT-X-ENDLIST``).
+    """
+    if "#EXT-X-STREAM-INF" in manifest_text or "#EXT-X-ENDLIST" in manifest_text:
+        return None
+    seq = ""
+    target = 6.0
+    last_uri = ""
+    for raw_line in manifest_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            seq = line.split(":", 1)[1].strip()
+        elif line.startswith("#EXT-X-TARGETDURATION:"):
+            try:
+                target = max(2.0, min(20.0, float(line.split(":", 1)[1].strip())))
+            except ValueError:
+                pass
+        elif not line.startswith("#"):
+            last_uri = line
+    if not seq and not last_uri:
+        return None
+    return f"{seq}|{last_uri}", target
+
+
+class HlsFreezeTracker:
+    """Détecte un flux HLS en direct « figé en boucle » (``#EXT-X-MEDIA-SEQUENCE`` bloqué > ~24–45 s)."""
+
+    def __init__(self, *, min_freeze_seconds: float = 24.0, max_freeze_seconds: float = 45.0):
+        self.min_freeze_seconds = max(5.0, float(min_freeze_seconds))
+        self.max_freeze_seconds = max(self.min_freeze_seconds, float(max_freeze_seconds))
+        self._lock = threading.Lock()
+        # (session_id, source_sid) -> (progress_token, since_mono, last_seen_mono)
+        self._state: dict[tuple[int, str], tuple[str, float, float]] = {}
+
+    def check(self, session, source_sid: str, manifest_text: str, *, now: float | None = None) -> bool:
+        """Retourne ``True`` si le manifeste en direct n'a plus avancé au-delà du seuil de gel."""
+        parsed = parse_hls_progress(manifest_text)
+        if parsed is None or session is None or not source_sid:
+            return False
+        token, target = parsed
+        threshold = min(self.max_freeze_seconds, max(self.min_freeze_seconds, target * 3.5))
+        now = time.monotonic() if now is None else now
+        key = (id(session), str(source_sid))
+        with self._lock:
+            if len(self._state) > 500:
+                cutoff = now - 300.0
+                for old_k, entry in list(self._state.items()):
+                    if entry[2] < cutoff:
+                        self._state.pop(old_k, None)
+            prev = self._state.get(key)
+            if prev is None or prev[0] != token:
+                self._state[key] = (token, now, now)
+                return False
+            self._state[key] = (token, prev[1], now)
+            return (now - prev[1]) >= threshold
+
+    def reset(self, session, source_sid: str | None = None) -> None:
+        if session is None:
+            return
+        sid_id = id(session)
+        with self._lock:
+            if source_sid is not None:
+                self._state.pop((sid_id, str(source_sid)), None)
+            else:
+                for k in [k for k in self._state if k[0] == sid_id]:
+                    self._state.pop(k, None)
+
+
 class HlsRegistry:
     """Codes opaques -> URL d'origine (expiration 15 min sans usage, 50 000 entrées au maximum)."""
 
     def __init__(self, ttl: int = 900, max_entries: int = 50_000, *,
-                 pool: UpstreamPool | None = None, cache: HlsSegmentCache | None = None):
+                 pool: UpstreamPool | None = None, cache: HlsSegmentCache | None = None,
+                 freeze: HlsFreezeTracker | None = None):
         self.ttl = ttl
         self.max_entries = max_entries
         self._entries: OrderedDict[str, tuple[str, str, object, float]] = OrderedDict()
@@ -219,6 +309,7 @@ class HlsRegistry:
         self._lock = threading.Lock()
         self.pool = pool if pool is not None else UpstreamPool()
         self.cache = cache if cache is not None else HlsSegmentCache()
+        self.freeze = freeze if freeze is not None else HlsFreezeTracker()
 
     def register(self, url: str, kind: str, session) -> str:
         key = (url, kind, id(session))

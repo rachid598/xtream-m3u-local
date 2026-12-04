@@ -57,6 +57,8 @@ class Tunnel:
         self._last_error = ""
         self._stopping = False
         self._failures = 0
+        self._disconnected_since = 0.0
+        self._last_heal = 0.0
 
     # ---------------------------------------------------------------- fichiers
     @property
@@ -277,6 +279,7 @@ class Tunnel:
 
     def _spawn(self) -> None:
         self._connected = False
+        self._disconnected_since = time.monotonic()
         try:
             self._run = subprocess.Popen(
                 [self.binary, "tunnel", "--no-autoupdate", "--config", str(self.dir / "config.yml"), "run"],
@@ -296,12 +299,21 @@ class Tunnel:
                     if not self._connected:
                         LOG.info("Tunnel Cloudflare connecté : https://%s", self._state().get("hostname", ""))
                     self._connected, self._last_error, self._failures = True, "", 0
+                    self._disconnected_since = 0.0
+            elif any(tok in low for tok in ("unregistered tunnel connection", "lost connection",
+                                            "failed to serve quic connection", "serve tunnel error")):
+                with self._lock:
+                    if self._connected:
+                        self._connected = False
+                        self._disconnected_since = time.monotonic()
         code = proc.wait()
         proc.stdout.close()
         with self._lock:
             if self._run is not proc:
                 return
             self._connected = False
+            if not self._disconnected_since:
+                self._disconnected_since = time.monotonic()
             if self._stopping:
                 return
             self._last_error = self._explain("".join(tail)) or f"cloudflared arrêté (code {code})"
@@ -313,6 +325,46 @@ class Tunnel:
             if not self._stopping and self._run is proc and self._state().get("enabled"):
                 self._spawn()
 
+    def check_health(self, *, stale_seconds: float = 180.0, now: float | None = None) -> bool:
+        """Auto-réparation : redémarre cloudflared s'il est activé mais bloqué hors ligne > ``stale_seconds``.
+
+        Retourne ``True`` si un redémarrage a été déclenché.
+        """
+        now = time.monotonic() if now is None else now
+        proc_to_stop = None
+        with self._lock:
+            state = self._state()
+            if (self._stopping or not state.get("enabled") or not state.get("tunnel_id")
+                    or not self.binary or self._connected):
+                return False
+            if self._disconnected_since <= 0:
+                self._disconnected_since = now
+                return False
+            if now - self._disconnected_since < stale_seconds:
+                return False
+            if self._last_heal and now - self._last_heal < stale_seconds:
+                return False
+            self._last_heal = now
+            self._disconnected_since = now
+            proc_to_stop = self._run
+            self._run = None
+        if proc_to_stop is not None and proc_to_stop.poll() is None:
+            LOG.warning("Tunnel Cloudflare bloqué hors ligne depuis > %d s : redémarrage automatique",
+                        int(stale_seconds))
+            try:
+                proc_to_stop.terminate()
+                proc_to_stop.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc_to_stop.kill()
+                except OSError:
+                    pass
+        with self._lock:
+            if not self._stopping and self._state().get("enabled"):
+                self._spawn()
+                return True
+        return False
+
     def stop(self, *, disable: bool = True) -> None:
         with self._lock:
             self._stopping = True
@@ -323,6 +375,7 @@ class Tunnel:
                     self._save_state(state)
             proc, self._run = self._run, None
             self._connected = False
+            self._disconnected_since = 0.0
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:

@@ -9,30 +9,98 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import os
 import socket
 import threading
+import time
 import zlib
 from collections import OrderedDict
+from pathlib import Path
 from typing import Callable
 
 COMPRESSIBLE = ("text/", "audio/x-mpegurl", "application/json", "application/xml",
                 "application/vnd.apple.mpegurl", "image/svg+xml", "application/javascript")
 MIN_GZIP_SIZE = 1024
+PROCESS_STARTED_AT = time.time()
 
 
-def tune_stream_socket(sock, *, buf_bytes: int = 256 * 1024) -> None:
-    """Optimise une socket vidéo (TCP_NODELAY + buffers élargis pour 4K/HEVC). Tolère tout échec OS."""
+def tune_stream_socket(sock, *, buf_bytes: int = 256 * 1024, keepalive: bool = True) -> None:
+    """Optimise une socket vidéo (TCP_NODELAY, buffers élargis 4K/HEVC et TCP Keepalive). Tolère tout échec OS."""
     if sock is None:
         return
-    for level, opt, val in (
+    opts: list[tuple[int, int, int]] = [
         (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
         (socket.SOL_SOCKET, socket.SO_SNDBUF, buf_bytes),
         (socket.SOL_SOCKET, socket.SO_RCVBUF, buf_bytes),
-    ):
+    ]
+    if keepalive:
+        opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+        for name, val in (("TCP_KEEPIDLE", 20), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, name, None)
+            if opt is not None:
+                opts.append((socket.IPPROTO_TCP, opt, val))
+    for level, opt, val in opts:
         try:
             sock.setsockopt(level, opt, val)
         except OSError:
             pass
+
+
+def runtime_metrics(data_dir: str | None = None) -> dict:
+    """Métriques légères du conteneur (RAM RSS, uptime, threads, descripteurs, taille du cache disque)."""
+    ram_mb = 0.0
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    ram_mb = round(int(parts[1]) / 1024.0, 1)
+                break
+    except OSError:
+        pass
+    if ram_mb <= 0:
+        try:
+            import resource
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Sur Linux ru_maxrss est en Kio (sur macOS en octets)
+            ram_mb = round(rss / (1024.0 * 1024.0 if os.uname().sysname == "Darwin" else 1024.0), 1)
+        except Exception:
+            ram_mb = 0.0
+    fds = 0
+    try:
+        fds = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        fds = 0
+    cache_mb = 0.0
+    if data_dir:
+        total = 0
+        seen = 0
+        for sub in ("cache", "epg"):
+            root = Path(data_dir) / sub
+            if not root.is_dir():
+                continue
+            try:
+                for dirpath, _, filenames in os.walk(root):
+                    for fn in filenames:
+                        seen += 1
+                        if seen > 10_000:
+                            break
+                        try:
+                            total += os.path.getsize(os.path.join(dirpath, fn))
+                        except OSError:
+                            pass
+                    if seen > 10_000:
+                        break
+            except OSError:
+                pass
+        cache_mb = round(total / (1024.0 * 1024.0), 1)
+    return {
+        "uptime_seconds": max(0, int(time.time() - PROCESS_STARTED_AT)),
+        "ram_mb": ram_mb,
+        "threads": threading.active_count(),
+        "fds": fds,
+        "cache_mb": cache_mb,
+    }
 
 
 def accepts_gzip(headers) -> bool:
