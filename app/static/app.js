@@ -3464,6 +3464,13 @@
   }
 
   async function loadAudit() {
+    if ($('runtime-metrics-hint') && state.status && state.status.runtime) {
+      const m = state.status.runtime;
+      const hUp = Math.floor((m.uptime_seconds || 0) / 3600);
+      const mUp = Math.floor(((m.uptime_seconds || 0) % 3600) / 60);
+      const up = hUp >= 24 ? `${Math.floor(hUp / 24)} j ${hUp % 24} h` : (hUp > 0 ? `${hUp} h ${mUp} min` : `${mUp} min`);
+      $('runtime-metrics-hint').textContent = `Santé conteneur : ${Math.round(m.ram_mb || 0)} Mo RAM · actif depuis ${up} · ${m.threads || 0} threads · cache disque ${(m.cache_mb || 0).toFixed(1)} Mo`;
+    }
     if (!$('audit-summary')) return;
     try {
       const data = await request('/api/audit');

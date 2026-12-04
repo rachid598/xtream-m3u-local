@@ -29,7 +29,7 @@ from urllib.request import Request, urlopen
 
 from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
 from .httputil import (ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
-                       gzip_stream, tune_stream_socket)
+                       gzip_stream, runtime_metrics, tune_stream_socket)
 from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, quality as channel_quality, select_items
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
@@ -588,30 +588,39 @@ class XtreamAPI:
         if wait:
             raise UpstreamError(f"Le fournisseur limite les requêtes : pause encore {int(wait) + 1} s")
         req = Request(url, headers={"User-Agent": self.config.user_agent, "Accept": "application/json"})
-        try:
-            with self._gate, urlopen(req, timeout=60) as response:
-                # Refuser les réponses démesurées (les catalogues VOD peuvent dépasser 50 Mo).
-                raw = response.read(200 * 1024 * 1024 + 1)
-                if len(raw) > 200 * 1024 * 1024:
-                    raise UpstreamError("Réponse API trop volumineuse (> 200 Mo)")
-        except UpstreamError:
-            raise
-        except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
-            status = getattr(exc, "code", None)
-            LOG.warning("API error for %s status=%s", label, status or "réseau")
-            if status == 429:
-                try:
-                    pause = int((exc.headers or {}).get("Retry-After") or self.PAUSE_ON_429)
-                except (TypeError, ValueError, AttributeError):
-                    pause = self.PAUSE_ON_429
-                pause = min(600, max(15, pause))
-                self._paused_until = max(self._paused_until, time.monotonic() + pause)
-                self.note_429()
-                LOG.warning("Le fournisseur limite les requêtes (HTTP 429) : pause de %d s", pause)
-                raise UpstreamError(f"Le fournisseur limite les requêtes (HTTP 429) : nouvel essai dans {pause} s") from None
-            if status in (401, 403):
-                raise UpstreamError(f"Le fournisseur refuse l'accès (HTTP {status}) : vérifie les identifiants") from None
-            raise UpstreamError(f"API Xtream indisponible ({status or 'réseau'})") from None
+        raw = b""
+        for attempt in range(2):
+            try:
+                with self._gate, urlopen(req, timeout=60) as response:
+                    # Refuser les réponses démesurées (les catalogues VOD peuvent dépasser 50 Mo).
+                    raw = response.read(200 * 1024 * 1024 + 1)
+                    if len(raw) > 200 * 1024 * 1024:
+                        raise UpstreamError("Réponse API trop volumineuse (> 200 Mo)")
+                break
+            except UpstreamError:
+                raise
+            except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+                status = getattr(exc, "code", None)
+                is_transient = status in (502, 504) or isinstance(
+                    exc, (ConnectionResetError, BrokenPipeError, HTTPException)
+                )
+                if attempt == 0 and is_transient:
+                    time.sleep(0.35)
+                    continue
+                LOG.warning("API error for %s status=%s", label, status or "réseau")
+                if status == 429:
+                    try:
+                        pause = int((exc.headers or {}).get("Retry-After") or self.PAUSE_ON_429)
+                    except (TypeError, ValueError, AttributeError):
+                        pause = self.PAUSE_ON_429
+                    pause = min(600, max(15, pause))
+                    self._paused_until = max(self._paused_until, time.monotonic() + pause)
+                    self.note_429()
+                    LOG.warning("Le fournisseur limite les requêtes (HTTP 429) : pause de %d s", pause)
+                    raise UpstreamError(f"Le fournisseur limite les requêtes (HTTP 429) : nouvel essai dans {pause} s") from None
+                if status in (401, 403):
+                    raise UpstreamError(f"Le fournisseur refuse l'accès (HTTP {status}) : vérifie les identifiants") from None
+                raise UpstreamError(f"API Xtream indisponible ({status or 'réseau'})") from None
         try:
             return json.loads(raw)
         except (ValueError, UnicodeDecodeError):
@@ -1578,70 +1587,126 @@ class Handler(BaseHTTPRequestHandler):
         request = Request(upstream_url, headers=headers)
         headers_sent = False
         session_transferred = False
+        is_live = bool(track and track[0] == "live" and not head_only and not has_range)
+        live_stall = max(15.0, self.config.failover_stall_seconds * 2.5) if is_live else None
         try:
             if use_hub and session is not None:
-                t0 = time.monotonic()
-                upstream = urlopen(request, timeout=45)
-                try:
-                    tune_stream_socket(upstream.fp.raw._sock)
-                except AttributeError:
-                    pass
-                health = getattr(self.streams, "health", None)
-                if health is not None:
-                    health.record_metrics(track[1], ttfb_ms=(time.monotonic() - t0) * 1000.0)
-                pump, entry = self.hub.register(
-                    track[1], upstream, session, client=client, device=device.get("name", ""),
-                    priority=device.get("priority", "normal"), device_id=device.get("id", ""),
-                    consumer_profile=caller,
-                )
+                reconnects = 0
+                while not session.cancelled.is_set():
+                    t0 = time.monotonic()
+                    upstream = urlopen(request, timeout=45)
+                    try:
+                        tune_stream_socket(upstream.fp.raw._sock)
+                    except AttributeError:
+                        pass
+                    health = getattr(self.streams, "health", None)
+                    if health is not None:
+                        health.record_metrics(track[1], ttfb_ms=(time.monotonic() - t0) * 1000.0)
+                    pump, entry = self.hub.register(
+                        track[1], upstream, session, client=client, device=device.get("name", ""),
+                        priority=device.get("priority", "normal"), device_id=device.get("id", ""),
+                        consumer_profile=caller, stall_timeout=live_stall,
+                    )
 
-                def send_initial_headers(p) -> None:
-                    nonlocal headers_sent
-                    self._send_pump_headers(p, default_type)
-                    headers_sent = True
+                    def send_initial_headers(p) -> None:
+                        nonlocal headers_sent
+                        if not headers_sent:
+                            self._send_pump_headers(p, default_type)
+                            headers_sent = True
 
-                _, session_transferred = pump.stream_to(self.wfile, entry, on_start=send_initial_headers)
+                    outcome, session_transferred = pump.stream_to(self.wfile, entry, on_start=send_initial_headers)
+                    # Reconnexion transparente sur chaîne unique si le fournisseur coupe/gèle en cours de lecture réelle
+                    should_retry = (
+                        not session_transferred
+                        and not session.cancelled.is_set()
+                        and reconnects < 2
+                        and (outcome == "stalled" or (outcome in ("failed", "ended") and session.bytes >= 256 * 1024))
+                        and not self.busy_wait(session.provider)
+                    )
+                    if not should_retry:
+                        return
+                    reconnects += 1
+                    session.switches += 1
+                    LOG.info("Reconnexion automatique sur chaîne unique %s (%s, tentative %d/2)",
+                             track[1], outcome, reconnects)
+                    time.sleep(1.0)
                 return
-            with urlopen(request, timeout=45) as upstream:
-                try:
-                    tune_stream_socket(upstream.fp.raw._sock)
-                except AttributeError:
-                    pass
-                if session is not None:
-                    session.attach(upstream.close)
-                self.send_response(upstream.status)
-                for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
-                            "Last-Modified", "ETag"):
-                    value = upstream.headers.get(key)
-                    if value:
-                        self.send_header(key, value)
-                if not upstream.headers.get("Content-Type"):
-                    self.send_header("Content-Type", default_type)
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                headers_sent = True
-                if head_only:
-                    return
-                reader = getattr(upstream, "read1", upstream.read)
-                while True:
-                    if session is not None and session.cancelled.is_set():
-                        break
+            reconnects = 0
+            while True:
+                with urlopen(request, timeout=45) as upstream:
                     try:
-                        chunk = reader(64 * 1024)
-                    except Exception:
-                        if session is not None and session.cancelled.is_set():
-                            break
-                        raise
-                    if not chunk:
-                        break
-                    try:
-                        self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError, socket.timeout):
-                        break
+                        tune_stream_socket(upstream.fp.raw._sock)
+                        if live_stall is not None:
+                            upstream.fp.raw._sock.settimeout(live_stall)
+                    except AttributeError:
+                        pass
                     if session is not None:
-                        session.touch(len(chunk))
-                    elif touch is not None:
-                        touch.touch(len(chunk))
+                        session.attach(upstream.close)
+                    was_streaming = headers_sent
+                    if not headers_sent:
+                        self.send_response(upstream.status)
+                        for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges",
+                                    "Last-Modified", "ETag"):
+                            value = upstream.headers.get(key)
+                            if value:
+                                self.send_header(key, value)
+                        if not upstream.headers.get("Content-Type"):
+                            self.send_header("Content-Type", default_type)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        headers_sent = True
+                    if head_only:
+                        return
+                    reader = getattr(upstream, "read1", upstream.read)
+                    need_align = was_streaming and is_live
+                    end_reason = "ended"
+                    while True:
+                        if session is not None and session.cancelled.is_set():
+                            end_reason = "cancelled"
+                            break
+                        try:
+                            chunk = reader(64 * 1024)
+                        except (socket.timeout, TimeoutError):
+                            end_reason = "stalled"
+                            break
+                        except Exception:
+                            if session is not None and session.cancelled.is_set():
+                                end_reason = "cancelled"
+                                break
+                            if is_live and headers_sent:
+                                end_reason = "failed"
+                                break
+                            raise
+                        if not chunk:
+                            end_reason = "ended"
+                            break
+                        if need_align:
+                            aligned = _ts_align(chunk)
+                            if aligned:
+                                chunk = aligned
+                            need_align = False
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                            end_reason = "client"
+                            break
+                        if session is not None:
+                            session.touch(len(chunk))
+                        elif touch is not None:
+                            touch.touch(len(chunk))
+                should_retry = (
+                    is_live and session is not None and not session.cancelled.is_set()
+                    and reconnects < 2
+                    and (end_reason == "stalled" or (end_reason in ("failed", "ended") and session.bytes >= 256 * 1024))
+                    and not self.busy_wait(session.provider)
+                )
+                if not should_retry:
+                    break
+                reconnects += 1
+                session.switches += 1
+                LOG.info("Reconnexion automatique sur chaîne unique %s (%s, tentative %d/2)",
+                         track[1], end_reason, reconnects)
+                time.sleep(1.0)
         except HTTPError as exc:
             LOG.warning("Upstream stream error status=%s", exc.code)
             if exc.code in BUSY_CODES and track:
@@ -2434,8 +2499,17 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.monotonic()
             try:
                 raw, final_url = self._fetch_hls_manifest(url, timeout=timeout, use_cache=(idx == 0))
-                if not raw.decode("utf-8", "replace").lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
+                manifest_text = raw.decode("utf-8", "replace")
+                if not manifest_text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
                     raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")
+                freeze = getattr(self.hls, "freeze", None)
+                if has_next and freeze is not None and freeze.check(session, sid, manifest_text):
+                    LOG.warning("Flux HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule sur secours", sid)
+                    freeze.reset(session, sid)
+                    if health is not None:
+                        health.record_failure(sid)
+                    last_err = "Flux HLS figé en boucle"
+                    continue
             except HTTPError as exc:
                 LOG.warning("Upstream HLS error status=%s", exc.code)
                 if exc.code in BUSY_CODES:
@@ -2516,10 +2590,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(fallback_ids) > 1:
                 try:
                     raw, final_url = self._fetch_hls_manifest(url, timeout=self.config.failover_connect_seconds)
+                    manifest_text = raw.decode("utf-8", "replace")
+                    freeze = getattr(self.hls, "freeze", None)
+                    if freeze is not None and active_sid and freeze.check(session, active_sid, manifest_text):
+                        LOG.warning("Sous-manifeste HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule", active_sid)
+                        freeze.reset(session, active_sid)
+                        raise ValueError("Flux HLS figé en boucle")
                     self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only)
                     return True
                 except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
-                    # Sous-manifeste HS en cours de lecture : tenter une source de secours avec EXT-X-DISCONTINUITY.
+                    # Sous-manifeste HS ou figé en cours de lecture : tenter une source de secours avec EXT-X-DISCONTINUITY.
                     alts = [s for s in fallback_ids if s != active_sid]
                     if alts:
                         health = getattr(self.streams, "health", None)
@@ -2574,6 +2654,15 @@ class Handler(BaseHTTPRequestHandler):
                                                             self.config.proxies(), settings.local_networks(self.config))
         access.observe(self.client_address[0], self.headers, self.config.proxies())
         if path == "/health" and not self.remote:
+            if qs.get("detail", [""])[0] == "1":
+                payload = {
+                    "ok": True,
+                    "version": __version__,
+                    "active_streams": self.streams.count() if self.streams is not None else 0,
+                    "tunnel_connected": tunnel.active(),
+                    **runtime_metrics(self.config.data_dir),
+                }
+                return self.send_json(payload, head_only=head_only)
             return self.response(HTTPStatus.OK, b"OK\n", "text/plain; charset=utf-8", head_only=head_only)
         if self.remote:
             if not self.config.remote_access and not tunnel.active():
@@ -2950,7 +3039,8 @@ def make_streams(config: Config, api: XtreamAPI) -> StreamManager:
     def limit_for(provider: str) -> int:
         return config.max_connections if config.max_connections >= 0 else api.max_connections_hint(provider)
     return StreamManager(limit_for, takeover=config.stream_takeover,
-                         history_path=str(Path(config.data_dir) / "history.json"))
+                         history_path=str(Path(config.data_dir) / "history.json"),
+                         health_path=str(Path(config.data_dir) / "health.json"))
 
 
 def make_series(config: Config, api: XtreamAPI) -> SeriesCache:
@@ -3087,6 +3177,14 @@ def main() -> None:
             alerts.current().stop()
         if tunnel.current() is not None:
             tunnel.current().stop(disable=False)
+        hub_inst = getattr(server.RequestHandlerClass, "hub", None)
+        if hub_inst is not None:
+            hub_inst.close_all()
+        if streams is not None:
+            streams.close_all()
+        hls_inst = getattr(server.RequestHandlerClass, "hls", None)
+        if hls_inst is not None and getattr(hls_inst, "pool", None) is not None:
+            hls_inst.pool.close_all()
         series.close()
         if getattr(epg, "api_cache", None) is not None:
             epg.api_cache.close()

@@ -209,16 +209,95 @@ class VersionHealth:
     BASE_QUARANTINE = 30 * 60   # 30 min la première fois
     MAX_QUARANTINE = 2 * 3600   # 2 h maximum (jamais bloqué définitivement)
 
-    def __init__(self) -> None:
+    SAVE_INTERVAL = 60.0        # au plus une écriture disque par minute (sauf reset / arrêt)
+
+    def __init__(self, path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
+        self._path = Path(path) if path else None
+        self._last_saved = 0.0
         self._fails: dict[str, list[float]] = {}
         self._until: dict[str, float] = {}
         self._level: dict[str, int] = {}
         self._metrics: dict[str, dict[str, float]] = {}  # sid -> {"ttfb_ms": float, "bitrate_bps": float, "samples": int}
+        if self._path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        if self._path is None:
+            return
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+        except (OSError, ValueError, TypeError):
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        with self._lock:
+            for sid, item in (data.get("quarantine") or {}).items():
+                if not isinstance(item, dict):
+                    continue
+                rem = float(item.get("until_ts") or 0) - now_wall
+                if 5.0 < rem <= self.MAX_QUARANTINE + 60:
+                    self._until[str(sid)] = now_mono + rem
+                    self._level[str(sid)] = max(0, min(3, int(item.get("level") or 1)))
+            for sid, m in list((data.get("metrics") or {}).items())[:2000]:
+                if not isinstance(m, dict):
+                    continue
+                ttfb = float(m.get("ttfb_ms") or 0)
+                bps = float(m.get("bitrate_bps") or 0)
+                samples = int(m.get("samples") or 0)
+                if ttfb > 0 or bps > 0:
+                    self._metrics[str(sid)] = {
+                        "ttfb_ms": max(0.0, min(60_000.0, ttfb)),
+                        "bitrate_bps": max(0.0, bps),
+                        "samples": max(0, samples),
+                    }
+
+    def save(self, *, force: bool = False) -> None:
+        """Persiste les quarantaines encore valides et métriques TTFB sur disque (sans aucun secret)."""
+        if self._path is None:
+            return
+        now_mono = time.monotonic()
+        if not force and now_mono - self._last_saved < self.SAVE_INTERVAL:
+            return
+        now_wall = time.time()
+        with self._lock:
+            if not force and now_mono - self._last_saved < self.SAVE_INTERVAL:
+                return
+            self._last_saved = now_mono
+            quarantine = {
+                sid: {"until_ts": round(now_wall + (until - now_mono), 1), "level": self._level.get(sid, 1)}
+                for sid, until in self._until.items()
+                if until > now_mono + 5.0
+            }
+            metrics = {
+                sid: {
+                    "ttfb_ms": round(e["ttfb_ms"], 1),
+                    "bitrate_bps": int(round(e["bitrate_bps"])),
+                    "samples": int(e["samples"]),
+                }
+                for sid, e in list(self._metrics.items())[:2000]
+                if e.get("ttfb_ms", 0) > 0 or e.get("bitrate_bps", 0) > 0
+            }
+        payload = {"saved_at": int(now_wall), "quarantine": quarantine, "metrics": metrics}
+        tmp = self._path.with_suffix(".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._path)
+        except OSError:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
     def record_failure(self, stream_id: str, *, now: float | None = None) -> int:
         sid = str(stream_id)
         now = time.monotonic() if now is None else now
+        quarantined = 0
         with self._lock:
             recent = [t for t in self._fails.get(sid, ()) if now - t <= self.WINDOW]
             recent.append(now)
@@ -228,15 +307,18 @@ class VersionHealth:
                 duration = min(self.MAX_QUARANTINE, self.BASE_QUARANTINE * (2 ** lvl))
                 self._until[sid] = now + duration
                 self._level[sid] = lvl + 1
-                return int(duration)
-            return 0
+                quarantined = int(duration)
+        if quarantined:
+            self.save()
+        return quarantined
 
     def record_success(self, stream_id: str) -> None:
         sid = str(stream_id)
+        changed = False
         with self._lock:
-            self._fails.pop(sid, None)
-            self._until.pop(sid, None)
-            self._level.pop(sid, None)
+            changed = bool(self._until.pop(sid, None) or self._fails.pop(sid, None) or self._level.pop(sid, None))
+        if changed:
+            self.save()
 
     def record_metrics(self, stream_id: str, *, ttfb_ms: float | None = None,
                        bitrate_bps: float | None = None) -> None:
@@ -258,6 +340,7 @@ class VersionHealth:
             if bitrate_bps is not None and bitrate_bps > 0:
                 val = float(bitrate_bps)
                 entry["bitrate_bps"] = val if entry["bitrate_bps"] <= 0 else (1 - alpha) * entry["bitrate_bps"] + alpha * val
+        self.save()
 
     def metrics(self, stream_id: str) -> dict | None:
         with self._lock:
@@ -343,6 +426,7 @@ class VersionHealth:
                 self._until.clear()
                 self._level.clear()
                 self._metrics.clear()
+        self.save(force=True)
 
     def snapshot(self, *, now: float | None = None) -> dict[str, int]:
         now = time.monotonic() if now is None else now
@@ -358,11 +442,12 @@ class VersionHealth:
 
 class StreamManager:
     def __init__(self, limit_for: Callable[[str], int], *, takeover: bool = True, history_path: str | None = None,
+                 health_path: str | None = None,
                  reservation_for: Callable[[str], tuple[str, int] | None] | None = None):
         self._limit_for = limit_for
         self._reservation_for = reservation_for
         self.takeover = takeover
-        self.health = VersionHealth()
+        self.health = VersionHealth(health_path)
         self._lock = threading.Lock()
         self._sessions: dict[int, StreamSession] = {}
         self._cooldown: dict[tuple[str, str, str, str], float] = {}
@@ -700,6 +785,21 @@ class StreamManager:
         with self._lock:
             self._expire()
             return (client, device, kind, item_id) in self._cooldown
+
+    def close_all(self) -> int:
+        """Arrêt propre (SIGTERM) : coupe toutes les sessions fournisseur et persiste l'état de santé."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.cancel()
+            if session.virtual:
+                self._record(session)
+        for session in sessions:
+            if not session.virtual:
+                session.closed.wait(1.0)
+        self.health.save(force=True)
+        return len(sessions)
 
 
 def _ts_align(chunk: bytes) -> bytes:
@@ -1195,4 +1295,15 @@ class LiveHub:
         with self._lock:
             self._pumps[sid] = pump
         return pump, entry
+
+    def close_all(self) -> int:
+        """Ferme immédiatement toutes les pompes actives ou en grâce (arrêt propre du conteneur)."""
+        with self._lock:
+            pumps = list(self._pumps.values())
+            self._pumps.clear()
+        for pump in pumps:
+            pump.force_close()
+        for pump in pumps:
+            pump.session.closed.wait(1.0)
+        return len(pumps)
 

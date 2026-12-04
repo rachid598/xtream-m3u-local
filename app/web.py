@@ -22,6 +22,7 @@ import time
 from .builder import CUSTOM_PREFIX, FAVORITES_GROUP, add_favorites, display_logo, normalize, regional_group_key, select_items
 from .custom import SLUG_RE, uses
 from .epg import EpgUnavailable, read_schedule, xml_channel_id
+from .httputil import runtime_metrics as httputil_runtime_metrics
 from .server import KINDS, Config, UpstreamError, XtreamAPI, live_channels_in_order, order_entries, redact, redact_raw
 from .devices import DeviceStore, InvalidDevice, is_blocked as device_is_blocked, is_schedule_blocked
 from .streams import StreamManager
@@ -1061,6 +1062,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "catalog_updated_at": int(self.api.updated_at) if self.api.updated_at else None,
             "catalog_error": self.api.last_error,
             "categories_error": self.api.categories_error,
+            "runtime": httputil_runtime_metrics(self.config.data_dir),
             "data_file": str(self.store.path),
             "series_cache": self.series.stats() if self.series is not None else None,
             "epg_mode": self.config.epg_source,

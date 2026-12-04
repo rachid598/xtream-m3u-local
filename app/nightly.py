@@ -202,6 +202,116 @@ def run_channel_audit(api, store, streams, config, *, max_channels: int = AUDIT_
         _AUDIT_LOCK.release()
 
 
+def cleanup_disk_cache(data_dir: str | Path, *, store=None, max_vod_age_days: int = 14,
+                       max_logo_mb: int = 80) -> dict:
+    """Nettoyage doux du cache disque Unraid : vieilles fiches VOD, guides EPG orphelins, excédent de logos."""
+    root = Path(data_dir)
+    removed = {"vod_info": 0, "epg_orphans": 0, "logos": 0, "freed_bytes": 0}
+    now = time.time()
+
+    # 1) Fiches VOD périmées (> 14 jours)
+    vod_dir = root / "cache" / "vod_info"
+    if vod_dir.is_dir():
+        cutoff = now - max(1, int(max_vod_age_days)) * 86400
+        try:
+            for p in vod_dir.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    if st.st_mtime < cutoff:
+                        p.unlink()
+                        removed["vod_info"] += 1
+                        removed["freed_bytes"] += st.st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    # 2) Guides EPG filtrés de playlists supprimées (p-<slug>.xml / .xml.gz / .sig, hors _all)
+    epg_dir = root / "epg"
+    if store is not None and epg_dir.is_dir():
+        try:
+            valid_slugs = {str(p.get("slug") or "") for p in store.list() if isinstance(p, dict)} | {"_all"}
+        except Exception:
+            valid_slugs = None
+        if valid_slugs is not None:
+            try:
+                for p in epg_dir.iterdir():
+                    name = p.name
+                    if not name.startswith("p-"):
+                        continue
+                    slug = name[2:]
+                    for suffix in (".xml.gz", ".xml", ".sig"):
+                        if slug.endswith(suffix):
+                            slug = slug[:-len(suffix)]
+                            break
+                    else:
+                        continue
+                    if slug not in valid_slugs:
+                        try:
+                            sz = p.stat().st_size
+                            p.unlink()
+                            removed["epg_orphans"] += 1
+                            removed["freed_bytes"] += sz
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+    # 3) Plafonnement du cache d'images de logos (éviction des plus anciens fichiers)
+    logo_dir = root / "cache" / "logos" / "img"
+    max_logo_bytes = max(1, int(max_logo_mb)) * 1024 * 1024
+    if logo_dir.is_dir():
+        files: list[tuple[float, int, Path]] = []
+        total_logo = 0
+        try:
+            for p in logo_dir.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    files.append((st.st_mtime, st.st_size, p))
+                    total_logo += st.st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        if total_logo > max_logo_bytes:
+            files.sort(key=lambda item: item[0])  # plus anciens d'abord
+            for _, sz, p in files:
+                if total_logo <= max_logo_bytes:
+                    break
+                try:
+                    p.unlink()
+                    total_logo -= sz
+                    removed["logos"] += 1
+                    removed["freed_bytes"] += sz
+                except OSError:
+                    pass
+    if removed["vod_info"] or removed["epg_orphans"] or removed["logos"]:
+        LOG.info("Ménage cache disque : %d VOD, %d EPG orphelin(s), %d logo(s) supprimé(s) (%.1f Mo libérés)",
+                 removed["vod_info"], removed["epg_orphans"], removed["logos"],
+                 removed["freed_bytes"] / (1024 * 1024))
+    return removed
+
+
+def _maybe_weekly_cleanup(data_dir: str | Path, store) -> None:
+    stamp = Path(data_dir) / "cache" / ".last_cleanup"
+    now = time.time()
+    try:
+        if stamp.is_file() and now - stamp.stat().st_mtime < 7 * 86400:
+            return
+    except OSError:
+        pass
+    cleanup_disk_cache(data_dir, store=store)
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(str(int(now)), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def run_once(api, series, store, config, *, streams=None, alerts_mgr=None) -> dict:
     """Une passe de mise à jour (appelée la nuit). Retourne un petit bilan pour le journal."""
     from . import settings
@@ -225,6 +335,7 @@ def run_once(api, series, store, config, *, streams=None, alerts_mgr=None) -> di
                                         known_path=Path(config.data_dir) / "cache" / "series_known.json")
     if settings.nightly_probe():
         done["audit"] = run_channel_audit(api, store, streams, config, alerts_mgr=alerts_mgr)
+    _maybe_weekly_cleanup(config.data_dir, store)
     return done
 
 

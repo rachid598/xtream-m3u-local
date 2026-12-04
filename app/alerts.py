@@ -990,6 +990,17 @@ class AlertManager:
         if bm is not None:
             snaps = bm.list()
             lines.append(f"• Sauvegardes locales : {len(snaps)} instantané(s)")
+        # Santé conteneur (RAM, uptime, threads, cache disque)
+        try:
+            from .httputil import runtime_metrics
+            m = runtime_metrics(str(self.path.parent))
+            up = _fmt_duration(m["uptime_seconds"])
+            lines.append(
+                f"• Conteneur : {m['ram_mb']:.0f} Mo RAM · uptime {up} · "
+                f"{m['threads']} threads · cache {m['cache_mb']:.1f} Mo"
+            )
+        except Exception:
+            pass
         return "\n".join(lines)
 
     def handle_backup_command(self, store=None, devices=None, backup_mgr=None) -> str:
@@ -1278,6 +1289,8 @@ class AlertManager:
                     self.enforce_schedules(devices, streams)
                     if now_m - last_tunnel >= TUNNEL_CHECK_EVERY:
                         last_tunnel = now_m
+                        if tunnel_mgr is not None and hasattr(tunnel_mgr, "check_health"):
+                            tunnel_mgr.check_health()
                         self.check_tunnel(tunnel_mgr)
                         self.check_weekly(api, streams)
                         bm = backup_mgr or backups.current()
