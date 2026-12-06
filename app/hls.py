@@ -12,6 +12,7 @@ Aucune URL du fournisseur (ni identifiant, ni jeton) n'est transmise au lecteur.
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import re
 import secrets
@@ -253,24 +254,32 @@ def parse_hls_progress(manifest_text: str) -> tuple[str, float] | None:
 
 
 class HlsFreezeTracker:
-    """Détecte un flux HLS en direct « figé en boucle » (``#EXT-X-MEDIA-SEQUENCE`` bloqué > ~24–45 s)."""
+    """Détecte un flux HLS en direct figé :
+    - ``#EXT-X-MEDIA-SEQUENCE`` bloqué > ~24–45 s (mémorisé par source même si l'utilisateur zappe et revient) ;
+    - ≥ 2 segments consécutifs en erreur ou vides ;
+    - ≥ 3 URL de segments différentes renvoyant exactement le même contenu (tampon figé en boucle).
+    """
 
-    def __init__(self, *, min_freeze_seconds: float = 24.0, max_freeze_seconds: float = 45.0):
+    def __init__(self, *, min_freeze_seconds: float = 24.0, max_freeze_seconds: float = 45.0,
+                 max_gap_seconds: float = 120.0):
         self.min_freeze_seconds = max(5.0, float(min_freeze_seconds))
         self.max_freeze_seconds = max(self.min_freeze_seconds, float(max_freeze_seconds))
+        self.max_gap_seconds = max(self.max_freeze_seconds, float(max_gap_seconds))
         self._lock = threading.Lock()
-        # (session_id, source_sid) -> (progress_token, since_mono, last_seen_mono)
-        self._state: dict[tuple[int, str], tuple[str, float, float]] = {}
+        # source_sid -> (progress_token, since_mono, last_seen_mono)
+        self._state: dict[str, tuple[str, float, float]] = {}
+        # source_sid -> {"fails": int, "last_url": str, "last_hash": bytes, "same_count": int, "ts": float}
+        self._segs: dict[str, dict] = {}
 
     def check(self, session, source_sid: str, manifest_text: str, *, now: float | None = None) -> bool:
         """Retourne ``True`` si le manifeste en direct n'a plus avancé au-delà du seuil de gel."""
         parsed = parse_hls_progress(manifest_text)
-        if parsed is None or session is None or not source_sid:
+        if parsed is None or not source_sid:
             return False
         token, target = parsed
         threshold = min(self.max_freeze_seconds, max(self.min_freeze_seconds, target * 3.5))
         now = time.monotonic() if now is None else now
-        key = (id(session), str(source_sid))
+        key = str(source_sid)
         with self._lock:
             if len(self._state) > 500:
                 cutoff = now - 300.0
@@ -278,22 +287,58 @@ class HlsFreezeTracker:
                     if entry[2] < cutoff:
                         self._state.pop(old_k, None)
             prev = self._state.get(key)
-            if prev is None or prev[0] != token:
+            if prev is None or prev[0] != token or (now - prev[2]) > self.max_gap_seconds:
                 self._state[key] = (token, now, now)
                 return False
             self._state[key] = (token, prev[1], now)
             return (now - prev[1]) >= threshold
 
-    def reset(self, session, source_sid: str | None = None) -> None:
-        if session is None:
-            return
-        sid_id = id(session)
+    def record_segment(self, source_sid: str, seg_url: str, body: bytes = b"", *,
+                       ok: bool = True, now: float | None = None) -> str:
+        """Observe un segment HLS. Retourne ``""`` si sain ou ``"seg-fail"`` / ``"seg-loop"`` si figé."""
+        if not source_sid:
+            return ""
+        now = time.monotonic() if now is None else now
+        key = str(source_sid)
+        with self._lock:
+            if len(self._segs) > 500:
+                cutoff = now - 300.0
+                for old_k, st in list(self._segs.items()):
+                    if st.get("ts", 0.0) < cutoff:
+                        self._segs.pop(old_k, None)
+            st = self._segs.get(key)
+            if st is None or (now - st.get("ts", 0.0)) > self.max_gap_seconds:
+                st = {"fails": 0, "last_url": "", "last_hash": b"", "same_count": 0, "ts": now}
+                self._segs[key] = st
+            st["ts"] = now
+            if not ok or len(body) < 188:
+                st["fails"] = int(st["fails"]) + 1
+                if st["fails"] >= 2:
+                    return "seg-fail"
+                return ""
+            st["fails"] = 0
+            if seg_url and seg_url != st["last_url"]:
+                fp = hashlib.sha1(body[:8192]).digest() + len(body).to_bytes(4, "big", signed=False)
+                if fp == st["last_hash"]:
+                    st["same_count"] = int(st["same_count"]) + 1
+                    st["last_url"] = seg_url
+                    if st["same_count"] >= 2:  # 3 URLs distinctes d'affilée au contenu identique
+                        return "seg-loop"
+                else:
+                    st["last_hash"] = fp
+                    st["same_count"] = 0
+                    st["last_url"] = seg_url
+            return ""
+
+    def reset(self, session=None, source_sid: str | None = None) -> None:
         with self._lock:
             if source_sid is not None:
-                self._state.pop((sid_id, str(source_sid)), None)
-            else:
-                for k in [k for k in self._state if k[0] == sid_id]:
-                    self._state.pop(k, None)
+                key = str(source_sid)
+                self._state.pop(key, None)
+                self._segs.pop(key, None)
+            elif session is None:
+                self._state.clear()
+                self._segs.clear()
 
 
 class HlsRegistry:

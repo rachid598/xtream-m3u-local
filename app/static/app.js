@@ -1240,9 +1240,9 @@
     if ($('opt-adult').checked) parts.push('Sans 18+');
     if ($('opt-clean-names').checked) parts.push('Mode Décodeur');
     if ($('opt-hq-logos').checked) parts.push('Logos HQ');
-    const failoverActive = $('opt-failover').checked && $('opt-dedupe').checked && $('opt-live-format').value !== 'hls';
+    const failoverActive = $('opt-failover').checked && $('opt-dedupe').checked;
     if (failoverActive) parts.push('Bascule auto');
-    $('opt-failover-hint').classList.toggle('warn-text', $('opt-failover').checked && (!$('opt-dedupe').checked || $('opt-live-format').value === 'hls'));
+    $('opt-failover-hint').classList.toggle('warn-text', $('opt-failover').checked && !$('opt-dedupe').checked);
     $('opt-failover-any').disabled = !$('opt-failover').checked;
     $('opt-adaptive-failover').disabled = !$('opt-failover').checked;
     $('opt-uhd').disabled = !$('opt-dedupe').checked;
@@ -3295,6 +3295,22 @@
             s.viewers > 1 ? h('span', { class: 'badge ok', text: `🔗 Partagé (${s.viewers} écrans · 1 connexion)` }) : null,
             isBackup ? h('span', { class: 'badge', text: `🛡️ Secours (${sourceName(s.consumer_profile)})` }) : null),
           h('span', { class: 's-meta', text: `${KIND_LABEL[s.kind] || s.kind} · ${devicesLabel} · depuis ${formatDuration(s.seconds)}${rateTxt} · ${formatBytes(s.bytes)}${s.switches ? ` · ${plural(s.switches, 'bascule', 'bascules')}` : ''}${hasMultipleSources() ? ` · ${sourceName(s.provider)}` : ''}` })),
+        (s.kind === 'live' || s.kind === 'hls') ? h('button', {
+          type: 'button',
+          class: 'btn small ghost',
+          text: '🔁 Secours',
+          title: 'Signaler cette source comme figée (quarantaine 2 h) et forcer la bascule vers une version de secours',
+          onclick: async (event) => {
+            event.target.disabled = true;
+            try {
+              await request(`/api/streams/${s.id}/switch`, 'POST');
+              toast('Source mise en quarantaine (2 h) · bascule vers le secours demandée');
+            } catch (error) {
+              toast(error.message, 'error');
+            }
+            loadStreams();
+          },
+        }) : null,
         h('button', { type: 'button', class: 'btn small danger', text: 'Arrêter', onclick: async (event) => {
           event.target.disabled = true;
           try { await request(`/api/streams/${s.id}/stop`, 'POST'); toast('Lecture arrêtée'); } catch (error) { toast(error.message, 'error'); }
