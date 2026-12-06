@@ -44,6 +44,7 @@ BOT_COMMANDS = [
     {"command": "diag", "description": "Diagnostic rapide (abonnements, tunnel, EPG, sauvegardes)"},
     {"command": "backup", "description": "Recevoir la sauvegarde JSON (playlists + appareils)"},
     {"command": "recap", "description": "Récapitulatif des 7 derniers jours"},
+    {"command": "bascule", "description": "Signaler une chaîne figée (quarantaine 2 h) et basculer sur le secours"},
     {"command": "stop", "description": "Couper une lecture en cours (/stop <id ou nom>)"},
     {"command": "aide", "description": "Afficher la liste des commandes"},
 ]
@@ -647,6 +648,7 @@ class AlertManager:
             "• /diag — Diagnostic rapide (abonnements, tunnel, EPG, sauvegardes)",
             "• /backup — Recevoir la sauvegarde JSON (playlists + appareils)",
             "• /recap — Récapitulatif complet des 7 derniers jours",
+            "• /bascule [id ou nom] — Signaler une chaîne figée (quarantaine 2 h) et forcer le secours",
             "• /stop <id ou nom> — Couper une lecture en cours (ex. /stop 4 ou /stop Chambre)",
             "• /aide — Afficher cette aide",
         ])
@@ -657,12 +659,13 @@ class AlertManager:
             {"text": "🩺 Santé", "callback_data": "sante"},
             {"text": "🔑 Abos", "callback_data": "abos"},
         ]]
-        stop_btns = []
         for s in active[:4]:
-            who = str(s.get("device") or s.get("client") or f"#{s.get('id')}")[:18]
-            stop_btns.append({"text": f"⏹ Couper {who}", "callback_data": f"stop:{s.get('id')}"})
-        for i in range(0, len(stop_btns), 2):
-            rows.append(stop_btns[i:i + 2])
+            who = str(s.get("device") or s.get("client") or f"#{s.get('id')}")[:16]
+            row = []
+            if s.get("kind") in ("live", "hls"):
+                row.append({"text": f"🔁 Secours {who}", "callback_data": f"switch:{s.get('id')}"})
+            row.append({"text": f"⏹ Couper {who}", "callback_data": f"stop:{s.get('id')}"})
+            rows.append(row)
         return {"inline_keyboard": rows}
 
     def build_live_status(self, api, tunnel_mgr=None, streams=None, devices=None) -> str:
@@ -1066,6 +1069,56 @@ class AlertManager:
             return f"⏹ {stopped} lecture(s) coupée(s) pour « {matched_label or token} »."
         return f"❓ Aucune lecture active trouvée pour « {token} »."
 
+    def handle_switch_command(self, arg: str, streams=None, devices=None) -> tuple[str, dict | None]:
+        """Signale une source figée (quarantaine 2 h) et force la bascule sur le secours sans cooldown."""
+        if streams is None:
+            return "🔁 Gestionnaire de lectures indisponible.", None
+        active = [s for s in streams.list() if s.get("kind") in ("live", "hls")]
+        if not active:
+            return "😴 Aucune lecture TV en direct en cours à basculer.", None
+        token = arg.lstrip("#").strip()
+        target = None
+        if not token:
+            if len(active) == 1:
+                target = active[0]
+            else:
+                lines = ["🔁 Quelle chaîne figée basculer sur le secours ? Choisis ci-dessous ou envoie /bascule <id ou nom> :"]
+                rows = []
+                for s in active[:8]:
+                    who = s.get("device") or (f"IP {s.get('client')}" if s.get("client") else "Sans code")
+                    lbl = s.get("label") or s.get("channel") or f"Flux {s.get('item_id', '?')}"
+                    lines.append(f"• /bascule {s.get('id')} — {who} → {lbl}")
+                    rows.append([{"text": f"🔁 {who[:14]} · {lbl[:18]}", "callback_data": f"switch:{s.get('id')}"}])
+                return "\n".join(lines), {"inline_keyboard": rows}
+        elif token.isdigit():
+            sid = int(token)
+            target = next((s for s in active if int(s.get("id") or -1) == sid), None)
+        else:
+            needle = token.lower()
+            for s in active:
+                haystack = [
+                    str(s.get("device") or ""),
+                    *(str(d) for d in (s.get("devices") or [])),
+                    str(s.get("channel") or ""),
+                    str(s.get("label") or ""),
+                ]
+                if any(needle in h.lower() for h in haystack if h):
+                    target = s
+                    break
+        if target is None:
+            return f"❓ Aucune lecture en direct trouvée pour « {token} ».", None
+        info = streams.force_switch(int(target["id"]))
+        if info is None:
+            return f"❓ La lecture #{target.get('id')} s'est déjà arrêtée.", None
+        who = info.get("device") or info.get("client") or "lecteur"
+        ch = info.get("channel") or f"#{info['id']}"
+        mins = max(1, int(info.get("duration") or 7200) // 60)
+        return (
+            f"🔁 Source #{info['bad_sid']} de « {ch} » ({who}) mise en quarantaine ({mins} min). "
+            "Le lecteur bascule sur la version de secours dès reconnexion ou zapping.",
+            None,
+        )
+
     def handle_command_rich(self, text: str, *, api=None, tunnel_mgr=None, streams=None, devices=None,
                             store=None, epg=None, guard=None, backup_mgr=None) -> tuple[str | None, dict | None]:
         """Traite une commande slash Telegram et retourne ``(texte, reply_markup_ou_None)``."""
@@ -1114,6 +1167,8 @@ class AlertManager:
             return (msg or None), None
         if cmd in ("/recap", "/weekly", "/semaine"):
             return self.build_weekly_summary(api, streams), None
+        if cmd in ("/bascule", "/secours", "/fige", "/figee", "/switch"):
+            return self.handle_switch_command(arg, streams, devices)
         if cmd in ("/stop", "/couper"):
             return self.handle_stop_command(arg, streams, devices), None
         if cmd in ("/aide", "/help", "/start"):
@@ -1161,6 +1216,11 @@ class AlertManager:
             n = g.unblock(None) if g is not None else 0
             return (f"{n} IP débloquée(s)", self.build_tunnel_status(tunnel_mgr, devices, guard=g),
                     {"inline_keyboard": [[{"text": "🔄 Actualiser", "callback_data": "tunnel"}]]})
+        if cb.startswith("switch:"):
+            sid = cb.split(":", 1)[1].strip()
+            toast_txt, _ = self.handle_switch_command(sid, streams, devices)
+            active = streams.list() if streams is not None else []
+            return toast_txt, self.build_live_status(api, tunnel_mgr, streams, devices), self._live_status_markup(active)
         if cb.startswith("stop:"):
             sid = cb.split(":", 1)[1].strip()
             toast_txt = self.handle_stop_command(sid, streams, devices)

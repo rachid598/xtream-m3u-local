@@ -35,7 +35,7 @@ from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_qual
 from .providers import UnknownProvider
 from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
                   rewrite_manifest, segment_ext)
-from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager, _ts_align
+from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector, _ts_align
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
 from .epg import (DEFAULT_EPG_GUIDES, EPG_MODES, GENERIC_EPG_CHANNELS, EpgCache, EpgUnavailable,
                   normalize_listings, xml_channel_id)
@@ -310,6 +310,7 @@ class Config:
     stream_takeover: bool = True
     share_streams: bool = True       # SHARE_STREAMS : 1 connexion fournisseur partagée si 2 TV regardent la même chaîne
     failover_stall_seconds: float = 6.0   # bascule automatique : flux muet pendant N s → version suivante
+    failover_freeze_seconds: float = 12.0 # garde-fou MPEG-TS : flux figé (PTS/paquets nuls/sans vidéo/bas débit) → bascule
     failover_connect_seconds: float = 8.0 # timeout d'ouverture rapide quand une version de secours existe
     failover_slow_ratio: float = 0.35     # … ou débit < 35 % du meilleur débit observé (2 fenêtres de suite) ; 0 = jamais
     failover_return_minutes: int = 10     # sur une version de secours : retenter la meilleure après N min (0 = jamais)
@@ -403,6 +404,7 @@ class Config:
             stream_takeover=_env_bool("STREAM_TAKEOVER", True),
             share_streams=_env_bool("SHARE_STREAMS", True),
             failover_stall_seconds=float(min(60, max(2, _env_int("FAILOVER_STALL_SECONDS", 6)))),
+            failover_freeze_seconds=float(min(60, max(0, _env_int("FAILOVER_FREEZE_SECONDS", 12)))),
             failover_connect_seconds=float(min(45, max(3, _env_int("FAILOVER_CONNECT_SECONDS", 8)))),
             failover_slow_ratio=min(90, max(0, _env_int("FAILOVER_SLOW_PERCENT", 35))) / 100,
             failover_return_minutes=min(240, max(0, _env_int("FAILOVER_RETURN_MINUTES", 10))),
@@ -1754,15 +1756,22 @@ class Handler(BaseHTTPRequestHandler):
         if q_prof and len(ids) > 1:
             ids = order_by_quality_profile(ids, names, q_prof)
         health = getattr(self.streams, "health", None)
-        if adaptive and health is not None and len(ids) > 1:
-            q_scores = {sid: channel_quality(names[sid]) for sid in ids}
-            ids = health.reorder(ids, quality_scores=q_scores)
+        if health is not None and len(ids) > 1:
+            if adaptive:
+                q_scores = {sid: channel_quality(names[sid]) for sid in ids}
+                ids = health.reorder(ids, quality_scores=q_scores)
+            else:
+                # Toujours écarter les sources explicitement mises en quarantaine (gel détecté ou bascule manuelle)
+                ids = health.reorder_quarantined(ids)
         providers_in_ids = [self.api.provider_of(sid) for sid in ids]
         multi_provider = len(set(providers_in_ids)) > 1
         reconnect = self.config.failover_mode == "reconnect"
         memory = self.failover_memory
         now = time.monotonic()
         remembered = memory.get(ids[0]) if reconnect else None
+        if remembered and health is not None and health.quarantined_seconds(remembered["sid"]) > 0:
+            memory.pop(ids[0], None)
+            remembered = None
         if remembered and (remembered["sid"] not in ids or now >= remembered["until"]):
             if remembered["sid"] != ids[0]:
                 remembered = {"sid": ids[0], "until": now + 6 * 3600, "wait": remembered["wait"], "trial": now}
@@ -1847,12 +1856,14 @@ class Handler(BaseHTTPRequestHandler):
         state: dict = {"headers_sent": headers_done, "transferred": False}
         switches, tried, max_switches = 0, 0, 2 * len(ids)
         session.channel = names[ids[0]]
+        session.has_backups = len(ids) > 1
         base_wait = self.config.failover_return_minutes * 60
         wait_best = remembered["wait"] if remembered else base_wait
         outcome = ""
         try:
             while not session.cancelled.is_set():
                 sid = ids[index]
+                session.active_sid = sid
                 session.label = names[ids[0]] + (f" → secours {index}/{len(ids) - 1} ({names[sid]})" if index else "")
                 started = time.monotonic()
                 provider = self.api.provider_of(sid)
@@ -1870,6 +1881,7 @@ class Handler(BaseHTTPRequestHandler):
                     if fresh is not None:
                         session, state["transferred"] = fresh, False
                         session.channel = names[ids[0]]
+                        session.has_backups = len(ids) > 1
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
                     if outcome in ("client", "cancelled") and health is not None and time.monotonic() - started >= 60:
                         health.record_success(sid)
@@ -1884,7 +1896,7 @@ class Handler(BaseHTTPRequestHandler):
                     index, switches = 0, 0
                     continue
                 if health is not None and outcome != "full":
-                    health.record_failure(sid)
+                    health.record_failure(sid, immediate=(outcome == "frozen"))
                 trial = memory.get(ids[0], {}).get("trial") if reconnect else (started if index == 0 and switches == 0 else None)
                 if index == 0 and trial and time.monotonic() - trial < 60 and wait_best:
                     wait_best = min(wait_best * 2, 4 * 3600)
@@ -1929,8 +1941,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pump_live(self, sid: str, session, state: dict, *, return_after: float = 0,
                    multi_provider: bool = False, has_backup: bool = False) -> str:
-        """Relaie une version. Retourne client | cancelled | failed | stalled | slow | ended | best | busy."""
+        """Relaie une version. Retourne client | cancelled | failed | stalled | frozen | slow | ended | best | busy."""
         stall = self.config.failover_stall_seconds
+        freeze_sec = self.config.failover_freeze_seconds if has_backup else 0.0
         connect_timeout = (min(stall + 4, self.config.failover_connect_seconds)
                            if (has_backup and not state.get("headers_sent")) else (stall + 4))
         url = self.api.direct_stream(sid)
@@ -1962,6 +1975,7 @@ class Handler(BaseHTTPRequestHandler):
                 priority=device.get("priority", "normal"), device_id=device.get("id", ""),
                 stall_timeout=stall, slow_ratio=self.config.failover_slow_ratio,
                 warmup=SLOW_WARMUP, slow_windows_limit=SLOW_WINDOWS,
+                freeze_seconds=freeze_sec,
             )
 
             def send_headers_once(_pump) -> None:
@@ -1992,6 +2006,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 state["headers_sent"] = True
             reader = getattr(upstream, "read1", upstream.read)
+            freeze_det = (
+                TsFreezeDetector(freeze_seconds=freeze_sec,
+                                 low_bitrate_seconds=max(freeze_sec, freeze_sec + 2.0))
+                if freeze_sec > 0 else None
+            )
             window, window_start, slow_windows = 0, time.monotonic(), 0
             rates: list[float] = []
             started = window_start
@@ -2020,6 +2039,12 @@ class Handler(BaseHTTPRequestHandler):
                 session.touch(len(chunk))
                 window += len(chunk)
                 now = time.monotonic()
+                if freeze_det is not None:
+                    freeze_reason = freeze_det.feed(chunk, now=now)
+                    if freeze_reason:
+                        LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
+                                    sid, freeze_reason)
+                        return "frozen"
                 if return_after and now - started >= return_after:
                     return "best"
                 if now - window_start >= 10:
@@ -2394,6 +2419,23 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
                     self.close_connection = True
                 return
+        freeze = getattr(self.hls, "freeze", None)
+        active_sid = getattr(session, "_hls_active_sid", "") if session is not None else ""
+        has_hls_backups = bool(session is not None and len(getattr(session, "_hls_fallback_ids", ()) or ()) > 1)
+        is_media_seg = default_type in ("video/mp2t", "video/iso.segment", "video/mp4")
+
+        def _note_seg(body_bytes: bytes = b"", *, ok: bool = True) -> None:
+            if not (freeze is not None and active_sid and has_hls_backups and is_media_seg):
+                return
+            reason = freeze.record_segment(active_sid, upstream_url, body_bytes, ok=ok)
+            if reason:
+                LOG.warning("Segment HLS défectueux/figé sur %s (%s) : bascule au prochain manifeste",
+                            active_sid, reason)
+                session._hls_force_switch = active_sid
+                health = getattr(self.streams, "health", None)
+                if health is not None:
+                    health.record_failure(active_sid, immediate=True)
+
         try:
             status, final_url, hdrs, body = pool.fetch(
                 upstream_url,
@@ -2404,13 +2446,16 @@ class Handler(BaseHTTPRequestHandler):
             LOG.warning("Upstream HLS segment error status=%s", exc.code)
             if exc.code in BUSY_CODES and session is not None:
                 return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
+            _note_seg(ok=False)
             return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}", head_only=head_only)
         except ValueError:
             # Segment très gros (> 8 Mo) : relais en flux classique sans mise en cache RAM.
             return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
         except (URLError, TimeoutError, OSError, HTTPException):
             LOG.warning("Upstream HLS segment network failure")
+            _note_seg(ok=False)
             return self._error(502, "Segment HLS fournisseur inaccessible", head_only=head_only)
+        _note_seg(body, ok=True)
         if cache is not None:
             cache.put(cache_key, status, final_url, hdrs, body)
         ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
@@ -2446,6 +2491,9 @@ class Handler(BaseHTTPRequestHandler):
         mem_key = f"hls:{primary_id}"
         mem = self.failover_memory.get(mem_key)
         now = time.monotonic()
+        if mem and health is not None and health.quarantined_seconds(mem.get("sid", "")) > 0:
+            self.failover_memory.pop(mem_key, None)
+            mem = None
         if mem and mem.get("sid") in ids and now < mem.get("until", 0.0):
             chosen = mem["sid"]
             ids = [chosen, *(s for s in ids if s != chosen)]
@@ -2485,11 +2533,19 @@ class Handler(BaseHTTPRequestHandler):
             elif session is None:
                 return
 
+        session.channel = names[primary_id]
+        session.has_backups = len(ids) > 1
         prev_sid = getattr(session, "_hls_active_sid", "")
+        forced_bad = getattr(session, "_hls_force_switch", "")
         last_busy: tuple[int, int] | None = None
         last_err = "Flux HLS du fournisseur inaccessible"
         for idx, sid in enumerate(ids):
             has_next = idx + 1 < len(ids)
+            if forced_bad and sid == forced_bad and has_next:
+                session._hls_force_switch = ""
+                forced_bad = ""
+                last_err = "Segments HLS figés ou en erreur"
+                continue
             provider = self.api.provider_of(sid)
             if provider != session.provider:
                 if self.busy_wait(provider) or not self.streams.move(session, provider):
@@ -2507,7 +2563,7 @@ class Handler(BaseHTTPRequestHandler):
                     LOG.warning("Flux HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule sur secours", sid)
                     freeze.reset(session, sid)
                     if health is not None:
-                        health.record_failure(sid)
+                        health.record_failure(sid, immediate=True)
                     last_err = "Flux HLS figé en boucle"
                     continue
             except HTTPError as exc:
@@ -2532,7 +2588,6 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if health is not None:
                 health.record_metrics(sid, ttfb_ms=(time.monotonic() - t0) * 1000.0)
-            switched = bool(prev_sid and prev_sid != sid) or (idx > 0)
             if idx > 0:
                 session.switches += 1
                 session.label = f"{names[primary_id]} → secours HLS ({names[sid]})"
@@ -2540,9 +2595,11 @@ class Handler(BaseHTTPRequestHandler):
                     "sid": sid, "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
                 }
                 LOG.info("Bascule automatique HLS : %s → %s", ids[0], sid)
+            session.active_sid = sid
             session._hls_active_sid = sid
             session._hls_fallback_ids = ids
             session._hls_primary_id = primary_id
+            session._hls_force_switch = ""
             try:
                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
                                            discontinuity=bool(prev_sid and prev_sid != sid))
@@ -2588,13 +2645,19 @@ class Handler(BaseHTTPRequestHandler):
             fallback_ids = list(getattr(session, "_hls_fallback_ids", ()) or ())
             active_sid = getattr(session, "_hls_active_sid", "")
             if len(fallback_ids) > 1:
+                frozen_flag = False
                 try:
+                    if active_sid and getattr(session, "_hls_force_switch", "") == active_sid:
+                        session._hls_force_switch = ""
+                        frozen_flag = True
+                        raise ValueError("Segments HLS figés ou en erreur")
                     raw, final_url = self._fetch_hls_manifest(url, timeout=self.config.failover_connect_seconds)
                     manifest_text = raw.decode("utf-8", "replace")
                     freeze = getattr(self.hls, "freeze", None)
                     if freeze is not None and active_sid and freeze.check(session, active_sid, manifest_text):
                         LOG.warning("Sous-manifeste HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule", active_sid)
                         freeze.reset(session, active_sid)
+                        frozen_flag = True
                         raise ValueError("Flux HLS figé en boucle")
                     self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only)
                     return True
@@ -2604,15 +2667,23 @@ class Handler(BaseHTTPRequestHandler):
                     if alts:
                         health = getattr(self.streams, "health", None)
                         if health is not None and active_sid:
-                            health.record_failure(active_sid)
+                            health.record_failure(active_sid, immediate=frozen_flag)
+                        primary_id = getattr(session, "_hls_primary_id", fallback_ids[0])
                         for alt_sid in alts:
                             alt_url = self.api.direct_url("live", alt_sid, "m3u8")
                             try:
                                 raw, final_url = self._fetch_hls_manifest(
                                     alt_url, timeout=self.config.failover_connect_seconds, use_cache=False,
                                 )
+                                session.active_sid = alt_sid
                                 session._hls_active_sid = alt_sid
+                                session._hls_force_switch = ""
                                 session.switches += 1
+                                session.label = f"{self.item_label('hls', primary_id)} → secours HLS ({self.item_label('hls', alt_sid)})"
+                                self.failover_memory[f"hls:{primary_id}"] = {
+                                    "sid": alt_sid,
+                                    "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
+                                }
                                 LOG.info("Bascule automatique HLS (sous-manifeste) : %s → %s", active_sid, alt_sid)
                                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
                                                            discontinuity=True)

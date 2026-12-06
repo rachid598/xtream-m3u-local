@@ -70,6 +70,8 @@ class StreamSession:
         self.priority = priority if priority in PRIORITY_RANK else "normal"
         self.switches = 0               # bascules automatiques vers une autre version
         self.channel = label            # nom de la chaîne demandée (``label`` peut indiquer la version lue)
+        self.active_sid = str(item_id)  # identifiant exact de la version actuellement lue
+        self.has_backups = False        # vrai si d'autres versions de secours existent pour cette chaîne
         self.started = time.time()
         self._started_mono = time.monotonic()
         self.last_activity = self._started_mono
@@ -193,6 +195,7 @@ class StreamSession:
             "bitrate_bps": self.bitrate_bps(),
             "device": self.device, "priority": self.priority, "switches": self.switches,
             "device_id": self.device_id, "channel": self.channel,
+            "active_sid": self.active_sid, "has_backups": bool(self.has_backups),
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
             "idle": int(time.monotonic() - self.last_activity) if self.virtual else 0,
         }
@@ -218,6 +221,7 @@ class VersionHealth:
         self._fails: dict[str, list[float]] = {}
         self._until: dict[str, float] = {}
         self._level: dict[str, int] = {}
+        self._manual: set[str] = set()
         self._metrics: dict[str, dict[str, float]] = {}  # sid -> {"ttfb_ms": float, "bitrate_bps": float, "samples": int}
         if self._path is not None:
             self._load()
@@ -238,9 +242,12 @@ class VersionHealth:
                 if not isinstance(item, dict):
                     continue
                 rem = float(item.get("until_ts") or 0) - now_wall
-                if 5.0 < rem <= self.MAX_QUARANTINE + 60:
-                    self._until[str(sid)] = now_mono + rem
-                    self._level[str(sid)] = max(0, min(3, int(item.get("level") or 1)))
+                if 5.0 < rem <= self.MAX_QUARANTINE * 3 + 60:
+                    s_key = str(sid)
+                    self._until[s_key] = now_mono + rem
+                    self._level[s_key] = max(0, min(3, int(item.get("level") or 1)))
+                    if item.get("manual"):
+                        self._manual.add(s_key)
             for sid, m in list((data.get("metrics") or {}).items())[:2000]:
                 if not isinstance(m, dict):
                     continue
@@ -267,7 +274,11 @@ class VersionHealth:
                 return
             self._last_saved = now_mono
             quarantine = {
-                sid: {"until_ts": round(now_wall + (until - now_mono), 1), "level": self._level.get(sid, 1)}
+                sid: {
+                    "until_ts": round(now_wall + (until - now_mono), 1),
+                    "level": self._level.get(sid, 1),
+                    **({"manual": True} if sid in self._manual else {}),
+                }
                 for sid, until in self._until.items()
                 if until > now_mono + 5.0
             }
@@ -294,7 +305,22 @@ class VersionHealth:
             except OSError:
                 pass
 
-    def record_failure(self, stream_id: str, *, now: float | None = None) -> int:
+    def quarantine(self, stream_id: str, *, seconds: int = MAX_QUARANTINE,
+                   manual: bool = False, now: float | None = None) -> int:
+        """Met immédiatement une source en quarantaine (p. ex. flux figé ou signalement manuel)."""
+        sid = str(stream_id)
+        now = time.monotonic() if now is None else now
+        dur = max(60, min(self.MAX_QUARANTINE * 3, int(seconds)))
+        with self._lock:
+            self._until[sid] = max(self._until.get(sid, 0.0), now + dur)
+            self._level[sid] = max(1, min(3, self._level.get(sid, 0) + 1))
+            if manual:
+                self._manual.add(sid)
+        self.save(force=manual)
+        return dur
+
+    def record_failure(self, stream_id: str, *, now: float | None = None,
+                       immediate: bool = False) -> int:
         sid = str(stream_id)
         now = time.monotonic() if now is None else now
         quarantined = 0
@@ -302,7 +328,7 @@ class VersionHealth:
             recent = [t for t in self._fails.get(sid, ()) if now - t <= self.WINDOW]
             recent.append(now)
             self._fails[sid] = recent[-8:]
-            if len(recent) >= self.MIN_FAILS:
+            if immediate or len(recent) >= self.MIN_FAILS:
                 lvl = min(2, self._level.get(sid, 0))
                 duration = min(self.MAX_QUARANTINE, self.BASE_QUARANTINE * (2 ** lvl))
                 self._until[sid] = now + duration
@@ -316,7 +342,12 @@ class VersionHealth:
         sid = str(stream_id)
         changed = False
         with self._lock:
-            changed = bool(self._until.pop(sid, None) or self._fails.pop(sid, None) or self._level.pop(sid, None))
+            was_manual = sid in self._manual
+            self._manual.discard(sid)
+            changed = bool(
+                self._until.pop(sid, None) or self._fails.pop(sid, None)
+                or self._level.pop(sid, None) or was_manual
+            )
         if changed:
             self.save()
 
@@ -370,8 +401,27 @@ class VersionHealth:
             until = self._until.get(sid, 0.0)
             if until <= now:
                 self._until.pop(sid, None)
+                self._manual.discard(sid)
                 return 0
             return int(until - now)
+
+    def is_manual(self, stream_id: str, *, now: float | None = None) -> bool:
+        return self.quarantined_seconds(stream_id, now=now) > 0 and str(stream_id) in self._manual
+
+    def reorder_quarantined(self, candidates: list[str], *, now: float | None = None,
+                            manual_only: bool = False) -> list[str]:
+        """Écarte en fin de liste les sources en quarantaine tout en gardant l'ordre exact des autres."""
+        if len(candidates) <= 1:
+            return list(candidates)
+        now = time.monotonic() if now is None else now
+        healthy, cooled = [], []
+        for sid in candidates:
+            q = self.quarantined_seconds(sid, now=now)
+            if q > 0 and (not manual_only or str(sid) in self._manual):
+                cooled.append(sid)
+            else:
+                healthy.append(sid)
+        return healthy + cooled
 
     def reorder(self, candidates: list[str], *, now: float | None = None,
                 quality_scores: dict[str, float] | None = None) -> list[str]:
@@ -420,11 +470,13 @@ class VersionHealth:
                 self._fails.pop(sid, None)
                 self._until.pop(sid, None)
                 self._level.pop(sid, None)
+                self._manual.discard(sid)
                 self._metrics.pop(sid, None)
             else:
                 self._fails.clear()
                 self._until.clear()
                 self._level.clear()
+                self._manual.clear()
                 self._metrics.clear()
         self.save(force=True)
 
@@ -437,6 +489,7 @@ class VersionHealth:
                     out[sid] = int(until - now)
                 else:
                     self._until.pop(sid, None)
+                    self._manual.discard(sid)
             return out
 
 
@@ -749,6 +802,36 @@ class StreamManager:
             self._record(session)
         return True
 
+    def force_switch(self, session_id: int, *, duration: int = VersionHealth.MAX_QUARANTINE) -> dict | None:
+        """Signale la source en cours comme figée : quarantaine manuelle + coupure sans délai de blocage.
+
+        Le lecteur TV se reconnecte aussitôt (ou au prochain zapping) directement sur une version de secours.
+        """
+        with self._lock:
+            session = self._sessions.pop(session_id, None)
+            if session is None:
+                return None
+            # Ne jamais bloquer le lecteur (cooldown) : on veut qu'il reprenne immédiatement sur le secours.
+            self._cooldown.pop(session.key, None)
+        bad_sid = str(session.active_sid or session.item_id)
+        dur = self.health.quarantine(bad_sid, seconds=duration, manual=True)
+        LOG.info("Bascule manuelle demandée : source %s mise en quarantaine (%d min) pour « %s »",
+                 bad_sid, dur // 60, session.channel or session.label or session.item_id)
+        session.cancel()
+        if session.virtual:
+            self._record(session)
+        return {
+            "id": session.id,
+            "kind": session.kind,
+            "item_id": session.item_id,
+            "bad_sid": bad_sid,
+            "channel": session.channel or session.label or session.item_id,
+            "device": session.device,
+            "client": session.client,
+            "duration": dur,
+            "has_backups": bool(session.has_backups),
+        }
+
     def stop_device(self, device_id: str) -> int:
         """Coupe immédiatement toutes les lectures en cours d'un appareil (p. ex. mis en pause)."""
         if not device_id:
@@ -859,6 +942,212 @@ def _extract_pat_pmt(aligned: bytes) -> tuple[bytes, bytes, int]:
     return pat, pmt, pmt_pid
 
 
+_VIDEO_STREAM_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA})
+
+
+class TsFreezeDetector:
+    """Garde-fou MPEG-TS léger (100 % stdlib) détectant un flux live figé même quand des octets arrivent.
+
+    Détecte 4 pannes réelles d'encodeur/fournisseur qui échappent au timeout TCP :
+    1. ``null`` : ≥ 95 % de paquets nuls (PID 0x1FFF) ou PSI seuls pendant ``freeze_seconds`` ;
+    2. ``no-video`` : PID vidéo annoncé par la PMT (ou observé) mais 0 paquet vidéo pendant ``freeze_seconds`` ;
+    3. ``pts`` : horodatages PTS vidéo figés ou bouclant sur le même tampon pendant ``freeze_seconds`` ;
+    4. ``low-bitrate`` : flux vidéo tombé sous 16 Ko/s (~128 kbit/s) dès le départ ou en cours de lecture
+       pendant ``low_bitrate_seconds`` (les radios sans PID vidéo ne sont jamais concernées).
+
+    Inerte sur les payloads non-MPEG-TS ou trop courts (< 20 paquets 0x47 alignés).
+    """
+
+    MIN_TS_PACKETS = 20
+    MAX_SCAN_PACKETS = 192       # ~36 Ko par échantillon (< 0,15 ms CPU)
+    MAX_SEEN_PTS = 2000          # ~40–80 s de PTS uniques (résolution 10 ms)
+    MIN_VIDEO_BITRATE_BPS = 16 * 1024
+
+    def __init__(self, *, freeze_seconds: float = 12.0, low_bitrate_seconds: float = 14.0,
+                 min_bitrate_bps: float = MIN_VIDEO_BITRATE_BPS, sample_interval: float = 0.35):
+        self.freeze_seconds = max(1.0, float(freeze_seconds))
+        self.low_bitrate_seconds = max(self.freeze_seconds, float(low_bitrate_seconds))
+        self.min_bitrate_bps = max(1024.0, float(min_bitrate_bps))
+        self.sample_interval = max(0.0, float(sample_interval))
+        self.pmt_pid = -1
+        self.video_pids: set[int] = set()
+        self.ts_packets = 0
+        self.has_seen_pts = False
+        self.reason = ""
+        self._seen_pts_set: set[int] = set()
+        self._seen_pts_fifo: deque[int] = deque()
+        self._started_at = 0.0
+        self._last_scan_at = 0.0
+        self._null_only_since = 0.0
+        self._last_video_pkt_at = 0.0
+        self._last_fresh_pts_at = 0.0
+        self._low_rate_since = 0.0
+        self._bytes_window: deque[tuple[float, int]] = deque()
+
+    def _record_bytes(self, nbytes: int, now: float) -> float:
+        if nbytes > 0:
+            if self._bytes_window and now - self._bytes_window[-1][0] < 0.25:
+                ts, tot = self._bytes_window[-1]
+                self._bytes_window[-1] = (ts, tot + nbytes)
+            else:
+                self._bytes_window.append((now, nbytes))
+        cutoff = now - 6.0
+        while len(self._bytes_window) > 1 and self._bytes_window[0][0] < cutoff:
+            self._bytes_window.popleft()
+        if not self._bytes_window:
+            return 0.0
+        span = max(1.0, min(6.0, now - max(self._started_at, cutoff)))
+        return sum(b for _, b in self._bytes_window) / span
+
+    def _parse_pmt_video_pids(self, data: bytes, off: int) -> None:
+        afc = (data[off + 3] >> 4) & 0x03
+        if not (data[off + 1] & 0x40) or afc not in (1, 3):
+            return
+        pos = off + 4
+        if afc == 3:
+            if pos >= off + 188:
+                return
+            pos += 1 + data[pos]
+        if pos >= off + 180:
+            return
+        pos += 1 + data[pos]  # pointer_field
+        if pos + 16 > off + 188 or data[pos] != 0x02:
+            return
+        sec_len = ((data[pos + 1] & 0x0F) << 8) | data[pos + 2]
+        sec_end = min(off + 188 - 4, pos + 3 + sec_len - 4)
+        prog_info_len = ((data[pos + 10] & 0x0F) << 8) | data[pos + 11]
+        q = pos + 12 + prog_info_len
+        while q + 5 <= sec_end:
+            stype = data[q]
+            epid = ((data[q + 1] & 0x1F) << 8) | data[q + 2]
+            es_len = ((data[q + 3] & 0x0F) << 8) | data[q + 4]
+            if stype in _VIDEO_STREAM_TYPES and 0 < epid < 0x1FFF:
+                self.video_pids.add(epid)
+            q += 5 + es_len
+
+    def feed(self, chunk: bytes, *, now: float | None = None) -> str:
+        """Analyse un bloc entrant. Retourne ``""`` si sain ou la raison du gel détecté."""
+        if self.reason:
+            return self.reason
+        if not chunk:
+            return ""
+        now = time.monotonic() if now is None else now
+        if self._started_at == 0.0:
+            self._started_at = now
+        rate = self._record_bytes(len(chunk), now)
+
+        # Échantillonnage léger à haut débit pour garder un coût CPU négligeable.
+        if (self.ts_packets >= 200 and len(chunk) >= 32 * 1024
+                and (now - self._last_scan_at) < self.sample_interval):
+            return ""
+        self._last_scan_at = now
+
+        aligned = _ts_align(chunk)
+        if not aligned and len(chunk) >= 188 and chunk[0] == 0x47:
+            aligned = chunk
+        if not aligned:
+            return ""
+
+        limit = min(len(aligned) - 187, self.MAX_SCAN_PACKETS * 188)
+        scanned = 0
+        null_or_psi = 0
+        video_pkts = 0
+        for off in range(0, limit, 188):
+            if aligned[off] != 0x47:
+                break
+            scanned += 1
+            pid = ((aligned[off + 1] & 0x1F) << 8) | aligned[off + 2]
+            if pid == 0x1FFF or pid < 0x0020:
+                null_or_psi += 1
+                if pid == 0 and self.pmt_pid < 0:
+                    _, _, cand_pmt = _extract_pat_pmt(aligned[off:off + 188])
+                    if cand_pmt > 0:
+                        self.pmt_pid = cand_pmt
+                continue
+            if pid == self.pmt_pid:
+                null_or_psi += 1
+                if not self.video_pids:
+                    self._parse_pmt_video_pids(aligned, off)
+                continue
+            pusi = bool(aligned[off + 1] & 0x40)
+            afc = (aligned[off + 3] >> 4) & 0x03
+            if pusi and afc in (1, 3):
+                pos = off + 4
+                if afc == 3 and pos < off + 188:
+                    pos += 1 + aligned[pos]
+                if (pos + 14 <= off + 188 and aligned[pos] == 0x00
+                        and aligned[pos + 1] == 0x00 and aligned[pos + 2] == 0x01):
+                    stream_id = aligned[pos + 3]
+                    if 0xE0 <= stream_id <= 0xEF:
+                        self.video_pids.add(pid)
+                        pts_flags = (aligned[pos + 7] >> 6) & 0x03
+                        if pts_flags & 0x02:
+                            b0 = aligned[pos + 9]
+                            b1 = aligned[pos + 10]
+                            b2 = aligned[pos + 11]
+                            b3 = aligned[pos + 12]
+                            b4 = aligned[pos + 13]
+                            pts = (((b0 & 0x0E) << 29) | (b1 << 22) | ((b2 & 0xFE) << 14)
+                                   | (b3 << 7) | ((b4 & 0xFE) >> 1))
+                            bucket = pts // 900  # résolution 10 ms
+                            self.has_seen_pts = True
+                            if bucket not in self._seen_pts_set:
+                                self._seen_pts_set.add(bucket)
+                                self._seen_pts_fifo.append(bucket)
+                                if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
+                                    self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
+                                self._last_fresh_pts_at = now
+                            elif self._last_fresh_pts_at == 0.0:
+                                self._last_fresh_pts_at = now
+            if pid in self.video_pids:
+                video_pkts += 1
+
+        self.ts_packets += scanned
+        if self.ts_packets < self.MIN_TS_PACKETS:
+            return ""
+
+        # 1) Flux rempli de paquets nuls (0x1FFF) ou PSI seuls
+        if scanned > 0 and (null_or_psi / scanned) >= 0.95:
+            if self._null_only_since == 0.0:
+                self._null_only_since = now
+            elif self.ts_packets >= 50 and (now - self._null_only_since) >= self.freeze_seconds:
+                self.reason = "null"
+                return self.reason
+        else:
+            self._null_only_since = 0.0
+
+        # 2) PID vidéo annoncé/vu mais plus aucun paquet vidéo
+        if self.video_pids:
+            if video_pkts > 0:
+                self._last_video_pkt_at = now
+            elif self._last_video_pkt_at == 0.0:
+                self._last_video_pkt_at = now
+            elif (now - self._last_video_pkt_at) >= self.freeze_seconds:
+                self.reason = "no-video"
+                return self.reason
+
+        # 3) PTS vidéo figé ou tampon qui tourne en boucle
+        if self.has_seen_pts:
+            if self._last_fresh_pts_at == 0.0:
+                self._last_fresh_pts_at = now
+            elif (now - self._last_fresh_pts_at) >= self.freeze_seconds:
+                self.reason = "pts"
+                return self.reason
+
+        # 4) Débit vidéo effondré (< 16 Ko/s) dès le début ou en cours de lecture (radios exclues)
+        if self.video_pids and (now - self._started_at) >= min(4.0, self.low_bitrate_seconds * 0.5):
+            if rate < self.min_bitrate_bps:
+                if self._low_rate_since == 0.0:
+                    self._low_rate_since = now
+                elif (now - self._low_rate_since) >= self.low_bitrate_seconds:
+                    self.reason = "low-bitrate"
+                    return self.reason
+            else:
+                self._low_rate_since = 0.0
+
+        return ""
+
+
 class LiveChannelPump:
     """Pompe partagée pour un flux direct MPEG-TS : une seule connexion fournisseur sert plusieurs écrans.
 
@@ -871,7 +1160,8 @@ class LiveChannelPump:
     def __init__(self, sid: str, upstream, session: StreamSession, streams: StreamManager, hub: "LiveHub", *,
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
                  warmup: float = 25, slow_windows_limit: int = 3,
-                 buffer_bytes: int = 2 * 1024 * 1024, grace_seconds: float = 0.0):
+                 buffer_bytes: int = 2 * 1024 * 1024, grace_seconds: float = 0.0,
+                 freeze_seconds: float = 0.0):
         self.sid = sid
         self.upstream = upstream
         self.session = session
@@ -883,6 +1173,7 @@ class LiveChannelPump:
         self._slow_windows_limit = slow_windows_limit
         self._buffer_bytes = max(0, int(buffer_bytes))
         self._grace = max(0.0, float(grace_seconds))
+        self._freeze_seconds = max(0.0, float(freeze_seconds))
         self.status = getattr(upstream, "status", 200)
         up_headers = getattr(upstream, "headers", None)
         self.headers = {
@@ -1095,6 +1386,11 @@ class LiveChannelPump:
             except AttributeError:
                 pass
         reader = getattr(self.upstream, "read1", self.upstream.read)
+        freeze_det = (
+            TsFreezeDetector(freeze_seconds=self._freeze_seconds,
+                             low_bitrate_seconds=max(self._freeze_seconds, self._freeze_seconds + 2.0))
+            if self._freeze_seconds > 0 else None
+        )
         window, window_start, slow_windows = 0, time.monotonic(), 0
         rates: list[float] = []
         started = window_start
@@ -1140,6 +1436,13 @@ class LiveChannelPump:
                 self.session.touch(len(chunk))
                 window += len(chunk)
                 now = time.monotonic()
+                if freeze_det is not None:
+                    freeze_reason = freeze_det.feed(chunk, now=now)
+                    if freeze_reason:
+                        LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
+                                    self.sid, freeze_reason)
+                        outcome = "frozen"
+                        break
                 if self._slow_ratio and now - window_start >= 10:
                     rate = window / (now - window_start)
                     if now - started > self._warmup:
@@ -1283,12 +1586,14 @@ class LiveHub:
                  client: str, device: str = "", priority: str = "normal", device_id: str = "",
                  consumer_profile: str = "",
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
-                 warmup: float = 25, slow_windows_limit: int = 3) -> tuple[LiveChannelPump, dict]:
+                 warmup: float = 25, slow_windows_limit: int = 3,
+                 freeze_seconds: float = 0.0) -> tuple[LiveChannelPump, dict]:
         pump = LiveChannelPump(
             sid, upstream, session, self.streams, self,
             stall_timeout=stall_timeout, slow_ratio=slow_ratio,
             warmup=warmup, slow_windows_limit=slow_windows_limit,
             buffer_bytes=self.buffer_bytes, grace_seconds=self.grace_seconds,
+            freeze_seconds=freeze_seconds,
         )
         entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
                                primary=True, consumer_profile=consumer_profile or session.consumer_profile)

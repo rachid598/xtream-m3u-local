@@ -44,6 +44,7 @@ SERIES_API = re.compile(r"^/api/series/([0-9]{1,12})$")
 DEVICE_API = re.compile(r"^/api/devices/([A-Za-z0-9_-]{1,16})$")
 DEVICE_QR_API = re.compile(r"^/api/devices/([A-Za-z0-9_-]{1,16})/qr$")
 STREAM_STOP_API = re.compile(r"^/api/streams/([0-9]{1,9})/stop$")
+STREAM_SWITCH_API = re.compile(r"^/api/streams/([0-9]{1,9})/switch$")
 PROVIDER_API = re.compile(r"^/api/providers/([2-9])$")
 MIX_API = re.compile(r"^/api/providers/([1-9])/mix$")
 CREDENTIALS_API = re.compile(r"^/api/providers/([1-9])/credentials$")
@@ -1236,6 +1237,18 @@ class WebHandler(BaseHTTPRequestHandler):
             if self.streams is None or not self.streams.stop(int(stop.group(1)), cooldown=cooldown):
                 return self.json(404, {"error": "Lecture introuvable (déjà terminée ?)"})
             return self.json(200, {"stopped": True})
+        switch = STREAM_SWITCH_API.fullmatch(path)
+        if switch:
+            if not self.same_origin():
+                return
+            info = self.streams.force_switch(int(switch.group(1))) if self.streams is not None else None
+            if info is None:
+                return self.json(404, {"error": "Lecture introuvable (déjà terminée ?)"})
+            return self.json(200, {
+                "switched": True,
+                **info,
+                "health_quarantined": self.streams.health.snapshot() if hasattr(self.streams, "health") else {},
+            })
         if path != "/api/playlists":
             return self.json(404, {"error": "Route introuvable"})
         body = self.read_payload()
