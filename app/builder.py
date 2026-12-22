@@ -928,7 +928,14 @@ def add_favorites(entries: list[tuple[dict, str]], groups: dict[str, str], saved
     if not favorites:
         return entries
     rank = {key: i for i, key in enumerate(favorites)}
-    fav = [(item, FAVORITES_GROUP) for item, _ in entries if item_key(item) in rank]
+    fav = []
+    seen = set()
+    for item, _ in entries:
+        # Une chaîne peut appartenir à plusieurs groupes. Pour une série, garder chaque épisode.
+        identity = (item.get("kind", "live"), item.get("series_id"), item["stream_id"])
+        if item_key(item) in rank and identity not in seen:
+            fav.append((item, FAVORITES_GROUP))
+            seen.add(identity)
     fav.sort(key=lambda entry: rank[item_key(entry[0])])  # tri stable : épisodes dans l'ordre
     if fav:
         groups[FAVORITES_GROUP] = saved.get("favorites_name") or "★ Favoris"

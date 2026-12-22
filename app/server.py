@@ -3199,6 +3199,8 @@ def main() -> None:
         LOG.error("Configuration invalide : %s", exc)
         raise SystemExit(2) from None
     prepare_data_dir(config.data_dir)
+    from .restoration import recover
+    recover(config.data_dir)
     from .web import make_web_server
     providers = provider_store.ProviderStore(config.data_dir)
     provider_store.install(providers)

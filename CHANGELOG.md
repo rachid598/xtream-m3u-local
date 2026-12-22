@@ -2,6 +2,17 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.42.0] — 2026-12-22
+
+### Nouveauté
+- **Simuler une restauration** affiche les changements d’un fichier JSON ou d’un instantané avant toute écriture. Une simulation périmée ne peut pas écraser une modification plus récente.
+
+### Corrections
+- La fusion garde les appareils configurés et leurs codes. Une TV privée de playlist peut être réaffectée avant la confirmation.
+- Les instantanés incomplets sont refusés. Une copie préalable est vérifiée et une restauration interrompue entre playlists et appareils est annulée, y compris au redémarrage.
+- La dernière copie lisible de `playlists.json.bak` est préservée. La rotation trie correctement les sauvegardes créées dans la même seconde.
+- L’aperçu TV recherche dans toute la sélection et charge la suite des grands groupes à la demande. Les favoris dédoublonnent les chaînes multigroupes en conservant les épisodes distincts.
+
 ## [3.36.4] — 2026-11-29
 
 ### Corrigé

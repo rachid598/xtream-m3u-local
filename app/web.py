@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, access, alerts, backups, logos, nightly, provider_store, qrcode_svg, settings, tunnel
+from . import __version__, access, alerts, backups, logos, nightly, provider_store, qrcode_svg, restoration, settings, tunnel
 from .httputil import MIN_GZIP_SIZE, accepts_gzip, encode_body, etag_matches, etag_of
 from .custom import InvalidPlaylist, PlaylistStore, validate_playlist
 from .epg import EpgCache
@@ -720,7 +720,7 @@ class WebHandler(BaseHTTPRequestHandler):
         mgr = backups.current()
         if mgr is not None and str(mgr.root.parent) == str(Path(self.config.data_dir)):
             return mgr
-        return backups.BackupManager(self.config.data_dir)
+        return getattr(self, "backup_manager", None) or backups.BackupManager(self.config.data_dir)
 
     def _auto_backup(self, *, reason: str = "auto", min_interval: float = 3600.0) -> None:
         try:
@@ -768,36 +768,7 @@ class WebHandler(BaseHTTPRequestHandler):
         return self.json(201, {"created": meta, "backups": self._backup_mgr().list()})
 
     def backups_restore(self) -> None:
-        body = self.read_payload()
-        if body is None:
-            return
-        name = str(body.get("name") or "").strip()
-        mode = body.get("mode", "replace")
-        include_devices = bool(body.get("include_devices", True))
-        try:
-            backup = self._backup_mgr().read(name)
-        except FileNotFoundError:
-            return self.json(404, {"error": "Instantané introuvable"})
-        except ValueError as exc:
-            return self.json(400, {"error": str(exc)})
-        try:
-            for item in backup.get("playlists") or []:
-                validate_playlist(item)
-            if mode not in ("merge", "replace"):
-                raise InvalidPlaylist("Mode de restauration : merge ou replace")
-            with_devices = bool(include_devices and isinstance(backup.get("devices"), dict) and self.devices is not None)
-            if with_devices:
-                self.devices.restore(backup["devices"], dry_run=True)
-            # Instantané de sécurité avant restauration
-            self._auto_backup(reason="pre-restore", min_interval=0)
-            result = self.store.restore(backup.get("playlists") or [], mode=mode)
-            if with_devices:
-                self.devices.restore(backup["devices"])
-        except (InvalidPlaylist, InvalidDevice) as exc:
-            return self.json(400, {"error": str(exc)})
-        except RuntimeError as exc:
-            return self.json(500, {"error": str(exc)})
-        return self.json(200, {**result, "restored": name})
+        return self._restore(local=True)
 
     def backups_delete(self, name: str) -> None:
         if not self.same_origin():
@@ -820,9 +791,10 @@ class WebHandler(BaseHTTPRequestHandler):
 
     def backup(self) -> None:
         try:
-            document = {"generator": f"Xtream M3U Local {__version__}", "format": 1,
-                        "exported_at": int(time.time()), "playlists": self.store.list(),
-                        "devices": self.devices.export() if self.devices is not None else None}
+            with self.store._lock:
+                document = {"generator": f"Xtream M3U Local {__version__}", "format": 1,
+                            "exported_at": int(time.time()), "playlists": self.store.list(),
+                            "devices": self.devices.export() if self.devices is not None else None}
         except RuntimeError:
             return self.json(500, {"error": "Sauvegarde illisible dans /data"})
         data = json.dumps(document, ensure_ascii=False, indent=1).encode("utf-8")
@@ -838,31 +810,25 @@ class WebHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def restore(self) -> None:
+        return self._restore(local=False)
+
+    def _restore(self, *, local: bool) -> None:
         body = self.read_payload()
         if body is None:
             return
-        backup = body.get("backup")
-        if not isinstance(backup, dict) or not isinstance(backup.get("playlists"), list):
-            return self.json(400, {"error": "Fichier de sauvegarde non reconnu"})
-        mode = body.get("mode", "merge")
         try:
-            # Tout valider avant d'écrire quoi que ce soit (pas de restauration à moitié faite).
-            for item in backup["playlists"]:
-                validate_playlist(item)
-            if mode not in ("merge", "replace"):
-                raise InvalidPlaylist("Mode de restauration : merge ou replace")
-            with_devices = bool(body.get("include_devices") and isinstance(backup.get("devices"), dict)
-                                and self.devices is not None)
-            if with_devices:
-                self.devices.restore(backup["devices"], dry_run=True)
-            self._auto_backup(reason="pre-restore", min_interval=0)
-            result = self.store.restore(backup["playlists"], mode=mode)
-            if with_devices:
-                self.devices.restore(backup["devices"])
-        except (InvalidPlaylist, InvalidDevice) as exc:
+            result = restoration.restore(self._backup_mgr(), self.store, self.devices, body, local=local)
+        except restoration.RestoreConflict as exc:
+            return self.json(409, {"error": str(exc)})
+        except FileNotFoundError:
+            return self.json(404, {"error": "Instantané introuvable"})
+        except (ValueError, TypeError, OverflowError) as exc:
             return self.json(400, {"error": str(exc)})
         except RuntimeError as exc:
             return self.json(500, {"error": str(exc)})
+        except OSError:
+            LOG.exception("Échec du stockage lors de la restauration")
+            return self.json(500, {"error": "Échec de la restauration. Vérifie le stockage et le journal du serveur."})
         return self.json(200, result)
 
     def diagnostic(self) -> None:
@@ -1112,15 +1078,29 @@ class WebHandler(BaseHTTPRequestHandler):
         ordered = order_entries(add_favorites(entries, groups, saved), groups, saved.get("group_order"))
         custom_names = saved.get("group_names") or {}
         grouped: dict[str, dict] = {}
+        query = normalize(str(body.get("preview_query") or ""))
+        only_kind = body.get("preview_kind", "all")
+        only_group = body.get("preview_group")
+        offset = body.get("preview_offset", 0) if only_group is not None else 0
+        if not isinstance(offset, int) or offset < 0 or only_kind not in ("all", "live", "vod", "series"):
+            return self.json(400, {"error": "Filtre d’aperçu invalide"})
         total_emitted = 0
         for item, gid in ordered:
             kind = item.get("kind", "live")
             ui_kind = "vod" if kind == "movie" else ("series" if kind == "series" else "live")
+            if only_group is not None and gid != only_group:
+                continue
+            if only_kind != "all" and ui_kind != only_kind:
+                continue
+            group_name = custom_names.get(gid) or groups.get(gid) or ("Sans catégorie" if gid == "none" else "TV")
+            if (query and query not in normalize(group_name)
+                    and query not in normalize(f"{item.get('name', '')} {item.get('num') or ''}")):
+                continue
             g = grouped.get(gid)
             if g is None:
                 g = {
                     "id": gid,
-                    "name": custom_names.get(gid) or groups.get(gid) or ("Sans catégorie" if gid == "none" else "TV"),
+                    "name": group_name,
                     "kind": "favorites" if gid == FAVORITES_GROUP else ui_kind,
                     "custom": gid.startswith(CUSTOM_PREFIX),
                     "total": 0,
@@ -1128,7 +1108,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 }
                 grouped[gid] = g
             g["total"] += 1
-            if len(g["items"]) < 120 and total_emitted < 1500:
+            if g["total"] > offset and len(g["items"]) < 120 and total_emitted < 1500:
                 row = {
                     "id": item["stream_id"],
                     "kind": ui_kind,
@@ -1148,7 +1128,8 @@ class WebHandler(BaseHTTPRequestHandler):
                 g["items"].append(row)
                 total_emitted += 1
         counts["groups"] = len(grouped)
-        return self.json(200, {"counts": counts, "groups": list(grouped.values())})
+        return self.json(200, {"counts": counts, "groups": list(grouped.values()),
+                               "matches": sum(g["total"] for g in grouped.values())})
 
     # ----------------------------------------------------------- mutations
     def read_payload(self) -> dict | None:
@@ -2086,7 +2067,8 @@ def make_web_server(config: Config, api: XtreamAPI, store: PlaylistStore, *, hos
     devices = devices if devices is not None else DeviceStore(config.data_dir)
     handler = type("ConfiguredWebHandler", (WebHandler,),
                    {"config": config, "api": api, "store": store, "epg": epg, "series": series,
-                    "streams": streams, "devices": devices, "guard": access.FailureGuard()})
+                    "streams": streams, "devices": devices, "backup_manager": backups.BackupManager(config.data_dir),
+                    "guard": access.FailureGuard()})
     server = ThreadingHTTPServer((host, config.web_port if port is None else port), handler)
     server.daemon_threads = True
     return server

@@ -440,6 +440,12 @@ class PlaylistStore:
     def restore(self, playlists: object, *, mode: str = "merge") -> dict:
         """Restaure des playlists (sauvegarde JSON). ``merge`` : ajoute/remplace par identifiant ;
         ``replace`` : remplace tout. Toutes les entrées sont validées avant toute écriture."""
+        with self._lock:
+            current, result = self.plan_restore(playlists, mode=mode)
+            self._write(current)
+            return result
+
+    def plan_restore(self, playlists: object, *, mode: str) -> tuple[list[dict], dict]:
         if not isinstance(playlists, list):
             raise InvalidPlaylist("Sauvegarde invalide : liste de playlists attendue")
         if mode not in ("merge", "replace"):
@@ -460,8 +466,7 @@ class PlaylistStore:
                     added += 1
             if len(current) > MAX_PLAYLISTS:
                 raise InvalidPlaylist(f"Maximum de {MAX_PLAYLISTS} playlists dépassé")
-            self._write(current)
-        return {"added": added, "replaced": replaced, "total": len(current)}
+            return current, {"added": added, "replaced": replaced, "total": len(current)}
 
     def delete(self, slug: str) -> bool:
         with self._lock:
@@ -471,6 +476,20 @@ class PlaylistStore:
                 return False
             self._write(remaining)
             return True
+
+    def backup_previous(self) -> None:
+        """Ne jamais écraser la dernière copie saine avec le fichier qui vient d'échouer."""
+        if not self._path.exists():
+            return
+        try:
+            self._read(self._path)
+            with tempfile.TemporaryDirectory(dir=self._path.parent) as tmp:
+                copy = Path(tmp) / self._backup.name
+                shutil.copyfile(self._path, copy)
+                self._read(copy)
+                os.replace(copy, self._backup)
+        except (ValueError, OSError):
+            LOG.warning("Version précédente illisible ou inaccessible, copie de secours conservée")
 
     def _write(self, playlists: list[dict]) -> None:
         try:
@@ -485,12 +504,7 @@ class PlaylistStore:
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o644)  # aucun secret : lisible depuis le partage appdata
-            if self._path.exists():
-                # Copie de secours de la version précédente (restaurable à la main).
-                try:
-                    shutil.copyfile(self._path, self._backup)
-                except OSError:
-                    LOG.warning("Impossible de créer playlists.json.bak")
+            self.backup_previous()
             os.replace(tmp, self._path)
         except OSError as exc:
             raise RuntimeError("Échec de l'écriture de playlists.json") from exc

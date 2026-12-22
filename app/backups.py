@@ -36,11 +36,17 @@ def build_backup_payload(store, devices=None, *, reason: str = "") -> dict:
     return payload
 
 
+def _sequence(path: Path) -> tuple[str, int]:
+    # Le fichier sans suffixe précède -1, -2, …, -10 dans la même seconde.
+    _, day, clock, *suffix = path.stem.split("-")
+    return day + clock, int(suffix[0]) if suffix else 0
+
+
 class BackupManager:
     def __init__(self, data_dir: str, *, max_keep: int = MAX_BACKUPS) -> None:
         self.root = Path(data_dir) / "backups"
         self.max_keep = max(1, int(max_keep))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._last_auto = 0.0
 
     def _entry_meta(self, path: Path) -> dict | None:
@@ -49,14 +55,18 @@ class BackupManager:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("playlists"), list):
             return None
-        playlists = data.get("playlists") if isinstance(data.get("playlists"), list) else []
+        playlists = data["playlists"]
+        try:
+            created = int(data.get("exported_at") or st.st_mtime)
+        except (ValueError, TypeError, OverflowError):
+            created = int(st.st_mtime)
         devs_raw = data.get("devices")
         dev_list = devs_raw.get("devices") if isinstance(devs_raw, dict) and isinstance(devs_raw.get("devices"), list) else []
         return {
             "name": path.name,
-            "created_at": int(data.get("exported_at") or st.st_mtime),
+            "created_at": created,
             "size": st.st_size,
             "playlists": len(playlists),
             "devices": len(dev_list),
@@ -68,7 +78,7 @@ class BackupManager:
             if not self.root.is_dir():
                 return []
             files = sorted((p for p in self.root.iterdir() if p.is_file() and NAME_RE.fullmatch(p.name)),
-                           key=lambda p: p.name, reverse=True)
+                           key=_sequence, reverse=True)
             rows = []
             for p in files:
                 meta = self._entry_meta(p)
@@ -92,14 +102,19 @@ class BackupManager:
             self.root.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(payload["exported_at"]))
             target = self.root / f"backup-{stamp}.json"
-            suffix = 1
-            while target.exists() and suffix < 100:
+            existing = [_sequence(p)[1] for p in self.root.glob(f"backup-{stamp}*.json")
+                        if NAME_RE.fullmatch(p.name)]
+            if existing:
+                suffix = max(existing) + 1
+                if suffix > 999:
+                    raise RuntimeError("Trop de sauvegardes pendant la même seconde")
                 target = self.root / f"backup-{stamp}-{suffix}.json"
-                suffix += 1
             fd, tmp = tempfile.mkstemp(prefix=".bak-", suffix=".tmp", dir=str(self.root))
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False, indent=1)
+                    f.flush()
+                    os.fsync(f.fileno())
                 os.chmod(tmp, 0o600)
                 os.replace(tmp, target)
             finally:
@@ -112,7 +127,7 @@ class BackupManager:
                 self._last_auto = now_mono
             # Rotation : garder au plus max_keep instantanés.
             files = sorted((p for p in self.root.iterdir() if p.is_file() and NAME_RE.fullmatch(p.name)),
-                           key=lambda p: p.name, reverse=True)
+                           key=_sequence, reverse=True)
             for old in files[self.max_keep:]:
                 try:
                     old.unlink()
@@ -128,7 +143,7 @@ class BackupManager:
         if not path.is_file():
             raise FileNotFoundError(clean)
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("playlists"), list):
             raise ValueError("Sauvegarde corrompue")
         return data
 

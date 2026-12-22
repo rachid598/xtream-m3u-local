@@ -980,16 +980,39 @@
               <option value="replace">Remplacer toutes les playlists existantes</option>
             </select>
           </div>
-          <label class="check-row"><input type="checkbox" id="restore-devices"> <span>Restaurer aussi la liste des appareils et leurs codes d'accès</span></label>
-          <button type="button" class="btn" id="restore-run">Restaurer la sauvegarde</button>
+          <div class="field">
+            <label for="restore-devices">Appareils et codes d’accès</label>
+            <select id="restore-devices">
+              <option value="keep">Garder mes appareils</option>
+              <option value="merge">Fusionner et garder mes réglages</option>
+              <option value="replace">Remplacer tous les appareils</option>
+            </select>
+          </div>
+          <div class="field">
+            <button type="button" class="btn primary" id="restore-preview">Simuler une restauration</button>
+          </div>
         </div>
+        <p id="restore-source" class="hint">Sélectionne un fichier ou un instantané ci-dessous. La simulation ne modifie aucune donnée.</p>
+        <section id="restore-plan" hidden aria-labelledby="restore-title">
+          <h3 id="restore-title">Après la restauration</h3>
+          <p id="restore-summary" role="status"></p>
+          <div class="restore-columns">
+            <div><h4>Playlists</h4><ul id="restore-playlists"></ul></div>
+            <div><h4>Appareils</h4><ul id="restore-tvs"></ul></div>
+          </div>
+          <div id="restore-alerts"></div>
+          <div class="btn-row">
+            <button type="button" class="btn primary" id="restore-run">Appliquer la restauration</button>
+            <button type="button" class="btn ghost" id="restore-cancel">Annuler</button>
+          </div>
+        </section>
       </section>
 
       <section class="card" id="auto-backups-card">
         <div class="card-head">
           <div>
             <h2>🕒 Instantanés automatiques (7 derniers)</h2>
-            <p class="muted small">Copies locales enregistrées dans <code>/data/backups/</code> avant tes modifications et chaque jour. Restauration en 1 clic.</p>
+            <p class="muted small">Copies locales dans <code>/data/backups/</code>. Simule une restauration pour voir les changements avant de les appliquer.</p>
           </div>
           <button type="button" class="btn small" id="backups-create">+ Créer un instantané</button>
         </div>

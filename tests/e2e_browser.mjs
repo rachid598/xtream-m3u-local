@@ -508,6 +508,7 @@ try {
   const backup = JSON.parse(backupText);
   assert(backup.playlists.some((p) => p.slug === 'salon'), 'sauvegarde');
   await page.setInputFiles('#restore-file', { name: 'sauvegarde.json', mimeType: 'application/json', buffer: Buffer.from(backupText) });
+  await page.click('#restore-preview');
   await page.click('#restore-run');
   await page.click('#dialog-ok');
   await waitFor(async () => (await page.locator('.toast', { hasText: 'Restauration terminée' }).count()) > 0, 'restauration');

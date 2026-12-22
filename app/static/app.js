@@ -2296,13 +2296,17 @@
     if (state.section === 'preview') loadTvPreview();
   }, 220);
 
+  function tvPreviewPayload() {
+    return { ...payload(), preview_query: $('tv-preview-search').value.trim(), preview_kind: state.tvPreviewKind };
+  }
+
   async function loadTvPreview() {
     const ticket = ++tvPreviewTicket;
     const box = $('tv-preview-groups');
     $('tv-preview-meta').textContent = 'Calcul du rendu TV final…';
     if (!state.tvPreview) box.replaceChildren(h('p', { class: 'empty', text: 'Génération de l\'aperçu en cours…' }));
     try {
-      const data = await request('/api/playlists/preview', 'POST', payload());
+      const data = await request('/api/playlists/preview', 'POST', tvPreviewPayload());
       if (ticket !== tvPreviewTicket) return;
       state.tvPreview = data;
       renderTvPreview();
@@ -2330,25 +2334,18 @@
     $('tv-preview-meta').textContent = summaryParts.length
       ? `Résultat final : ${summaryParts.join(' · ')}`
       : 'La playlist ne contient aucun élément pour le moment (coche des catégories dans Contenu).';
-    if (!data.groups || !data.groups.length) {
-      box.append(h('p', { class: 'empty', text: 'Aucun groupe à afficher dans l\'aperçu TV.' }));
+    const q = $('tv-preview-search').value.trim();
+    if (q || state.tvPreviewKind !== 'all') {
+      $('tv-preview-meta').textContent = plural(data.matches, 'résultat', 'résultats') + ' dans tout l’aperçu';
+    } else if (!data.groups.length) {
+      box.append(h('p', { class: 'empty', text: 'Aucun groupe à afficher dans l’aperçu TV.' }));
       return;
     }
-    const q = norm($('tv-preview-search').value.trim());
-    const kindFilter = state.tvPreviewKind || 'all';
     let shownGroups = 0;
     data.groups.forEach((g) => {
-      if (kindFilter !== 'all' && g.kind !== kindFilter && !(g.kind === 'favorites' && g.items.some((it) => it.kind === kindFilter))) return;
-      const groupMatch = q && norm(g.name).includes(q);
-      const items = g.items.filter((it) => {
-        if (kindFilter !== 'all' && it.kind !== kindFilter) return false;
-        if (q && !groupMatch && !norm(`${it.name} ${it.num || ''}`).includes(q)) return false;
-        return true;
-      });
-      if (!items.length && (q || kindFilter !== 'all')) return;
       const tagClass = g.kind === 'favorites' ? 'mine' : (g.custom ? 'mine' : g.kind);
       const tagText = g.kind === 'favorites' ? '★ Favoris' : (g.custom ? '📁 Perso' : (KIND[g.kind]?.label || g.kind));
-      const rows = items.map((it) => {
+      const makeRow = (it) => {
         const sub = [];
         if (it.backups) sub.push(`🔁 ${it.backups} secours`);
         if (it.epg) sub.push('EPG');
@@ -2364,9 +2361,31 @@
             type: 'button', class: 'item-btn', text: '▶', title: 'Aperçu dans le navigateur',
             'aria-label': `Aperçu de ${it.name}`, onclick: () => preview(it.id, it.name),
           }) : null);
-      });
-      if (g.total > g.items.length && !q && kindFilter === 'all') {
-        rows.push(h('li', { class: 'empty', text: `… et ${g.total - g.items.length} autres dans ce groupe` }));
+      };
+      const rows = g.items.map(makeRow);
+      if (g.total > g.items.length) {
+        const more = h('button', { type: 'button', class: 'btn small' });
+        const label = () => { more.textContent = `Afficher la suite · ${g.items.length} sur ${g.total}`; };
+        label();
+        const end = h('li', { class: 'empty' }, more);
+        more.addEventListener('click', async () => {
+          const ticket = tvPreviewTicket;
+          more.disabled = true;
+          try {
+            const page = await request('/api/playlists/preview', 'POST', {
+              ...tvPreviewPayload(), preview_group: g.id, preview_offset: g.items.length,
+            });
+            if (ticket !== tvPreviewTicket || data !== state.tvPreview) return;
+            const next = page.groups[0];
+            if (!next || next.total !== g.total || !next.items.length) { loadTvPreview(); return; }
+            g.items.push(...next.items);
+            end.before(...next.items.map(makeRow));
+            if (g.items.length === g.total) end.remove();
+            else label();
+          } catch (error) { toast(error.message, 'error'); }
+          finally { more.disabled = false; }
+        });
+        rows.push(end);
       }
       const open = Boolean(q) || shownGroups < 4;
       shownGroups += 1;
@@ -2374,7 +2393,7 @@
         h('summary', null,
           h('span', { class: `kind-tag ${tagClass}`, text: tagText }),
           h('span', { class: 'tv-g-name', text: g.name }),
-          h('span', { class: 'badge', text: (q || kindFilter !== 'all' ? items.length : g.total).toLocaleString('fr-FR') })),
+          h('span', { class: 'badge', text: g.total.toLocaleString('fr-FR') })),
         h('ul', { class: 'tv-items' }, ...rows)));
     });
     if (!shownGroups) box.append(h('p', { class: 'empty', text: 'Aucun élément ne correspond à ta recherche dans l\'aperçu.' }));
@@ -3436,20 +3455,19 @@
           h('strong', { text: when }),
           h('span', { class: 'muted small', text: ` · ${plural(b.playlists, 'playlist', 'playlists')}, ${plural(b.devices, 'appareil', 'appareils')} · ${formatBytes(b.size)} (${b.reason})` })),
         h('span', { class: 'btn-row' },
-          h('button', { type: 'button', class: 'btn small', text: 'Restaurer', onclick: async () => {
-            if (!(await ask({ title: 'Restaurer cet instantané ?', text: `Tes playlists et appareils seront restaurés depuis ${when} (une copie de sécurité est prise juste avant).`, okLabel: 'Restaurer', danger: true }))) return;
-            try {
-              await request('/api/backups/restore', 'POST', { name: b.name, mode: 'replace', include_devices: true });
-              toast('Instantané restauré !');
-              state.playlists = await request('/api/playlists');
-              renderPlaylists();
-              loadDevices({ quiet: true });
-              loadAutoBackups();
-            } catch (error) { toast(error.message, 'error'); }
+          h('button', { type: 'button', class: 'btn small', text: 'Simuler', onclick: () => {
+            if (restoreBusy) return;
+            clearRestore(true);
+            restoreSource = { name: b.name, label: 'Instantané du ' + when + ' · ' + b.name };
+            $('restore-mode').value = 'replace';
+            $('restore-devices').value = b.devices ? 'merge' : 'keep';
+            $('restore-preview').scrollIntoView({ block: 'center' });
+            simulateRestore();
           } }),
           h('button', { type: 'button', class: 'btn small ghost danger', text: 'Supprimer', onclick: async () => {
             try {
               await request(`/api/backups/${encodeURIComponent(b.name)}`, 'DELETE');
+              if (restoreSource && restoreSource.name === b.name) clearRestore(true);
               toast('Instantané supprimé');
               loadAutoBackups();
             } catch (error) { toast(error.message, 'error'); }
@@ -4332,21 +4350,136 @@
     }
   }
 
-  async function restoreBackup() {
-    const file = $('restore-file').files[0];
-    if (!file) { toast('Choisis d\'abord un fichier de sauvegarde', 'error'); return; }
-    let backup;
-    try { backup = JSON.parse(await file.text()); } catch (_) { toast('Fichier JSON illisible', 'error'); return; }
-    const mode = $('restore-mode').value;
-    const withDevices = $('restore-devices').checked;
-    const count = Array.isArray(backup.playlists) ? backup.playlists.length : 0;
-    if (!(await ask({ title: 'Restaurer la sauvegarde ?', text: `${plural(count, 'playlist', 'playlists')} à ${mode === 'replace' ? 'restaurer en remplaçant toutes les playlists actuelles' : 'fusionner avec les playlists actuelles'}${withDevices ? ', appareils compris' : ''}.`, okLabel: 'Restaurer', danger: mode === 'replace' || withDevices }))) return;
+  // Simulation et application partagent le même fichier, les mêmes choix et la révision du serveur.
+  let restoreSource = null;
+  let restoreTicket = 0;
+  let restorePlan = null;
+  let restoreBusy = false;
+  const restoreHint = $('restore-source').textContent;
+
+  function clearRestore(reset = false) {
+    ++restoreTicket;
+    restorePlan = null;
+    $('restore-plan').hidden = true;
+    $('restore-preview').disabled = false;
+    if (reset) {
+      restoreSource = null;
+      $('restore-file').value = '';
+      $('restore-mode').value = 'merge';
+      $('restore-devices').value = 'keep';
+    }
+    $('restore-source').textContent = restoreSource ? restoreSource.label : restoreHint;
+  }
+
+  function displayRestore(data, assignments) {
+    const labels = { added: 'Ajout', kept: 'Identique', updated: 'Mise à jour', removed: 'Retrait' };
+    const active = (row) => row.action !== 'removed';
+    const choices = data.playlists.filter(active);
+    function showRows(id, rows, playlist) {
+      const nodes = rows.map((row) => h('li', null,
+        h('span', { class: 'restore-status ' + row.action, text: labels[row.action] }),
+        h('span', null, row.name, h('small', {
+          text: playlist ? '/p/' + row.slug + '.m3u' : (row.playlist || 'Toutes les chaînes du profil'),
+        }))));
+      $(id).replaceChildren(...(nodes.length ? nodes : [h('li', { text: 'Liste vide' })]));
+    }
+    showRows('restore-playlists', data.playlists, true);
+    showRows('restore-tvs', data.devices, false);
+    const alerts = $('restore-alerts');
+    alerts.replaceChildren();
+    const warning = (text) => alerts.append(h('p', { text }));
+    if (data.conflicts.length) warning('Conflit avec un appareil déjà configuré. Réglages actuels conservés, import ignoré pour ' + data.conflicts.join(', ') + '.');
+    if (data.token_changed) warning(data.requires_token ? 'Les lecteurs devront fournir un code d’accès.' : 'Le code d’accès ne sera plus obligatoire.');
+    if ($('restore-devices').value === 'replace') warning('Le fichier remplacera la liste des appareils et leurs codes. Les anciennes adresses avec un code modifié cesseront de fonctionner.');
+    if (data.detached.length) warning('Ces TV perdraient leur playlist. Fusionne les playlists ou choisis une nouvelle affectation pour chaque TV.');
+    const indices = new Set([...data.detached, ...Object.keys(assignments).map(Number)]);
+    for (const index of indices) {
+      const select = h('select', null, h('option', { value: '', text: 'Choisir une playlist…' }),
+        ...choices.map((p) => h('option', { value: p.slug, text: p.name + ' (' + p.slug + ')' })));
+      select.value = assignments[index] || '';
+      select.addEventListener('change', () => {
+        const next = { ...assignments };
+        if (select.value) next[index] = select.value;
+        else delete next[index];
+        simulateRestore(next);
+      });
+      alerts.append(h('label', null, 'Playlist pour ' + data.devices[index].name, select));
+    }
+    const removed = (items) => items.filter((r) => !active(r)).length;
+    const losses = [removed(data.playlists), removed(data.devices)];
+    const summary = plural(choices.length, 'playlist', 'playlists') + ' et ' +
+      plural(data.devices.filter(active).length, 'appareil', 'appareils') + ' après import.';
+    $('restore-summary').textContent = summary + ' Aucune modification appliquée.';
+    const risk = losses[0] + losses[1] > 0;
+    const changes = risk ? ' L’import retirera ' + plural(losses[0], 'playlist', 'playlists') + ' et ' +
+      plural(losses[1], 'appareil', 'appareils') + '.' : '';
+    if (risk) warning(changes.trim());
+    $('restore-plan').hidden = false;
+    $('restore-run').disabled = data.detached.length > 0;
+    return { summary: summary + changes, danger: risk || data.token_changed || $('restore-devices').value === 'replace' };
+  }
+
+  async function simulateRestore(assignments = {}) {
+    if (restoreBusy) return;
+    if (!restoreSource) { toast('Choisis un fichier ou un instantané', 'error'); return; }
+    clearRestore();
+    const ticket = restoreTicket;
+    const source = restoreSource;
+    const path = source.file ? '/api/restore' : '/api/backups/restore';
+    const body = { mode: $('restore-mode').value, device_mode: $('restore-devices').value, assignments };
+    $('restore-preview').disabled = true;
+    $('restore-source').textContent = 'Simulation en cours…';
     try {
-      const result = await request('/api/restore', 'POST', { backup, mode, include_devices: withDevices });
-      toast(`Restauration terminée : ${result.added} ajoutée(s), ${result.replaced} remplacée(s)`);
-      state.playlists = await request('/api/playlists');
-      load(state.playlists.length ? [...state.playlists].filter(inProfile).sort((a, b) => collator.compare(a.name, b.name))[0] || null : null);
-    } catch (error) { toast(error.message, 'error'); }
+      if (source.file) {
+        try { body.backup = JSON.parse(await source.file.text()); }
+        catch (_) { throw new Error('Fichier JSON illisible'); }
+      } else body.name = source.name;
+      if (ticket !== restoreTicket) return;
+      const data = await request(path, 'POST', { ...body, dry_run: true });
+      if (ticket !== restoreTicket) return;
+      $('restore-source').textContent = source.label;
+      const info = displayRestore(data, assignments);
+      if (!data.detached.length) restorePlan = { ...info, path, body: { ...body, revision: data.revision } };
+      $('restore-plan').scrollIntoView({ block: 'nearest' });
+    } catch (error) {
+      if (ticket === restoreTicket) {
+        $('restore-source').textContent = source.label + ' · ' + error.message;
+        toast(error.message, 'error');
+      }
+    } finally {
+      if (ticket === restoreTicket) $('restore-preview').disabled = false;
+    }
+  }
+
+  async function restoreBackup() {
+    const plan = restorePlan;
+    if (!plan || restoreBusy) return;
+    if (!(await confirmLeave()) || plan !== restorePlan) return;
+    if (!(await ask({ title: 'Appliquer cette restauration ?', text: plan.summary +
+      ' Une copie de sécurité sera vérifiée avant toute modification.', okLabel: 'Restaurer', danger: plan.danger }))) return;
+    if (plan !== restorePlan || restoreBusy) return;
+    restoreBusy = true;
+    const controls = [...document.querySelectorAll('#sys-backup select, #sys-backup input, #sys-backup button')];
+    controls.forEach((control) => { control.disabled = true; });
+    try {
+      await request(plan.path, 'POST', plan.body);
+      clearRestore(true);
+      toast('Restauration terminée');
+      try {
+        state.playlists = await request('/api/playlists');
+        const available = state.playlists.filter(inProfile).sort((a, b) => collator.compare(a.name, b.name));
+        load(available.find((p) => p.slug === state.editing) || available[0] || null);
+        await loadDevices({ quiet: true });
+      } catch (_) { toast('Import effectué. Recharge la page pour actualiser les listes.', 'error'); }
+    } catch (error) {
+      clearRestore();
+      $('restore-source').textContent = error.message;
+      toast(error.message, 'error');
+    } finally {
+      controls.forEach((control) => { control.disabled = false; });
+      restoreBusy = false;
+      loadAutoBackups();
+    }
   }
 
   async function loadAccount() {
@@ -4875,6 +5008,20 @@
     for (const r of lastDiagnostic.results) lines.push(`${DIAG_ICON[r.status] || '-'} ${r.label} : ${r.detail}${r.ms != null ? ` (${r.ms} ms)` : ''}`);
     copyText(lines.join('\n'));
   });
+  $('restore-file').addEventListener('change', () => {
+    const file = $('restore-file').files[0];
+    restoreSource = file ? { file, label: 'Fichier · ' + file.name } : null;
+    clearRestore();
+  });
+  for (const id of ['restore-mode', 'restore-devices']) {
+    $(id).addEventListener('change', () => {
+      const refreshPlan = !$('restore-plan').hidden;
+      clearRestore();
+      if (refreshPlan) simulateRestore();
+    });
+  }
+  $('restore-preview').addEventListener('click', () => simulateRestore());
+  $('restore-cancel').addEventListener('click', () => clearRestore(true));
   $('restore-run').addEventListener('click', restoreBackup);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStreams(); });
   $('prov-search').addEventListener('input', debounce(renderProvider, 200));
@@ -4943,11 +5090,11 @@
     if (next) { event.preventDefault(); selectSection(next); $(`sec-btn-${next}`).focus(); }
   });
   $('tv-preview-refresh').addEventListener('click', () => loadTvPreview());
-  $('tv-preview-search').addEventListener('input', debounce(() => renderTvPreview(), 120));
+  $('tv-preview-search').addEventListener('input', () => { ++tvPreviewTicket; debouncedTvPreview(); });
   document.querySelectorAll('[data-pvkind]').forEach((btn) => btn.addEventListener('click', () => {
     state.tvPreviewKind = btn.dataset.pvkind;
     document.querySelectorAll('[data-pvkind]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-    renderTvPreview();
+    loadTvPreview();
   }));
   $('clean-missing-included').addEventListener('click', async () => {
     await Promise.all(KINDS.filter((k) => state.sel[k].included.size).map(ensureCatalog));

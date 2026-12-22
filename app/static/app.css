@@ -833,8 +833,25 @@ dialog .provider-split-box { margin: 10px 0 12px; }
 .diag-item .d-ms { flex: none; font-size: 12px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .diag-item.error { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .diag-item.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
-.restore-form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
-.restore-form .check-row, .restore-form > .btn { grid-column: span 2; justify-self: start; }
+.restore-form, .restore-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.restore-form { align-items: end; }
+.restore-form .field, .restore-form select, .restore-form input, #restore-plan select { min-width: 0; max-width: 100%; }
+#restore-source, #restore-plan { overflow-wrap: anywhere; margin-top: 12px; scroll-margin-top: 210px; }
+.restore-form select { width: 100%; }
+#restore-plan { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+#restore-plan h3, #restore-plan h4 { margin: 0 0 8px; }
+#restore-summary { font-size: .92rem; color: var(--text-soft); margin-bottom: 12px; }
+.restore-columns > div { background: var(--bg-soft); border-radius: var(--radius-sm); padding: 14px; }
+.restore-columns ul { list-style: none; margin: 0; padding: 0; max-height: 340px; overflow: auto; }
+.restore-columns li { display: flex; align-items: flex-start; gap: 9px; font-size: .9rem; padding: 8px 0; }
+.restore-columns li + li { border-top: 1px solid var(--border); }
+.restore-columns small { display: block; color: var(--text-soft); margin-top: 2px; }
+.restore-status { flex: none; font-size: .76rem; font-weight: 650; border-radius: 6px; padding: 3px 7px; color: var(--text-soft); background: var(--bg-elev); }
+.restore-status.added, .restore-status.updated { background: var(--accent-soft); color: var(--accent-strong); }
+.restore-status.removed { background: var(--danger-soft); color: var(--text); }
+#restore-alerts p, #restore-alerts label { display: block; padding: 12px; margin: 10px 0; border-radius: 8px; background: var(--warn-soft); }
+#restore-alerts select { display: block; margin-top: 8px; width: 100%; }
+#restore-plan .btn-row { margin-top: 15px; flex-wrap: wrap; }
 
 /* Tunnel Cloudflare & hôtes */
 .tunnel-box, .hosts-box { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
@@ -953,7 +970,7 @@ dialog.qr-dialog { width: min(400px, calc(100vw - 24px)); }
   .guide-row .g-prog { grid-column: 1 / -1; }
   .guide-row > .item-btn { grid-column: 3; grid-row: 1; }
   .dev-top-row, .device-settings, .device-grid, .restore-form { grid-template-columns: 1fr; }
-  .restore-form .check-row, .restore-form > .btn { grid-column: auto; }
+  .restore-columns { grid-template-columns: 1fr; }
   .cred { flex-wrap: wrap; }
   .cred .k { min-width: 100%; }
   .section-nav { top: 0; border-radius: 0 0 var(--radius) var(--radius); }

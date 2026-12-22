@@ -131,8 +131,10 @@ class DeviceStore:
         with self._lock:
             try:
                 mtime = self._path.stat().st_mtime_ns
-            except OSError:
+            except FileNotFoundError:
                 return {"require_token": False, "devices": []}
+            except OSError as exc:
+                raise RuntimeError("devices.json inaccessible") from exc
             if self._cache and self._cache[0] == mtime:
                 return self._cache[1]
             try:
@@ -205,6 +207,8 @@ class DeviceStore:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
                 f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
             os.replace(tmp, self._path)
         except OSError as exc:
@@ -374,13 +378,21 @@ class DeviceStore:
 
     def restore(self, data: object, *, dry_run: bool = False) -> None:
         """Remplace les appareils par ceux d'une sauvegarde. ``dry_run`` : valider seulement, sans écrire."""
+        prepared = self.validate_restore(data)
+        if not dry_run:
+            with self._lock:
+                self._write(prepared)
+
+    def validate_restore(self, data: object) -> dict:
         if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
             raise InvalidDevice("Sauvegarde des appareils invalide")
+        if len(data["devices"]) > MAX_DEVICES:
+            raise InvalidDevice(f"Maximum de {MAX_DEVICES} appareils")
         devices = []
         seen_users, seen_codes, seen_ids = set(), set(), set()
-        for raw in data["devices"][:MAX_DEVICES]:
+        for raw in data["devices"]:
             if not isinstance(raw, dict):
-                continue
+                raise InvalidDevice("Appareil invalide dans la sauvegarde")
             name = self._check_name(raw.get("name"))
             username = raw.get("username")
             password = raw.get("password")
@@ -418,7 +430,4 @@ class DeviceStore:
                             "schedule_end": s_end if TIME_RE.fullmatch(s_end) else "",
                             "quality_profile": q_prof if q_prof in QUALITY_PROFILES else "",
                             "created_at": created})
-        if dry_run:
-            return
-        with self._lock:
-            self._write({"require_token": bool(data.get("require_token")), "devices": devices})
+        return {"require_token": bool(data.get("require_token")), "devices": devices}

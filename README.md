@@ -19,6 +19,17 @@ Les TV ne parlent qu'au serveur ; lui seul parle aux fournisseurs. Un profil = u
 
 Aucun abonnement n'est fourni : utilise uniquement des flux pour lesquels tu disposes des droits.
 
+## Simuler une restauration (3.42.0)
+
+1. Dans **Réglages → Sauvegarde & Exports**, sélectionne un ancien fichier JSON puis **Simuler une restauration**, ou clique sur **Simuler** à côté d’un instantané local.
+2. Choisis séparément le traitement des playlists et des appareils. La fusion des playlists conserve les adresses existantes et met à jour celles du même identifiant. Pour les appareils, **Garder** laisse la liste intacte et **Fusionner** ajoute les nouveaux appareils en conservant les réglages et codes locaux en cas de conflit. **Remplacer** reprend les appareils et les codes du fichier. Vérifie les retraits avant de confirmer.
+3. Si une TV perd sa playlist, conserve celle-ci par fusion ou indique une nouvelle affectation. La simulation affiche aussi les changements du réglage qui impose un code d’accès. Elle ne modifie aucun fichier.
+4. Clique sur **Appliquer la restauration** puis confirme. Si les données ont changé, relance la simulation. Une copie de secours est créée et relue avant l’écriture. Après une interruption entre les deux fichiers, le service restaure la configuration précédente au démarrage.
+
+Les sauvegardes JSON et les instantanés des versions précédentes restent utilisables. La mise à jour ne change ni les URL M3U et XMLTV, ni les identifiants Xtream. Un remplacement volontaire peut retirer une adresse ou changer le code d’un appareil. Conserve les sauvegardes dans un emplacement privé car elles contiennent les codes des appareils.
+
+Pour les intégrations, les requêtes POST existantes vers `/api/restore` et `/api/backups/restore` acceptent `dry_run: true`, `mode` (merge ou replace) et `device_mode` (keep, merge ou replace). Pour appliquer le plan, renvoie les mêmes choix avec `dry_run: false` et la `revision` reçue. Cette révision est obligatoire pour vider la liste des playlists, retirer un appareil ou le réaffecter. Un conflit renvoie HTTP 409. Les anciennes requêtes avec `include_devices` restent reconnues. En mode fusion, elles fusionnent désormais les appareils.
+
 ## Démarrage rapide
 
 ```bash

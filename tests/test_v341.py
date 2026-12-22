@@ -353,7 +353,7 @@ class EndToEndFreezeAndManualSwitchTests(unittest.TestCase):
         self.assertTrue(self.streams.health.is_manual("100"))
 
     def test_version_js_syntax_and_csp(self):
-        self.assertEqual(__version__, "3.41.0")
+        self.assertGreaterEqual(tuple(map(int, __version__.split("."))), (3, 41, 0))
         js_path = Path(__file__).resolve().parents[1] / "app" / "static" / "app.js"
         res = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
