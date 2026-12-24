@@ -3029,14 +3029,17 @@
     });
     const seen = d.last_seen ? `vu le ${new Date(d.last_seen * 1000).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}` : 'jamais utilisé depuis le démarrage';
     const prioLabel = d.priority === 'high' ? 'priorité haute' : d.priority === 'low' ? 'priorité basse' : 'priorité normale';
+    const maxCons = Number(d.max_connections || 0);
+    const maxConsLabel = maxCons > 0 ? ` · ${plural(maxCons, 'écran max', 'écrans max')}` : '';
     const schedLabel = d.schedule_start && d.schedule_end ? ` · ${d.schedule_start}–${d.schedule_end}` : '';
-    const advSummary = `⚙️ Réglages (${prioLabel} · ${external ? 'externe' : 'réseau local'}${d.ip ? ` · IP ${d.ip}` : ''}${schedLabel})`;
+    const advSummary = `⚙️ Réglages (${prioLabel}${maxConsLabel} · ${external ? 'externe' : 'réseau local'}${d.ip ? ` · IP ${d.ip}` : ''}${schedLabel})`;
     const paused = Boolean(d.paused);
     const schedBlocked = !paused && Boolean(d.schedule_blocked);
     return h('section', { class: `card device-card${paused || schedBlocked ? ' is-paused' : ''}` },
       h('div', { class: 'card-head' },
         h('div', null,
           h('h3', { class: 'dev-title' }, h('span', { text: d.name }),
+            maxCons > 0 ? h('span', { class: 'badge', text: `📺 ${plural(maxCons, 'écran max', 'écrans max')}` }) : null,
             paused ? h('span', { class: 'badge warn', text: '⏸ En pause' }) : null,
             schedBlocked ? h('span', { class: 'badge warn', text: `🌙 Hors horaire (${d.schedule_start}–${d.schedule_end})` }) : null,
             h('span', { class: 'pill ok dev-live', id: `dev-live-${d.id}`, hidden: true },
@@ -3074,6 +3077,7 @@
           h('summary', { text: advSummary }),
           h('div', { class: 'device-settings' },
             h('div', { class: 'field' }, h('label', { text: 'Priorité (limite de connexions)' }), prioritySelect(d)),
+            h('div', { class: 'field' }, h('label', { text: 'Écrans max simultanés' }), maxConnectionsSelect(d)),
             h('div', { class: 'field' }, h('label', { text: 'Adresse IP de la TV (facultatif)' }), ipInput(d)),
             h('div', { class: 'field' }, h('label', { text: 'Réseau / liens' }), linksSelect(d)),
             h('div', { class: 'field' }, h('label', { text: 'Profil de qualité vidéo' }), qualitySelect(d)),
@@ -3142,6 +3146,28 @@
         await request(`/api/devices/${d.id}`, 'PUT', { quality_profile: select.value });
         toast('Profil de qualité enregistré');
         loadDevices();
+      } catch (error) { toast(error.message, 'error'); loadDevices(); }
+    });
+    return select;
+  }
+
+  function maxConnectionsSelect(d) {
+    const select = h('select', { 'aria-label': `Écrans max simultanés de ${d.name}` },
+      h('option', { value: '0', text: 'Selon l\'abonnement' }),
+      h('option', { value: '1', text: '1 écran max (strict)' }),
+      h('option', { value: '2', text: '2 écrans max' }),
+      h('option', { value: '3', text: '3 écrans max' }),
+      h('option', { value: '4', text: '4 écrans max' }));
+    const cur = Number(d.max_connections || 0);
+    if (cur > 4) select.append(h('option', { value: String(cur), text: `${cur} écrans max` }));
+    select.value = String(cur);
+    select.addEventListener('change', async () => {
+      try {
+        const val = Number(select.value || 0);
+        await request(`/api/devices/${d.id}`, 'PUT', { max_connections: val });
+        toast(val > 0 ? `Limite fixée à ${plural(val, 'écran max', 'écrans max')}` : 'Limite selon l\'abonnement');
+        loadDevices();
+        loadStreams();
       } catch (error) { toast(error.message, 'error'); loadDevices(); }
     });
     return select;
@@ -4913,11 +4939,13 @@
         name, playlist: $('device-playlist').value, priority: $('device-priority').value,
         links: $('device-links').value, profile: hasMultipleSources() ? state.profile : '',
         quality_profile: $('device-quality') ? $('device-quality').value : '',
+        max_connections: $('device-max-cons') ? Number($('device-max-cons').value || 0) : 0,
         schedule_start: $('device-sched-start') ? $('device-sched-start').value : '',
         schedule_end: $('device-sched-end') ? $('device-sched-end').value : '',
       });
       $('device-name').value = '';
       if ($('device-quality')) $('device-quality').value = '';
+      if ($('device-max-cons')) $('device-max-cons').value = '0';
       if ($('device-sched-start')) $('device-sched-start').value = '';
       if ($('device-sched-end')) $('device-sched-end').value = '';
       deviceDrawerTouched = false;

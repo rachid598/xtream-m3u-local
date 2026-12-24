@@ -664,12 +664,16 @@ class WebHandler(BaseHTTPRequestHandler):
                     body.get("profile", ""),
                     body.get("schedule_start", ""), body.get("schedule_end", ""),
                     body.get("quality_profile", ""),
+                    body.get("max_connections", 0),
                 )
                 self._auto_backup()
                 return self.json(201, created)
             updated = self.devices.update(device_id, body)
-            if device_is_blocked(updated) and self.streams is not None:
-                self.streams.stop_device(device_id)
+            if self.streams is not None:
+                if device_is_blocked(updated):
+                    self.streams.stop_device(device_id)
+                elif int(updated.get("max_connections") or 0) > 0:
+                    self.streams.enforce_device_limit(device_id, int(updated["max_connections"]))
             self._auto_backup()
             return self.json(200, updated)
         except KeyError:

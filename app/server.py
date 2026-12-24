@@ -1521,7 +1521,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.streams.acquire(kind=kind, item_id=item_id, client=client,
                                         label=label, virtual=virtual, provider=provider,
                                         device=device.get("name", ""), priority=device.get("priority", "normal"),
-                                        device_id=device.get("id", ""), consumer_profile=caller)
+                                        device_id=device.get("id", ""), consumer_profile=caller,
+                                        max_connections=int(device.get("max_connections") or 0))
         except EvictedRecently:
             if not silent:
                 self._error(409, "Lecture arrêtée : la connexion au fournisseur a été donnée à un autre appareil "
@@ -1529,7 +1530,10 @@ class Handler(BaseHTTPRequestHandler):
         except LimitReached as exc:
             if not silent:
                 holder = exc.holder
-                if exc.reserved_profile and holder is None:
+                if exc.device_limit:
+                    self._error(503, f"Limite de {exc.args[0]} écran(s) simultané(s) atteinte pour cet appareil : "
+                                     "arrête l'autre lecture d'abord (interface Web, onglet Système)", head_only=False)
+                elif exc.reserved_profile and holder is None:
                     self._error(503, f"Limite de secours atteinte ({exc.args[0]} connexion(s) partagée(s) sur cet "
                                      "abonnement, le reste est réservé à un espace membre) : arrête une autre "
                                      "lecture (interface Web, onglet Système)", head_only=False)

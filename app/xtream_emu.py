@@ -304,6 +304,12 @@ class XtreamEmulator:
         now = datetime.now(tz if tz is not None else timezone.utc)
         limit = self.streams.limit(profile) if self.streams is not None else 0
         active = self.streams.count(profile) if self.streams is not None else 0
+        try:
+            prov_cap = int(limit or provider.get("max_connections") or 1)
+        except (TypeError, ValueError):
+            prov_cap = 1
+        dev_cap = int(device.get("max_connections") or 0)
+        reported_cap = min(prov_cap, dev_cap) if dev_cap > 0 else prov_cap
         return {
             "user_info": {
                 "username": device["username"], "password": device["password"],
@@ -311,7 +317,7 @@ class XtreamEmulator:
                 "exp_date": str(provider.get("exp_date") or ""), "is_trial": "0",
                 "active_cons": str(active),
                 "created_at": str(device.get("created_at") or ""),
-                "max_connections": str(limit or provider.get("max_connections") or "1"),
+                "max_connections": str(reported_cap),
                 "allowed_output_formats": ["m3u8", "ts"],
             },
             "server_info": {
