@@ -2,6 +2,11 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.43.0] — 2026-12-24
+
+### Nouveauté
+- **Quota d’écrans par appareil** (`Écrans max simultanés` sur la fiche Appareil, ex. `1 écran max`) : empêche un appareil (ou ses identifiants partagés sur un 2ᵉ écran) de consommer plus que son quota, sans jamais couper un autre appareil ni la connexion de secours. La limite est aussi annoncée dans l’API Xtream (`max_connections`) et conservée lors des sauvegardes et restaurations simulées.
+
 ## [3.42.0] — 2026-12-22
 
 ### Nouveauté

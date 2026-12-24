@@ -32,6 +32,7 @@ USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,31}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,59}$")
 PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # sans caractères ambigus (saisie à la télécommande)
 MAX_DEVICES = 50
+MAX_DEVICE_CONNECTIONS = 9
 PRIORITIES = ("high", "normal", "low")
 QUALITY_PROFILES = ("", "fhd", "hd")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -145,7 +146,7 @@ class DeviceStore:
                 raise RuntimeError("devices.json illisible") from None
             data = {"require_token": bool(data.get("require_token")),
                     "devices": [{"profile": "", "paused": False, "schedule_start": "", "schedule_end": "",
-                                 "quality_profile": "", **d}
+                                 "quality_profile": "", "max_connections": 0, **d}
                                 for d in data["devices"]
                                 if isinstance(d, dict) and d.get("password")]}
             self._cache = (mtime, data)
@@ -297,10 +298,24 @@ class DeviceStore:
             return text
         raise InvalidDevice("Profil de qualité invalide (auto, fhd ou hd)")
 
+    @staticmethod
+    def _check_max_connections(value: object) -> int:
+        if value in (None, "", 0, "0"):
+            return 0
+        if isinstance(value, bool):
+            raise InvalidDevice(f"Limite d'écrans invalide (0 à {MAX_DEVICE_CONNECTIONS})")
+        try:
+            n = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise InvalidDevice(f"Limite d'écrans invalide (0 à {MAX_DEVICE_CONNECTIONS})") from None
+        if 0 <= n <= MAX_DEVICE_CONNECTIONS:
+            return n
+        raise InvalidDevice(f"Limite d'écrans invalide (0 à {MAX_DEVICE_CONNECTIONS})")
+
     def create(self, name: object, playlist: object = "", username: object = None,
                priority: object = "normal", ip: object = "", links: object = "lan",
                profile: object = "", schedule_start: object = "", schedule_end: object = "",
-               quality_profile: object = "") -> dict:
+               quality_profile: object = "", max_connections: object = 0) -> dict:
         with self._lock:
             data = self._load()
             devices = data["devices"]
@@ -323,6 +338,7 @@ class DeviceStore:
                       "schedule_start": self._check_time(schedule_start),
                       "schedule_end": self._check_time(schedule_end),
                       "quality_profile": self._check_quality_profile(quality_profile),
+                      "max_connections": self._check_max_connections(max_connections),
                       "created_at": int(time.time())}
             self._write({"require_token": data["require_token"], "devices": devices + [device]})
             return dict(device)
@@ -354,6 +370,8 @@ class DeviceStore:
                 device["schedule_end"] = self._check_time(payload["schedule_end"])
             if "quality_profile" in payload:
                 device["quality_profile"] = self._check_quality_profile(payload["quality_profile"])
+            if "max_connections" in payload:
+                device["max_connections"] = self._check_max_connections(payload["max_connections"])
             if payload.get("regenerate"):
                 device["password"] = new_password()
             self._write({"require_token": data["require_token"], "devices": devices})
@@ -418,6 +436,10 @@ class DeviceStore:
             s_start = str(raw.get("schedule_start") or "").strip()
             s_end = str(raw.get("schedule_end") or "").strip()
             q_prof = str(raw.get("quality_profile") or "").strip().lower()
+            try:
+                max_cons = self._check_max_connections(raw.get("max_connections", 0))
+            except InvalidDevice:
+                max_cons = 0
             devices.append({"id": device_id, "name": name,
                             "username": username, "password": password,
                             "playlist": self._check_playlist(raw.get("playlist")),
@@ -429,5 +451,6 @@ class DeviceStore:
                             "schedule_start": s_start if TIME_RE.fullmatch(s_start) else "",
                             "schedule_end": s_end if TIME_RE.fullmatch(s_end) else "",
                             "quality_profile": q_prof if q_prof in QUALITY_PROFILES else "",
+                            "max_connections": max_cons,
                             "created_at": created})
         return {"require_token": bool(data.get("require_token")), "devices": devices}

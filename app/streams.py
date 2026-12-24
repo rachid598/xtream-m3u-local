@@ -35,16 +35,19 @@ PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 
 
 class LimitReached(Exception):
-    """Limite atteinte sans lecture que l'on puisse couper (reprise désactivée, appareil prioritaire ou quota réservé).
+    """Limite atteinte sans lecture que l'on puisse couper (reprise désactivée, appareil prioritaire, quota d'appareil ou réservé).
 
     ``args[0]`` = limite ; ``holder`` = lecture qui garde la connexion (si un appareil prioritaire la tient) ;
-    ``reserved_profile`` = espace protégé par une réservation de connexions, si applicable.
+    ``reserved_profile`` = espace protégé par une réservation de connexions, si applicable ;
+    ``device_limit`` = vrai si la limite propre à cet appareil (``max_connections``) est atteinte.
     """
 
-    def __init__(self, limit: int, holder: "StreamSession | None" = None, *, reserved_profile: str = ""):
+    def __init__(self, limit: int, holder: "StreamSession | None" = None, *, reserved_profile: str = "",
+                 device_limit: bool = False):
         super().__init__(limit)
         self.holder = holder
         self.reserved_profile = str(reserved_profile or "")
+        self.device_limit = bool(device_limit)
 
 
 class EvictedRecently(Exception):
@@ -97,6 +100,17 @@ class StreamSession:
             if self._viewers:
                 return any(str(v.get("consumer_profile") or self.provider) == target for v in self._viewers.values())
         return (self.consumer_profile or self.provider) == target
+
+    def exclusive_to_device(self, device_id: str) -> bool:
+        """Vrai si la session appartient uniquement à ``device_id`` (jamais partagée avec un autre appareil)."""
+        target = str(device_id or "")
+        if not target:
+            return False
+        with self._vlock:
+            if self._viewers:
+                dids = {str(v.get("device_id") or "") for v in self._viewers.values()}
+                return dids == {target}
+        return str(self.device_id or "") == target
 
     def add_viewer(self, *, client: str, device: str = "", priority: str = "normal", device_id: str = "",
                    consumer_profile: str = "") -> int:
@@ -606,10 +620,11 @@ class StreamManager:
     # ------------------------------------------------------------- public
     def acquire(self, *, kind: str, item_id: str, client: str, provider: str = "1", label: str = "",
                 virtual: bool = False, device: str = "", priority: str = "normal", device_id: str = "",
-                consumer_profile: str = "") -> StreamSession:
+                consumer_profile: str = "", max_connections: int = 0) -> StreamSession:
         """Réserve une connexion fournisseur pour une lecture ; coupe une autre lecture si nécessaire."""
         provider = str(provider)
         caller = str(consumer_profile or provider)
+        dev_limit = max(0, int(max_connections or 0))
         evicted: list[StreamSession] = []
         with self._lock:
             self._expire()
@@ -627,6 +642,26 @@ class StreamManager:
                     s.cancel()
                     del self._sessions[s.id]
                     evicted.append(s)
+            # Quota propre à l'appareil (ex. « 1 écran max ») : ne touche jamais aux autres appareils ni au secours.
+            if dev_limit > 0 and device_id:
+                dev_active = sorted(
+                    (s for s in self._sessions.values() if s.exclusive_to_device(device_id)),
+                    key=lambda s: s.started,
+                )
+                while len(dev_active) >= dev_limit:
+                    same_ip = [s for s in dev_active if s.client == client]
+                    if not same_ip and not self.takeover:
+                        raise LimitReached(dev_limit, dev_active[0], device_limit=True)
+                    victim = (same_ip or dev_active)[0]
+                    dev_active.remove(victim)
+                    victim.cancel()
+                    del self._sessions[victim.id]
+                    evicted.append(victim)
+                    if victim.client != client:
+                        self._cooldown[victim.key] = time.monotonic() + COOLDOWN_SECONDS
+                    LOG.info("Limite de %d écran(s) pour « %s » : arrêt de « %s » (%s) pour « %s »",
+                             dev_limit, device or device_id, victim.label or victim.item_id,
+                             victim.client, label or item_id)
             limit = self.limit(provider)
             if limit:
                 active = sorted((s for s in self._sessions.values() if s.provider == provider),
@@ -840,6 +875,28 @@ class StreamManager:
             victims = [s for s in self._sessions.values() if s.device_id == device_id]
             for s in victims:
                 self._sessions.pop(s.id, None)
+        for s in victims:
+            s.cancel()
+            if s.virtual:
+                self._record(s)
+        return len(victims)
+
+    def enforce_device_limit(self, device_id: str, max_connections: int) -> int:
+        """Coupe les lectures excédentaires (les plus anciennes) si un appareil dépasse son nouveau quota."""
+        cap = max(0, int(max_connections or 0))
+        if not device_id or cap <= 0:
+            return 0
+        with self._lock:
+            self._expire()
+            active = sorted(
+                (s for s in self._sessions.values() if s.exclusive_to_device(device_id)),
+                key=lambda s: s.started,
+            )
+            excess = max(0, len(active) - cap)
+            victims = active[:excess]
+            for s in victims:
+                self._sessions.pop(s.id, None)
+                self._cooldown[s.key] = time.monotonic() + COOLDOWN_SECONDS
         for s in victims:
             s.cancel()
             if s.virtual:
