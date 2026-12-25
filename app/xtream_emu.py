@@ -309,6 +309,9 @@ class XtreamEmulator:
         except (TypeError, ValueError):
             prov_cap = 1
         dev_cap = int(device.get("max_connections") or 0)
+        seats = self.streams.seats(profile) if self.streams is not None else None
+        if seats and device.get("id") in seats[0]:
+            prov_cap = 1    # une connexion attribuée à cette personne
         reported_cap = min(prov_cap, dev_cap) if dev_cap > 0 else prov_cap
         return {
             "user_info": {

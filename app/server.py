@@ -1584,9 +1584,13 @@ class Handler(BaseHTTPRequestHandler):
                 if exc.device_limit:
                     self._error(503, f"Limite de {exc.args[0]} écran(s) simultané(s) atteinte pour cet appareil : "
                                      "arrête l'autre lecture d'abord (interface Web, onglet Système)", head_only=False)
+                elif exc.person:
+                    seen = f" (« {holder.channel or holder.label} » sur « {holder.device or 'un autre écran'} »)" if holder else ""
+                    self._error(503, f"La connexion de {exc.person} est déjà utilisée{seen} : arrête cette lecture "
+                                     "d'abord", head_only=False)
                 elif exc.reserved_profile and holder is None:
                     self._error(503, f"Limite de secours atteinte ({exc.args[0]} connexion(s) partagée(s) sur cet "
-                                     "abonnement, le reste est réservé à un espace membre) : arrête une autre "
+                                     "abonnement, le reste est réservé) : arrête une autre "
                                      "lecture (interface Web, onglet Système)", head_only=False)
                 elif holder is not None:
                     who = f"« {holder.device} »" if holder.device else "un appareil prioritaire"
