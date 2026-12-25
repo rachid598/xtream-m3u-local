@@ -16,6 +16,7 @@ from . import access
 TAILSCALE = access.parse_networks("100.64.0.0/10, fd7a:115c:a1e0::/48")
 DEFAULTS = {"tailscale_local": False}
 INDICES = range(1, 10)   # numéros d'abonnement
+MAX_PEOPLE = 50
 RETIRED_EPG_SOURCE = "https://epgshare01.online/epgshare01/epg_ripper_MA1.xml.gz"
 
 
@@ -97,6 +98,37 @@ def _seats(value) -> dict[str, list[dict]]:
     return result
 
 
+def _people(value, seats: dict[str, list[dict]]) -> list[dict]:
+    """Toutes les personnes, avec ou sans connexion réservée : ``[{"name": "Léa", "devices": ["a1b2"]}]``.
+
+    Les connexions attribuées (``seats``) font foi : une personne qui en a une y a les mêmes appareils, et celles
+    enregistrées avant la 4.0 apparaissent d'elles-mêmes. Un appareil n'appartient qu'à une personne."""
+    seated: dict[str, dict] = {}
+    used: set[str] = set()
+    for rows in seats.values():
+        for row in rows:
+            person = seated.setdefault(row["name"].casefold(), {"name": row["name"], "devices": []})
+            person["devices"] += [d for d in row["devices"] if d not in used]
+            used.update(row["devices"])
+    result, names = [], set()
+    for raw in value if isinstance(value, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        name = " ".join(str(raw.get("name") or "").split())[:40]
+        key = name.casefold()
+        if not name or key in names:
+            continue
+        names.add(key)
+        if key in seated:
+            result.append(seated[key])
+            continue
+        devices = raw.get("devices") if isinstance(raw.get("devices"), list) else []
+        devices = [d for d in dict.fromkeys(map(str, devices)) if DEVICE_RE.fullmatch(d) and d not in used]
+        used.update(devices)
+        result.append({"name": name, "devices": devices})
+    return (result + [p for key, p in seated.items() if key not in names])[:MAX_PEOPLE]
+
+
 class Settings:
     def __init__(self, data_dir: str, *, default_epg_sources: tuple[str, ...] = ()) -> None:
         self.path = Path(data_dir) / "settings.json"
@@ -109,7 +141,7 @@ class Settings:
             try:
                 stamp = self.path.stat().st_mtime
             except OSError:
-                return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "seats": {}, "public_hosts": [],
+                return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "seats": {}, "people": [], "public_hosts": [],
                         "epg_sources": list(self._default_epg_sources), "cache_hours": 0, "nightly_probe": False,
                         "logo_proxy": False}
             if self._cache and self._cache[0] == stamp:
@@ -117,6 +149,7 @@ class Settings:
                         "aux_providers": list(self._cache[1]["aux_providers"]),
                         "reservations": {k: dict(v) for k, v in self._cache[1]["reservations"].items()},
                         "seats": _seats(self._cache[1]["seats"]),
+                        "people": _people(self._cache[1]["people"], self._cache[1]["seats"]),
                         "public_hosts": list(self._cache[1]["public_hosts"]),
                         "epg_sources": list(self._cache[1]["epg_sources"])}
             try:
@@ -133,6 +166,7 @@ class Settings:
             # Réservations de connexions (Option B garantie souple) par abonnement multi-connexions.
             values["reservations"] = _reservations(data.get("reservations"))
             values["seats"] = _seats(data.get("seats"))
+            values["people"] = _people(data.get("people"), values["seats"])
             values["public_hosts"] = _hosts(data.get("public_hosts"))
             try:
                 ch = int(data.get("cache_hours") or 0)
@@ -147,7 +181,7 @@ class Settings:
             values["epg_sources"] = sources
             self._cache = (stamp, values)
             return {**values, "reservations": {k: dict(v) for k, v in values["reservations"].items()},
-                    "seats": _seats(values["seats"])}
+                    "seats": _seats(values["seats"]), "people": _people(values["people"], values["seats"])}
 
     def update(self, changes: dict) -> dict:
         values = {**self.get(), **{k: bool(v) for k, v in changes.items() if k in DEFAULTS}}
@@ -159,6 +193,8 @@ class Settings:
             values["reservations"] = _reservations(changes["reservations"])
         if "seats" in changes:
             values["seats"] = _seats(changes["seats"])
+        if "seats" in changes or "people" in changes:
+            values["people"] = _people(changes.get("people", values["people"]), values["seats"])
         if "public_hosts" in changes:
             values["public_hosts"] = _hosts(changes["public_hosts"])
         if "epg_sources" in changes:
@@ -254,6 +290,11 @@ def seats() -> dict[str, list[dict]]:
     return _SETTINGS.get()["seats"] if _SETTINGS is not None else {}
 
 
+def people() -> list[dict]:
+    """Toutes les personnes et leurs appareils (avec ou sans connexion attribuée)."""
+    return _SETTINGS.get()["people"] if _SETTINGS is not None else []
+
+
 def seats_for(provider: str | int) -> list[dict]:
     return seats().get(str(provider), [])
 
@@ -269,10 +310,10 @@ def set_seats(index: int, people: list[dict]) -> list[dict]:
 
 def forget_device(device_id: str) -> None:
     """Appareil supprimé : il quitte sa personne (qui rend sa connexion si c'était son dernier appareil)."""
-    cur = seats()
-    if any(device_id in p["devices"] for people in cur.values() for p in people):
-        _SETTINGS.update({"seats": {k: [{**p, "devices": [d for d in p["devices"] if d != device_id]} for p in people]
-                                    for k, people in cur.items()}})
+    def without(rows: list[dict]) -> list[dict]:
+        return [{**p, "devices": [d for d in p["devices"] if d != device_id]} for p in rows]
+    if any(device_id in p["devices"] for p in people()):
+        _SETTINGS.update({"seats": {k: without(rows) for k, rows in seats().items()}, "people": without(people())})
 
 
 def clear_reservations_for(index: int) -> dict[str, dict]:

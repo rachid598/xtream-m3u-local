@@ -100,11 +100,11 @@ await p.waitForURL(/#playlists$/);
 assert(!(await api('GET','/api/playlists')).some(x=>x.slug==='avance-copie'));
 step('dupliquer/supprimer');
 // appareil
-await p.click('[data-nav=appareils]');
+await p.click('[data-nav=accueil]');
 await p.click('text=Ajouter un appareil');
 await p.fill('dialog input','TV Test');
 await p.keyboard.press('Enter');
-await p.waitForSelector('.connect .qr svg');
+await p.waitForSelector('.connect .qr svg'); assert(p.url().endsWith('#personnes'));
 for (const app of ['VLC','Plex ou Jellyfin','Autre']) { await p.click(`.chips >> text=${app}`); }
 await p.click('.chips >> text=VLC');
 const m3u=await p.locator('.cred code').first().textContent();

@@ -116,7 +116,7 @@ window.NouvelleReglages = (ui) => {
               person.devices.add(d.id);
             });
             return h('label', { class: 'pick' }, box, h('span', { text: d.name }));
-          })) : muted('Aucun appareil. Ajoute d’abord ses appareils dans « Appareils ».'))),
+          })) : muted('Aucun appareil. Ajoute d’abord ses appareils dans « Personnes ».'))),
         people.length < max ? h('div', { class: 'seat' }, h('strong', { text: `${lastOnes(people.length + 1)} : secours` }),
           h('span', { class: 'muted small', text: 'Pour les appareils que tu n’as pas cochés et pour dépanner tes autres abonnements.' }),
           h('div', {}, btn('Donner à une personne', () => { people.push({ name: '', devices: new Set() }); drawSeats(people.length - 1); }))) : null,

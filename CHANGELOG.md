@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.0.0] — 2026-12-25
+
+### Nouveauté
+- **Écran « Personnes »** (nouvelle interface, à la place d'« Appareils »). Une carte par personne : ce que montre son écran avec le programme en cours, ou depuis quand il est éteint, sa playlist et ses appareils. Les personnes qui ont leur connexion sont en haut, celles qui se partagent le secours en dessous, avec « Libre » ou « Occupé ». Les appareils qui ne sont encore à personne restent en bas, avec « Donner à quelqu'un ».
+- **Une page par personne** : connexion réservée en un interrupteur, playlist, qualité, horaires et pause, appliqués à tous ses appareils, y compris au prochain ajouté. On y change de version une chaîne figée, on arrête une lecture, on voit ce qui a été regardé récemment, et « Envoyer ses codes » prépare le message à partager.
+- **Rien à convertir** : les personnes déjà saisies dans « Une par personne » apparaissent d'elles-mêmes, et ce réglage reste dans Réglages → Abonnements. Changer pour une playlist d'un autre abonnement déplace la connexion réservée avec la personne.
+- API : `GET/POST /api/people`, `PUT/DELETE /api/people/<prénom>`, `person` à la création d'un appareil, `ids=` sur `/api/now`. L'historique retient l'identifiant de l'appareil : le renommer ne perd plus ses lectures.
+
 ## [3.47.2] — 2026-12-25
 
 ### Nouveauté

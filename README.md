@@ -41,7 +41,7 @@ docker compose up -d --build
 
 1. Ouvre `http://IP_UNRAID:7778/`.
 2. **Mes playlists → + Nouvelle** : nomme la playlist (« Salon »), choisis le contenu (tuiles **TV en direct / Films / Séries**), coche des catégories, affine élément par élément, **Créer la playlist**.
-3. **Appareils → Ajouter** : « TV du salon » avec la playlist « Salon ». L'interface affiche, prêts à copier :
+3. **Personnes → Ajouter une personne** (ancienne interface : **Appareils → Ajouter**) : un prénom et sa TV, avec la playlist « Salon ». L'interface affiche, prêts à copier :
    - **mode « Playlist M3U »** : URL de la playlist et du guide ;
    - **mode « Xtream Codes »** : serveur `http://IP_UNRAID:7777`, identifiant, mot de passe.
 4. Saisis l'un des deux dans le lecteur. Une modification de la playlist dans l'interface est prise en compte au prochain rechargement, **sans changer d'URL**.
@@ -59,7 +59,7 @@ Elles survivent aux redémarrages, mises à jour et recréations du conteneur.
 
 ## Interface Web (port 7778)
 
-**Deux interfaces au choix.** La nouvelle s'ouvre par défaut : quatre écrans (Accueil, Playlists, Appareils, Réglages). L'accueil montre les connexions de l'abonnement comme des écrans, allumés ou libres, et les émissions en cours. **Réglages → « Revenir à l'ancienne interface »** ouvre l'ancienne, décrite ci-dessous, et **Système → « Revenir à la nouvelle interface »** fait l'inverse. Les données sont les mêmes. Le choix est propre à chaque navigateur ; `/?ui=1` (ancienne) et `/?ui=2` (nouvelle) ouvrent l'une ou l'autre sans le changer.
+**Deux interfaces au choix.** La nouvelle s'ouvre par défaut : quatre écrans (Accueil, Personnes, Playlists, Réglages). L'accueil montre les connexions de l'abonnement comme des écrans, allumés ou libres, et les émissions en cours. **Réglages → « Revenir à l'ancienne interface »** ouvre l'ancienne, décrite ci-dessous, et **Système → « Revenir à la nouvelle interface »** fait l'inverse. Les données sont les mêmes. Le choix est propre à chaque navigateur ; `/?ui=1` (ancienne) et `/?ui=2` (nouvelle) ouvrent l'une ou l'autre sans le changer.
 
 Entièrement en français, responsive (téléphone, tablette, ordinateur), barre de navigation latérale épurée et bascule **Thème Sombre / Clair** (`☀ / ☾`). Six vues :
 
@@ -170,7 +170,7 @@ Ajouter `XTREAM_URL_2`, `XTREAM_USERNAME_2`, `XTREAM_PASSWORD_2` (et `XTREAM_NAM
 
 **Mélange réglé abonnement par abonnement** (isolé par défaut pour un espace membre, coché d'office pour un complément / secours). Une playlist peut choisir, dans Options → « Sources d'abonnements de cette playlist », **« Cet espace + abonnements complémentaires (mélange) »** : son abonnement plus les abonnements mélangeables, jamais les espaces privés non mélangeables. Dans une playlist en mélange, la liste des catégories est séparée **en un bloc repliable par abonnement** (celui de l'espace courant en premier et déplié). Les playlists créées avant les profils appartiennent à l'espace principal, en mélange.
 
-**Une connexion par personne (nouvelle interface).** Réglages → Abonnements → **Modifier** → Partage des connexions → « Une par personne » : donne un prénom à une connexion et coche ses appareils. Cette personne a toujours sa connexion, et une seule : son deuxième écran remplace le premier, et personne d'autre ne peut la prendre. Les connexions restantes sont en **secours**, pour les appareils non cochés et les autres abonnements mélangés. Exemple avec 3 connexions : une pour Léa, une pour Tom, une en secours. Chaque appareil doit utiliser **ses propres codes** (ou son adresse IP fixe) pour être reconnu. Une chaîne regardée ensemble ne compte que pour une connexion. Si l'abonnement passe à moins de connexions que de personnes, le partage habituel reprend.
+**Une connexion par personne (nouvelle interface).** Dans **Personnes**, ouvre la fiche de la personne et active « Sa connexion réservée ». Le même réglage se fait pour tout un abonnement dans Réglages → Abonnements → **Modifier** → Partage des connexions → « Une par personne ». Cette personne a toujours sa connexion, et une seule : son deuxième écran remplace le premier, et personne d'autre ne peut la prendre. Les connexions restantes sont en **secours**, pour les appareils non cochés et les autres abonnements mélangés. Exemple avec 3 connexions : une pour Léa, une pour Tom, une en secours. Chaque appareil doit utiliser **ses propres codes** (ou son adresse IP fixe) pour être reconnu. Une chaîne regardée ensemble ne compte que pour une connexion. Si l'abonnement passe à moins de connexions que de personnes, le partage habituel reprend.
 
 **Répartition des connexions (> 1 connexion simultanée).** Lorsqu'un abonnement remonte plus d'une connexion simultanée (ex. 3 connexions), le formulaire d'ajout (ou **Modifier**) détecte automatiquement le nombre de connexions et propose de réserver `N` connexion(s) pour **l'espace membre de ton choix** (ex. `1` garantie pour *Ma sœur* et `2` dédiées au secours / mélange des autres espaces). En mode **garantie souple**, les autres espaces ne peuvent jamais dépasser leur quota de secours ni couper la connexion réservée ; si les connexions de secours sont libres, l'espace bénéficiaire peut en emprunter une, que le secours reprend au besoin en laissant toujours la connexion garantie intacte.
 
@@ -322,6 +322,7 @@ python -m tools.demo                               # démo sans abonnement : cha
 node tests/e2e_browser.mjs http://127.0.0.1:7778   # scénario navigateur complet (Playwright pour Node)
 node tests/e2e_nouvelle.mjs http://127.0.0.1:7778  # même principe pour la nouvelle interface
 node tests/e2e_personnes.mjs http://127.0.0.1:7778 # une connexion par personne (démo lancée avec --connections 3)
+node tests/e2e_ecran_personnes.mjs http://127.0.0.1:7778 # écran Personnes (démo neuve, --connections 3)
 ```
 
 Python 3.13, bibliothèque standard uniquement ; interface HTML/CSS/JS sans framework ni CDN. GitHub Actions : tests et image multi-architecture en parallèle, étiquettes `latest` / version ajoutées seulement si les tests passent ; Dependabot hebdomadaire.

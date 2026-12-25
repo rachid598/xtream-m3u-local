@@ -1,3 +1,3 @@
 """Xtream -> M3U local gateway."""
 
-__version__ = "3.47.2"
+__version__ = "4.0.0"

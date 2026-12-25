@@ -343,6 +343,14 @@ class DeviceStore:
             self._write({"require_token": data["require_token"], "devices": devices + [device]})
             return dict(device)
 
+    def check(self, payload: dict) -> None:
+        """Vérifie des réglages sans rien écrire (``InvalidDevice`` si l'un est refusé)."""
+        checks = {"name": self._check_name, "playlist": self._check_playlist, "quality_profile": self._check_quality_profile,
+                  "schedule_start": self._check_time, "schedule_end": self._check_time}
+        for key, value in payload.items():
+            if key in checks:
+                checks[key](value)
+
     def update(self, device_id: str, payload: dict) -> dict:
         with self._lock:
             data = self._load()
