@@ -403,12 +403,14 @@ class WebHandler(BaseHTTPRequestHandler):
         mixable = settings.mixable()
         aux = settings.aux_providers()
         res_map = settings.reservations()
+        seats = settings.seats()
         for row in rows:
             idx = row["index"]
             row["mixable"] = mixable is None or str(idx) in mixable
             row["aux"] = str(idx) in aux and idx != 1
             row["max_connections"] = 0 if row.get("error") else self._provider_max_connections(idx)
             row["reservation"] = res_map.get(str(idx))
+            row["seats"] = seats.get(str(idx), [])
         return {"editable": self.providers_editable(), "mix_editable": settings.current() is not None, "providers": rows}
 
     def reload_providers(self) -> None:
@@ -429,6 +431,51 @@ class WebHandler(BaseHTTPRequestHandler):
         if str(account.get("status") or "Active").lower() not in ("active", ""):
             return f"Abonnement « {account.get('status')} » chez le fournisseur", None
         return None, account
+
+    def _check_seats(self, raw: object, max_connections: int = 0) -> list[dict]:
+        """Connexions attribuées par personne : liste prête à enregistrer, ou ``ValueError`` avant toute écriture."""
+        if raw in (None, []):
+            return []
+        if not isinstance(raw, list) or not all(isinstance(p, dict) and isinstance(p.get("devices"), list) for p in raw):
+            raise ValueError("Répartition par personne invalide")
+        known = {d["id"]: d["name"] for d in self.devices.list()} if self.devices is not None else {}
+        people, used = [], {}
+        for raw_person in raw:
+            name = " ".join(str(raw_person.get("name") or "").split())[:40]
+            if not name:
+                raise ValueError("Écris le prénom de chaque personne")
+            if name.casefold() in (p["name"].casefold() for p in people):
+                raise ValueError(f"« {name} » est deux fois dans la liste")
+            devices = [d for d in dict.fromkeys(map(str, raw_person["devices"])) if d in known]
+            if not devices:
+                raise ValueError(f"Choisis au moins un appareil pour {name}")
+            for device in devices:
+                if device in used:
+                    raise ValueError(f"L'appareil « {known[device]} » est déjà à {used[device]}")
+                used[device] = name
+            people.append({"name": name, "devices": devices})
+        if len(people) > max_connections:
+            raise ValueError(f"Cet abonnement a {max_connections} connexion(s) : pas assez pour {len(people)} personnes"
+                             if max_connections else "Nombre de connexions de l'abonnement inconnu : réessaie plus tard")
+        return people
+
+    def _apply_sharing(self, index: int, body: dict, people: list[dict] | None, max_connections: int = 0) -> None:
+        """Répartition des connexions : par personne (``seats``) ou gardées pour un espace (``reservation``)."""
+        if settings.current() is None:
+            return
+        if "reservation" in body and not people:
+            self._apply_reservation(index, body.get("reservation"), max_connections)
+            if settings.reservation_for(index):
+                people = []      # l'une remplace l'autre
+        if people is None:
+            return
+        settings.set_seats(index, people)
+        if people:
+            settings.set_reservation(index, None, 0)
+            if len(people) < max_connections:
+                settings.set_mixable(index, True)    # le reste dépanne les autres abonnements
+            if self.streams is not None:
+                self.streams.enforce_seats(str(index))
 
     def _apply_reservation(self, index: int, raw: object, max_connections: int = 0) -> None:
         """Enregistre la réservation de connexions d'un abonnement (Option B garantie souple)."""
@@ -541,12 +588,13 @@ class WebHandler(BaseHTTPRequestHandler):
         if settings.current() is None:
             return self.json(409, {"error": "Réglages non modifiables dans ce mode de démarrage"})
         try:
+            max_c = self._provider_max_connections(index) if {"seats", "reservation"} & body.keys() else 0
+            people = self._check_seats(body["seats"], max_c) if "seats" in body else None
             if "aux" in body:
                 settings.set_aux(index, bool(body["aux"]))
             if "mixable" in body:
                 settings.set_mixable(index, bool(body["mixable"]))
-            if "reservation" in body:
-                self._apply_reservation(index, body.get("reservation"), self._provider_max_connections(index))
+            self._apply_sharing(index, body, people, max_c)
         except ValueError as exc:
             return self.json(400, {"error": str(exc)})
         except OSError:
@@ -558,6 +606,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "mixable": mix_set is None or str(index) in mix_set,
             "aux": str(index) in aux_set and index != 1,
             "reservation": settings.reservations().get(str(index)),
+            "seats": settings.seats_for(index),
         })
 
     def provider_write(self, method: str, index: int | None) -> None:
@@ -608,6 +657,9 @@ class WebHandler(BaseHTTPRequestHandler):
                     probed_max = int((account or {}).get("max_connections") or 0)
                 except (TypeError, ValueError):
                     probed_max = 0
+            people = None
+            if "seats" in body:
+                people = self._check_seats(body["seats"], probed_max or (self._provider_max_connections(index) if index else 0))
             if method == "POST":
                 entry = store.add(name=body.get("name"), url=url, username=username, password=password, reserved=reserved,
                                   user_agent=agent)
@@ -615,8 +667,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     settings.set_mixable(entry["index"], bool(body.get("mixable")))
                     if "aux" in body:
                         settings.set_aux(entry["index"], bool(body.get("aux")))
-                    if "reservation" in body:
-                        self._apply_reservation(entry["index"], body.get("reservation"), probed_max)
+                    self._apply_sharing(entry["index"], body, people, probed_max)
             else:
                 entry = store.update(index, name=body.get("name"), url=url, username=username,
                                      password=password if changed else "", user_agent=agent)
@@ -625,14 +676,13 @@ class WebHandler(BaseHTTPRequestHandler):
                         settings.set_aux(index, bool(body.get("aux")))
                     if "mixable" in body:
                         settings.set_mixable(index, bool(body.get("mixable")))
-                    if "reservation" in body:
-                        max_c = probed_max or self._provider_max_connections(index)
-                        self._apply_reservation(index, body.get("reservation"), max_c)
+                    self._apply_sharing(index, body, people, probed_max or self._provider_max_connections(index))
             self.reload_providers()
             pub = provider_store.public(entry)
             pub["aux"] = str(entry["index"]) in settings.aux_providers() and entry["index"] != 1
             pub["max_connections"] = probed_max or self._provider_max_connections(entry["index"])
             pub["reservation"] = settings.reservations().get(str(entry["index"]))
+            pub["seats"] = settings.seats_for(entry["index"])
             return self.json(201 if method == "POST" else 200, pub)
         except (provider_store.InvalidProvider, ValueError) as exc:
             return self.json(400, {"error": str(exc)})
@@ -664,6 +714,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 return
             try:
                 if self.devices.delete(device_id):
+                    settings.forget_device(device_id)
                     self._auto_backup()
                     return self.json(200, {"deleted": True})
                 return self.json(404, {"error": "Appareil introuvable"})

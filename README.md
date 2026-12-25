@@ -170,6 +170,8 @@ Ajouter `XTREAM_URL_2`, `XTREAM_USERNAME_2`, `XTREAM_PASSWORD_2` (et `XTREAM_NAM
 
 **Mélange réglé abonnement par abonnement** (isolé par défaut pour un espace membre, coché d'office pour un complément / secours). Une playlist peut choisir, dans Options → « Sources d'abonnements de cette playlist », **« Cet espace + abonnements complémentaires (mélange) »** : son abonnement plus les abonnements mélangeables, jamais les espaces privés non mélangeables. Dans une playlist en mélange, la liste des catégories est séparée **en un bloc repliable par abonnement** (celui de l'espace courant en premier et déplié). Les playlists créées avant les profils appartiennent à l'espace principal, en mélange.
 
+**Une connexion par personne (nouvelle interface).** Réglages → Abonnements → **Modifier** → Partage des connexions → « Une par personne » : donne un prénom à une connexion et coche ses appareils. Cette personne a toujours sa connexion, et une seule : son deuxième écran remplace le premier, et personne d'autre ne peut la prendre. Les connexions restantes sont en **secours**, pour les appareils non cochés et les autres abonnements mélangés. Exemple avec 3 connexions : une pour Léa, une pour Tom, une en secours. Chaque appareil doit utiliser **ses propres codes** (ou son adresse IP fixe) pour être reconnu. Une chaîne regardée ensemble ne compte que pour une connexion. Si l'abonnement passe à moins de connexions que de personnes, le partage habituel reprend.
+
 **Répartition des connexions (> 1 connexion simultanée).** Lorsqu'un abonnement remonte plus d'une connexion simultanée (ex. 3 connexions), le formulaire d'ajout (ou **Modifier**) détecte automatiquement le nombre de connexions et propose de réserver `N` connexion(s) pour **l'espace membre de ton choix** (ex. `1` garantie pour *Ma sœur* et `2` dédiées au secours / mélange des autres espaces). En mode **garantie souple**, les autres espaces ne peuvent jamais dépasser leur quota de secours ni couper la connexion réservée ; si les connexions de secours sont libres, l'espace bénéficiaire peut en emprunter une, que le secours reprend au besoin en laissant toujours la connexion garantie intacte.
 
 Limite : le guide XMLTV (`xmltv.php`) vient du fournisseur principal ; les chaînes des autres abonnements sont complétées par les guides externes puis par l'API, chaîne par chaîne.
@@ -319,6 +321,7 @@ python -m unittest discover -s tests -t . -v      # tests (faux fournisseurs Xtr
 python -m tools.demo                               # démo sans abonnement : chaînes, films, séries, guide, flux factices
 node tests/e2e_browser.mjs http://127.0.0.1:7778   # scénario navigateur complet (Playwright pour Node)
 node tests/e2e_nouvelle.mjs http://127.0.0.1:7778  # même principe pour la nouvelle interface
+node tests/e2e_personnes.mjs http://127.0.0.1:7778 # une connexion par personne (démo lancée avec --connections 3)
 ```
 
 Python 3.13, bibliothèque standard uniquement ; interface HTML/CSS/JS sans framework ni CDN. GitHub Actions : tests et image multi-architecture en parallèle, étiquettes `latest` / version ajoutées seulement si les tests passent ; Dependabot hebdomadaire.

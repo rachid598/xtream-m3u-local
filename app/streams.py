@@ -34,20 +34,46 @@ HISTORY_SIZE = 1000
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 
 
+def _without_seat(sessions: list[set[str]], pool: int) -> int:
+    """Nombre de lectures sans connexion possible : une par personne, ``pool`` pour tous les autres (``""``).
+
+    Chaque lecture est décrite par ses spectateurs ; une lecture partagée peut occuper la place de n'importe lequel."""
+    held: dict[str, list[int]] = {}
+
+    def place(i: int, seen: set[str]) -> bool:
+        for who in sorted(sessions[i], reverse=True):   # sa propre place d'abord, le secours ensuite
+            if who in seen:
+                continue
+            seen.add(who)
+            taken = held.setdefault(who, [])
+            if len(taken) < (1 if who else pool):
+                taken.append(i)
+                return True
+            for pos, other in enumerate(taken):
+                if place(other, seen):
+                    taken[pos] = i
+                    return True
+        return False
+
+    return sum(not place(i, set()) for i in range(len(sessions)))
+
+
 class LimitReached(Exception):
     """Limite atteinte sans lecture que l'on puisse couper (reprise désactivée, appareil prioritaire, quota d'appareil ou réservé).
 
     ``args[0]`` = limite ; ``holder`` = lecture qui garde la connexion (si un appareil prioritaire la tient) ;
     ``reserved_profile`` = espace protégé par une réservation de connexions, si applicable ;
-    ``device_limit`` = vrai si la limite propre à cet appareil (``max_connections``) est atteinte.
+    ``device_limit`` = vrai si la limite propre à cet appareil (``max_connections``) est atteinte ;
+    ``person`` = personne dont la connexion attribuée est déjà utilisée.
     """
 
     def __init__(self, limit: int, holder: "StreamSession | None" = None, *, reserved_profile: str = "",
-                 device_limit: bool = False):
+                 device_limit: bool = False, person: str = ""):
         super().__init__(limit)
         self.holder = holder
         self.reserved_profile = str(reserved_profile or "")
         self.device_limit = bool(device_limit)
+        self.person = person
 
 
 class EvictedRecently(Exception):
@@ -101,6 +127,12 @@ class StreamSession:
             if self._viewers:
                 return any(str(v.get("consumer_profile") or self.provider) == target for v in self._viewers.values())
         return (self.consumer_profile or self.provider) == target
+
+    def people(self, owners: dict[str, str]) -> set[str]:
+        """Personnes qui regardent cette lecture (``""`` = appareil attribué à personne)."""
+        with self._vlock:
+            ids = {str(v.get("device_id") or "") for v in self._viewers.values()} or {str(self.device_id or "")}
+        return {owners.get(i, "") for i in ids}
 
     def exclusive_to_device(self, device_id: str) -> bool:
         """Vrai si la session appartient uniquement à ``device_id`` (jamais partagée avec un autre appareil)."""
@@ -511,8 +543,10 @@ class VersionHealth:
 class StreamManager:
     def __init__(self, limit_for: Callable[[str], int], *, takeover: bool = True, history_path: str | None = None,
                  health_path: str | None = None,
-                 reservation_for: Callable[[str], tuple[str, int] | None] | None = None):
+                 reservation_for: Callable[[str], tuple[str, int] | None] | None = None,
+                 seats_for: Callable[[str], list[dict]] | None = None):
         self._limit_for = limit_for
+        self._seats_for = seats_for
         self._reservation_for = reservation_for
         self.takeover = takeover
         self.health = VersionHealth(health_path)
@@ -629,6 +663,89 @@ class StreamManager:
         prof, count = str(res[0] or ""), int(res[1] or 0)
         return (prof, count) if prof and count > 0 else None
 
+    def seats(self, provider: str = "1") -> tuple[dict[str, str], int] | None:
+        """``({appareil: personne}, connexions de secours)`` si les connexions sont attribuées par personne.
+
+        Sans effet si l'abonnement a moins de connexions que de personnes (partage habituel)."""
+        fn = self._seats_for
+        if fn is None:
+            from . import settings
+            fn = settings.seats_for
+        try:
+            people = fn(str(provider)) or []
+        except Exception:
+            return None
+        limit = self.limit(provider)
+        if not people or len(people) > limit:
+            return None
+        return {d: p["name"] for p in people for d in p["devices"]}, limit - len(people)
+
+    @staticmethod
+    def _seat_victims(active: list[StreamSession], owners: dict[str, str], pool: int,
+                      new: list[set[str]]) -> list[StreamSession] | None:
+        """Lectures dont l'arrêt fait de la place, les moins prioritaires puis les plus anciennes d'abord
+        (``None`` = tout tient déjà). La seule lecture d'une personne n'y figure jamais, sauf si elle ouvre ``new``."""
+        who = [s.people(owners) for s in active]
+        missing = _without_seat(who + new, pool)
+        if not missing:
+            return None
+        count: dict[str, int] = {}
+        for people in who + new:
+            for name in people:
+                count[name] = count.get(name, 0) + 1
+        useful = [s for i, s in enumerate(active)
+                  if _without_seat(who[:i] + who[i + 1:] + new, pool) < missing
+                  and all(count[name] > 1 for name in who[i] if name)]
+        return sorted(useful, key=lambda s: (-PRIORITY_RANK.get(s.priority, 1), s.started))
+
+    def _make_seat(self, active: list[StreamSession], seats: tuple[dict[str, str], int], provider: str, *, client: str,
+                   device: str, device_id: str, priority: str, evict: Callable[[StreamSession], None]) -> None:
+        """Libère la place de cette lecture : une personne ne remplace que sa propre lecture, les autres appareils
+        ne se partagent que le secours."""
+        owners, pool = seats
+        me = owners.get(str(device_id or ""), "")
+        rank = PRIORITY_RANK.get(priority, 1)
+        if not me and pool == 0:
+            raise LimitReached(0, reserved_profile=provider)
+        while (useful := self._seat_victims(active, owners, pool, [{me}])) is not None:
+            mine = [s for s in useful if me in s.people(owners)]
+            zapping = [s for s in mine if s.client == client and s.device == device]
+            if zapping:
+                evict(zapping[0])
+                continue
+            if me and not mine and useful:
+                evict(useful[0])          # sa place est prise par une lecture en trop (réglage modifié à chaud)
+                continue
+            allowed = [s for s in mine if PRIORITY_RANK.get(s.priority, 1) >= rank] if self.takeover else []
+            if not allowed:
+                if me:
+                    raise LimitReached(1, mine[0] if mine else None, person=me)
+                raise LimitReached(pool, mine[0] if mine and self.takeover else None, reserved_profile=provider)
+            alone = [s for s in allowed if s.people(owners) == {me}]
+            evict((alone or allowed)[0])
+
+    def enforce_seats(self, provider: str) -> int:
+        """Nouvelle répartition par personne : arrête les lectures en trop."""
+        provider = str(provider)
+        seats = self.seats(provider)
+        victims: list[StreamSession] = []
+        with self._lock:
+            self._expire()
+            while seats:
+                active = [s for s in self._sessions.values() if s.provider == provider]
+                useful = self._seat_victims(active, *seats, [])
+                if not useful:
+                    break
+                victim = min(useful, key=lambda s: (s.people(seats[0]) != {""}, useful.index(s)))
+                del self._sessions[victim.id]
+                self._cooldown[victim.key] = time.monotonic() + COOLDOWN_SECONDS
+                victims.append(victim)
+        for s in victims:
+            s.cancel()
+            if s.virtual:
+                self._record(s)
+        return len(victims)
+
     # ------------------------------------------------------------- public
     def acquire(self, *, kind: str, item_id: str, client: str, provider: str = "1", label: str = "",
                 virtual: bool = False, device: str = "", priority: str = "normal", device_id: str = "",
@@ -693,7 +810,11 @@ class StreamManager:
                     LOG.info("Limite de %d connexion(s) : arrêt de « %s » (%s) pour « %s »",
                              limit, victim.label or victim.item_id, victim.client, label or item_id)
 
-                if res_count > 0:
+                seats = self.seats(provider)
+                if seats:
+                    self._make_seat(active, seats, provider, client=client, device=device, device_id=device_id,
+                                    priority=priority, evict=_evict)
+                elif res_count > 0:
                     shared_cap = max(0, limit - res_count)
                     is_owner = (caller == res_profile)
                     if not is_owner:
@@ -793,7 +914,12 @@ class StreamManager:
             active = [s for s in self._sessions.values() if s.provider == provider and s is not session]
             if limit and len(active) >= limit:
                 return False
-            res = self.reservation(provider)
+            seats = self.seats(provider)
+            if seats:
+                people = [s.people(seats[0]) for s in active]
+                if _without_seat(people + [session.people(seats[0])], seats[1]) > _without_seat(people, seats[1]):
+                    return False
+            res = None if seats else self.reservation(provider)
             if limit and res:
                 res_profile, res_count = res[0], min(res[1], limit)
                 if res_count > 0 and not session.uses_profile(res_profile):

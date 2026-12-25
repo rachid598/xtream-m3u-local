@@ -54,7 +54,10 @@ window.NouvelleReglages = (ui) => {
       const parts = [p.index === 1 ? 'Abonnement principal' : p.aux ? 'Secours seulement' : 'Espace séparé'];
       if (p.mixable && !p.aux) parts.push('peut compléter les autres');
       if (p.max_connections) parts.push(plural(p.max_connections, 'connexion', 'connexions'));
-      if (p.reservation && p.reservation.count > 0) parts.push(`${p.reservation.count} gardée${p.reservation.count > 1 ? 's' : ''} pour ${nameOf(p.reservation.profile)}`);
+      const people = p.seats || [], left = p.max_connections - people.length;
+      if (people.length && left < 0) parts.push('partage par personne arrêté car il a moins de connexions que de personnes');
+      else if (people.length) parts.push(`une pour ${people.map((x) => x.name).join(', une pour ')}${left ? `, ${left} en secours` : ''}`);
+      else if (p.reservation && p.reservation.count > 0) parts.push(`${p.reservation.count} gardée${p.reservation.count > 1 ? 's' : ''} pour ${nameOf(p.reservation.profile)}`);
       const account = ui.accountOf(p.index);
       if (account && account.exp_date) parts.push(`jusqu’au ${longDate(account.exp_date)}`);
       return `${parts.join(', ')}. ${p.host}`;
@@ -84,9 +87,48 @@ window.NouvelleReglages = (ui) => {
           ...(p && p.index === 1 ? [] : [['aux', 'Secours seulement, sans espace à lui']])], p ? (p.aux ? 'aux' : p.mixable ? 'mix' : 'space') : 'space')),
       };
       const pass = secretInput({ placeholder: p ? 'inchangé' : '' });
-      const split = h('div', { class: 'fields', hidden: true });
+      const split = h('div', { class: 'stack', hidden: true });
       const who = h('select', {}), count = h('select', {});
-      split.append(field('Connexions gardées', count, 'Toujours libres pour l’espace choisi.'), field('Pour l’espace', who));
+      const people = ((p && p.seats) || []).map((x) => ({ name: x.name, devices: new Set(x.devices) }));
+      const how = h('select', {}, choices([['all', 'Partagées entre tous'], ['people', 'Une par personne'], ['space', 'Gardées pour un espace']],
+        people.length ? 'people' : p && p.reservation ? 'space' : 'all'));
+      const seats = h('div', { class: 'stack' });
+      const forSpace = h('div', { class: 'fields' }, field('Connexions gardées', count, 'Toujours libres pour l’espace choisi.'), field('Pour l’espace', who));
+      split.append(field('Partage des connexions', how), seats, forSpace);
+      const lastOnes = (from) => (from === max ? `Connexion ${max}` : from === max - 1 ? `Connexions ${from} et ${max}` : `Connexions ${from} à ${max}`);
+      /** Une personne par connexion : son prénom et ses appareils. Un appareil n'est qu'à une seule personne. */
+      function drawSeats(focus) {
+        const names = people.map((person, i) => {
+          const name = h('input', { type: 'text', maxlength: '40', value: person.name, placeholder: 'Prénom', 'aria-label': `Prénom pour la connexion ${i + 1}` });
+          name.addEventListener('input', () => { person.name = name.value; });
+          return name;
+        });
+        const boxes = new Map();
+        seats.replaceChildren(...people.map((person, i) => h('fieldset', { class: 'seat' }, h('legend', { text: `Connexion ${i + 1}` }),
+          h('div', { class: 'seat-name' }, names[i], iconBtn('x', `Remettre la connexion ${i + 1} en secours`, () => { people.splice(i, 1); drawSeats(); })),
+          state.devices.length ? h('div', { class: 'picks' }, state.devices.map((d) => {
+            const box = h('input', { type: 'checkbox', checked: person.devices.has(d.id) });
+            boxes.set(`${i} ${d.id}`, box);
+            box.addEventListener('change', () => {
+              if (!box.checked) { person.devices.delete(d.id); return; }
+              people.forEach((other, k) => { if (other !== person && other.devices.delete(d.id)) boxes.get(`${k} ${d.id}`).checked = false; });
+              person.devices.add(d.id);
+            });
+            return h('label', { class: 'pick' }, box, h('span', { text: d.name }));
+          })) : muted('Aucun appareil. Ajoute d’abord ses appareils dans « Appareils ».'))),
+        people.length < max ? h('div', { class: 'seat' }, h('strong', { text: `${lastOnes(people.length + 1)} : secours` }),
+          h('span', { class: 'muted small', text: 'Pour les appareils que tu n’as pas cochés et pour dépanner tes autres abonnements.' }),
+          h('div', {}, btn('Donner à une personne', () => { people.push({ name: '', devices: new Set() }); drawSeats(people.length - 1); }))) : null,
+        h('p', { class: 'muted small', text: 'Chaque personne a sa connexion, et une seule : si elle allume un deuxième écran, il remplace le premier. Personne d’autre ne peut la prendre.' }));
+        if (focus !== undefined) names[focus].focus();
+      }
+      const showHow = () => {
+        seats.hidden = how.value !== 'people';
+        forSpace.hidden = how.value !== 'space';
+        if (how.value === 'people') drawSeats();
+        if (how.value === 'space' && !Number(count.value)) count.value = '1';
+      };
+      how.addEventListener('change', showHow);
       const refreshSplit = (wanted, forWho) => {
         split.hidden = max < 2;
         if (split.hidden) return;
@@ -98,15 +140,22 @@ window.NouvelleReglages = (ui) => {
         who.replaceChildren(...choices(spaces, spaces.some(([v]) => v === previous) ? previous : (spaces[0] || ['1'])[0]));
         const keep = Math.min(max, wanted === undefined ? Number(count.value || 0) : wanted);
         count.replaceChildren(...choices(Array.from({ length: max + 1 }, (_, k) => [k, k ? `${k} sur ${max}` : 'Aucune : tout est partagé']), keep));
+        showHow();
       };
       f.role.addEventListener('change', () => refreshSplit());
       if (p) refreshSplit(p.reservation ? Number(p.reservation.count) : 0, p.reservation ? String(p.reservation.profile) : '');
       if (p && !fixed) request(`/api/providers/${p.index}/credentials`).then((c) => { if (!f.user.value) f.user.value = c.username; if (!pass.input.value) pass.input.value = c.password; }).catch(() => { /* vide = inchangé */ });
 
       const settings = () => {
-        const kept = split.hidden ? 0 : Number(count.value || 0);
-        return { aux: f.role.value === 'aux', mixable: f.role.value !== 'space' || (kept > 0 && kept < max),
+        const mode = split.hidden ? 'all' : how.value;
+        const kept = mode === 'space' ? Number(count.value || 0) : 0;
+        const given = mode === 'people' ? people.map((x) => ({ name: x.name.trim(), devices: [...x.devices] })) : [];
+        const used = kept || given.length;
+        const body = { aux: f.role.value === 'aux', mixable: f.role.value !== 'space' || (used > 0 && used < max),
           reservation: kept ? { profile: who.value, count: kept } : null };
+        // Nombre de connexions inconnu pour l'instant : on ne touche pas au partage par personne déjà réglé.
+        if (!split.hidden || !(p && p.seats && p.seats.length)) body.seats = given;
+        return body;
       };
       const login = () => ({ url: f.url.value.trim(), username: f.user.value.trim(), password: pass.input.value, user_agent: f.agent.value.trim() });
       const hint = h('p', { class: 'muted small', role: 'status', text: fixed ? 'Son adresse et ses codes se changent dans les réglages du conteneur Docker.' : 'La connexion est testée avant l’enregistrement.' });
@@ -128,7 +177,7 @@ window.NouvelleReglages = (ui) => {
               probed = JSON.stringify(body);
               if (max > 1) {
                 refreshSplit(0);
-                hint.textContent = `La connexion marche : ${max} connexions en même temps. Choisis combien en garder, puis clique encore sur Ajouter.`;
+                hint.textContent = `La connexion marche : ${max} connexions en même temps. Choisis comment les partager, puis clique encore sur Ajouter.`;
                 return false;
               }
             }

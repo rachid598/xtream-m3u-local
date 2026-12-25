@@ -19,6 +19,7 @@ INDICES = range(1, 10)   # numéros d'abonnement
 RETIRED_EPG_SOURCE = "https://epgshare01.online/epgshare01/epg_ripper_MA1.xml.gz"
 
 
+DEVICE_RE = re.compile(r"[A-Za-z0-9_-]{1,16}")
 HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
 
@@ -71,6 +72,31 @@ def _reservations(value) -> dict[str, dict]:
     return result
 
 
+def _seats(value) -> dict[str, list[dict]]:
+    """Connexions attribuées par personne : ``{"2": [{"name": "Léa", "devices": ["a1b2"]}]}`` (une connexion chacune).
+
+    Un appareil n'appartient qu'à une personne ; une personne sans appareil ne garde pas de connexion."""
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, list[dict]] = {}
+    for raw_k, raw_v in value.items():
+        if not str(raw_k).isdigit() or int(raw_k) not in INDICES or not isinstance(raw_v, list):
+            continue
+        people, names, used = [], set(), set()
+        for raw in raw_v:
+            if not isinstance(raw, dict) or not isinstance(raw.get("devices"), list):
+                continue
+            name = " ".join(str(raw.get("name") or "").split())[:40]
+            devices = [d for d in dict.fromkeys(str(x) for x in raw["devices"]) if DEVICE_RE.fullmatch(d) and d not in used]
+            if name and devices and name.casefold() not in names:
+                names.add(name.casefold())
+                used.update(devices)
+                people.append({"name": name, "devices": devices})
+        if people:
+            result[str(int(raw_k))] = people[:99]
+    return result
+
+
 class Settings:
     def __init__(self, data_dir: str, *, default_epg_sources: tuple[str, ...] = ()) -> None:
         self.path = Path(data_dir) / "settings.json"
@@ -83,13 +109,14 @@ class Settings:
             try:
                 stamp = self.path.stat().st_mtime
             except OSError:
-                return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "public_hosts": [],
+                return {**DEFAULTS, "mixable": [], "aux_providers": [], "reservations": {}, "seats": {}, "public_hosts": [],
                         "epg_sources": list(self._default_epg_sources), "cache_hours": 0, "nightly_probe": False,
                         "logo_proxy": False}
             if self._cache and self._cache[0] == stamp:
                 return {**self._cache[1], "mixable": list(self._cache[1]["mixable"]),
                         "aux_providers": list(self._cache[1]["aux_providers"]),
                         "reservations": {k: dict(v) for k, v in self._cache[1]["reservations"].items()},
+                        "seats": _seats(self._cache[1]["seats"]),
                         "public_hosts": list(self._cache[1]["public_hosts"]),
                         "epg_sources": list(self._cache[1]["epg_sources"])}
             try:
@@ -105,6 +132,7 @@ class Settings:
             values["aux_providers"] = [i for i in _indices(data.get("aux_providers")) if i != 1]
             # Réservations de connexions (Option B garantie souple) par abonnement multi-connexions.
             values["reservations"] = _reservations(data.get("reservations"))
+            values["seats"] = _seats(data.get("seats"))
             values["public_hosts"] = _hosts(data.get("public_hosts"))
             try:
                 ch = int(data.get("cache_hours") or 0)
@@ -118,7 +146,8 @@ class Settings:
                 sources = _urls([url for url in sources if url != RETIRED_EPG_SOURCE] + list(self._default_epg_sources))
             values["epg_sources"] = sources
             self._cache = (stamp, values)
-            return {**values, "reservations": {k: dict(v) for k, v in values["reservations"].items()}}
+            return {**values, "reservations": {k: dict(v) for k, v in values["reservations"].items()},
+                    "seats": _seats(values["seats"])}
 
     def update(self, changes: dict) -> dict:
         values = {**self.get(), **{k: bool(v) for k, v in changes.items() if k in DEFAULTS}}
@@ -128,6 +157,8 @@ class Settings:
             values["aux_providers"] = [i for i in _indices(changes["aux_providers"]) if i != 1]
         if "reservations" in changes:
             values["reservations"] = _reservations(changes["reservations"])
+        if "seats" in changes:
+            values["seats"] = _seats(changes["seats"])
         if "public_hosts" in changes:
             values["public_hosts"] = _hosts(changes["public_hosts"])
         if "epg_sources" in changes:
@@ -218,11 +249,39 @@ def set_reservation(index: int, profile: str | int | None, count: int) -> dict[s
     return _SETTINGS.update({"reservations": cur})["reservations"]
 
 
+def seats() -> dict[str, list[dict]]:
+    """Connexions attribuées par personne, par abonnement."""
+    return _SETTINGS.get()["seats"] if _SETTINGS is not None else {}
+
+
+def seats_for(provider: str | int) -> list[dict]:
+    return seats().get(str(provider), [])
+
+
+def set_seats(index: int, people: list[dict]) -> list[dict]:
+    """Attribue une connexion à chaque personne de la liste (vide = plus d'attribution)."""
+    if _SETTINGS is None:
+        raise RuntimeError("Réglages non modifiables dans ce mode de démarrage")
+    if index not in INDICES:
+        raise ValueError("Numéro d'abonnement invalide")
+    return _SETTINGS.update({"seats": {**seats(), str(index): people}})["seats"].get(str(index), [])
+
+
+def forget_device(device_id: str) -> None:
+    """Appareil supprimé : il quitte sa personne (qui rend sa connexion si c'était son dernier appareil)."""
+    cur = seats()
+    if any(device_id in p["devices"] for people in cur.values() for p in people):
+        _SETTINGS.update({"seats": {k: [{**p, "devices": [d for d in p["devices"] if d != device_id]} for p in people]
+                                    for k, people in cur.items()}})
+
+
 def clear_reservations_for(index: int) -> dict[str, dict]:
     """Nettoie toute réservation portée par ou pointant vers un abonnement supprimé."""
     if _SETTINGS is None:
         return {}
     key = str(index)
+    if key in seats():
+        set_seats(index, [])
     cur = {k: v for k, v in _SETTINGS.get()["reservations"].items() if k != key and v.get("profile") != key}
     return _SETTINGS.update({"reservations": cur})["reservations"]
 

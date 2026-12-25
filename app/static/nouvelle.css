@@ -219,3 +219,11 @@ details.tv .num { width: 44px; color: var(--soft); }
 }
 @media (prefers-reduced-motion: no-preference) { .btn, .icon { transition: border-color .12s, background-color .12s; } }
 .dlg-foot .bad-main { background: var(--bad); border-color: var(--bad); color: var(--card); }
+
+/* Une connexion par personne */
+.seat { display: grid; gap: 8px; margin: 0; padding: 14px; border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.seat legend { padding: 0 6px; font-weight: 600; }
+.seat-name { display: flex; gap: 8px; align-items: center; }
+.seat .seat-name input { flex: 1 1 0; width: 0; min-width: 0; }
+.picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); column-gap: 14px; }
+.pick { display: flex; gap: 12px; align-items: center; min-height: 44px; cursor: pointer; }

@@ -2,6 +2,11 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.46.0] — 2026-12-25
+
+### Nouveauté
+- **Une connexion par personne** (nouvelle interface, Réglages → Abonnements → Modifier → Partage des connexions) : chaque connexion d'un abonnement peut être donnée à une personne, avec ses appareils ; les autres servent de secours. Le deuxième écran d'une personne remplace le premier, sans jamais prendre la connexion d'une autre personne ni le secours. Vaut aussi pour le secours automatique entre abonnements. Sans ce réglage, rien ne change.
+
 ## [3.45.0] — 2026-12-25
 
 ### Correction

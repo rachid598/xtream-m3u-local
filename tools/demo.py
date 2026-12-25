@@ -172,6 +172,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--profiles", action="store_true",
                         help="deux abonnements (profils « Moi » et « Sœur ») sur le même faux fournisseur")
+    parser.add_argument("--connections", type=int, default=-1, help="connexions simultanées de l'abonnement (défaut : 1)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     build_catalog(args.channels)
@@ -179,7 +180,7 @@ def main() -> None:
     provider, provider_url = fake_xtream.start_fake()
     config = Config(provider_url, fake_xtream.USERNAME, fake_xtream.PASSWORD, port=args.port,
                     web_port=args.web_port, data_dir=args.data, epg_api_per_second=0,
-                    epg_startup_quiet=0)  # faux fournisseur : pas de limite
+                    max_connections=args.connections, epg_startup_quiet=0)  # faux fournisseur : pas de limite
     if args.profiles:
         config = replace(config, provider_name="Moi",
                          extra_providers=(("Sœur", provider_url, fake_xtream.USERNAME, fake_xtream.PASSWORD),))
