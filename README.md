@@ -59,6 +59,8 @@ Elles survivent aux redémarrages, mises à jour et recréations du conteneur.
 
 ## Interface Web (port 7778)
 
+**Deux interfaces au choix.** Celle décrite ci-dessous est l'interface complète, affichée par défaut. **Système → « Nouvelle interface »** bascule vers une version plus simple (Accueil, Playlists, Appareils, Réglages) avec les mêmes données ; **Réglages → « Revenir à l'ancienne interface »** fait l'inverse. Le choix est propre à chaque navigateur ; `/?ui=1` et `/?ui=2` ouvrent l'une ou l'autre sans le changer.
+
 Entièrement en français, responsive (téléphone, tablette, ordinateur), barre de navigation latérale épurée et bascule **Thème Sombre / Clair** (`☀ / ☾`). Six vues :
 
 **Tableau de bord** : vue d'ensemble en temps réel dès qu'une playlist est créée — 4 tuiles KPI (*En direct*, *Abonnements*, *Appareils*, *Alertes Telegram*), *Lectures en cours* (avec partage multi-écrans et bouton « Arrêter »), *Abonnement actif*, et *Historique des lectures (30 jours)* filtrable et triable **par abonnement** et **par personne / appareil**.
@@ -316,6 +318,7 @@ et dans l'environnement du conteneur : `REMOTE_ACCESS=true`, `PUBLIC_BASE_URL=ht
 python -m unittest discover -s tests -t . -v      # tests (faux fournisseurs Xtream locaux)
 python -m tools.demo                               # démo sans abonnement : chaînes, films, séries, guide, flux factices
 node tests/e2e_browser.mjs http://127.0.0.1:7778   # scénario navigateur complet (Playwright pour Node)
+node tests/e2e_nouvelle.mjs http://127.0.0.1:7778  # même principe pour la nouvelle interface
 ```
 
 Python 3.13, bibliothèque standard uniquement ; interface HTML/CSS/JS sans framework ni CDN. GitHub Actions : tests et image multi-architecture en parallèle, étiquettes `latest` / version ajoutées seulement si les tests passent ; Dependabot hebdomadaire.

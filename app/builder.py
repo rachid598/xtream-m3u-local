@@ -101,19 +101,36 @@ _SLASH_QUALITY = re.compile(
 _GLUED_DIGIT_QUALITY = re.compile(r"(?<=\d)(?:fhd|uhd|hd|sd)(?=\b|$|\s|\.)", re.IGNORECASE)
 
 
+class _ExpandTable(dict):
+    """Table de ``str.translate`` remplie à la demande : chaque caractère n'est analysé qu'une seule fois."""
+
+    def __missing__(self, code: int) -> str:
+        ch = chr(code)
+        decomp = unicodedata.decomposition(ch)
+        if ch == "ᶦ":
+            value = "i"
+        elif decomp.startswith(("<super>", "<compat>", "<small>")):
+            value = unicodedata.normalize("NFKD", ch)
+        else:
+            value = ch
+        self[code] = value = value.translate(_SMALL_CAPS)
+        return value
+
+
+_EXPAND = _ExpandTable()
+
+
 def _expand_superscripts(text: str) -> str:
     """Convertit exposants et petites capitales Unicode (« ᴿᴬᵂ », « ᴴᴰ », « ꜰʜᴅ », « ⁴ᴷ », « ᶜᶦᵗʸ ») sans perdre les accents."""
-    out: list[str] = []
-    for ch in text or "":
-        if ch == "ᶦ":
-            out.append("i")
-            continue
-        decomp = unicodedata.decomposition(ch)
-        if decomp and (decomp.startswith("<super>") or decomp.startswith("<compat>") or decomp.startswith("<small>")):
-            out.append(unicodedata.normalize("NFKD", ch))
-        else:
-            out.append(ch)
-    return "".join(out).translate(_SMALL_CAPS)
+    text = text or ""
+    return text if text.isascii() else text.translate(_EXPAND)
+
+
+def _strip_accents(text: str) -> str:
+    """Décomposition NFKD sans les accents (rien à faire pour un texte ASCII, le cas le plus fréquent)."""
+    if text.isascii():
+        return text
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
 
 
 def _fix_soccer_o(text: str) -> str:
@@ -200,8 +217,7 @@ def match_name(name: str) -> str:
     text = _NOISE_BRACKETS.sub(" ", text)
     text = _SLASH_QUALITY.sub(" ", text)
     text = _GLUED_DIGIT_QUALITY.sub("", text)
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+    text = _strip_accents(text).lower()
     text = re.sub(r"\b13\s*\.\s*eme\s+rue\b", "13eme rue", text)
     text = re.sub(r"[^\w+&]+|_", " ", text)
     text = re.sub(r"\s+\+", "+", text)
@@ -494,8 +510,7 @@ def apply_custom_groups(entries: list[tuple[dict, str]], saved: dict,
 
 
 def normalize(text: str) -> str:
-    text = unicodedata.normalize("NFKD", _expand_superscripts(text or ""))  # « ᴴᴰ » → « hd », « ꜰʜᴅ » → « fhd », « ⁸ᴷ » → « 8k »
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = _strip_accents(_expand_superscripts(text))  # « ᴴᴰ » → « hd », « ꜰʜᴅ » → « fhd », « ⁸ᴷ » → « 8k »
     return " ".join(text.lower().split())
 
 

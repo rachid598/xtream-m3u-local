@@ -201,7 +201,7 @@ const loadSrc = src.slice(loadStart, loadEnd);
     };
   };
 
-  const state = { kind: 'live' };
+  const state = { kind: 'live', cat: { live: {} } };
   const KIND = { live: { label: 'TV en direct' } };
   const applyCatalog = (d) => applied.push(d);
   const toast = () => {};
@@ -209,9 +209,9 @@ const loadSrc = src.slice(loadStart, loadEnd);
   const showError = (m) => { throw new Error('unexpected error: ' + m); };
 
   const loadCatalog = new Function(
-    'catalogCache', 'fetch', 'state', 'KIND', 'applyCatalog', 'toast', 'setConnection', 'showError',
+    'catalogCache', 'fetch', 'state', 'KIND', 'applyCatalog', 'toast', 'setConnection', 'showError', 'catalogScope', 'scopeLoaded',
     `${loadSrc}; return loadCatalog;`
-  )(catalogCache, fetchMock, state, KIND, applyCatalog, toast, setConnection, showError);
+  )(catalogCache, fetchMock, state, KIND, applyCatalog, toast, setConnection, showError, () => '', () => true);
 
   // 1er chargement : 200 OK, sans If-None-Match, mis en cache.
   assert.strictEqual(await loadCatalog(false, 'live'), true);
