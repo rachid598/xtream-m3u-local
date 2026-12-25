@@ -4616,12 +4616,12 @@
   async function openNewInterface() {
     if (!(await confirmLeave())) return;
     $('dirty').hidden = true;
-    document.cookie = 'xtream-m3u-ui=2; path=/; max-age=31536000; samesite=strict';
+    document.cookie = 'xtream-m3u-ui=; path=/; max-age=0; samesite=strict';  // la nouvelle est celle par défaut
     location.href = '/';
   }
   $('ui-new').addEventListener('click', openNewInterface);
   $('ui-back').addEventListener('click', openNewInterface);
-  $('ui-bar').hidden = !/(?:^|;\s*)xtream-m3u-ui=2(?:;|$)/.test(document.cookie);
+  $('ui-bar').hidden = /(?:^|;\s*)xtream-m3u-ui=1(?:;|$)/.test(document.cookie);  // ouverte par une adresse, sans l'avoir choisie
 
   // ---------------------------------------------------------- événements
   $('theme-toggle').addEventListener('click', toggleTheme);

@@ -96,10 +96,11 @@ window.NouvelleReglages = (ui) => {
       const forSpace = h('div', { class: 'fields' }, field('Connexions gardées', count, 'Toujours libres pour l’espace choisi.'), field('Pour l’espace', who));
       split.append(field('Partage des connexions', how), seats, forSpace);
       const lastOnes = (from) => (from === max ? `Connexion ${max}` : from === max - 1 ? `Connexions ${from} et ${max}` : `Connexions ${from} à ${max}`);
-      /** Une personne par connexion : son prénom et ses appareils. Un appareil n'est qu'à une seule personne. */
+      /** Une personne par connexion : son prénom et ses appareils. Un appareil n'est qu'à une seule personne.
+          Les attributs data-* du prénom disent aux gestionnaires de mots de passe de ne pas ouvrir leur fenêtre dessus. */
       function drawSeats(focus) {
         const names = people.map((person, i) => {
-          const name = h('input', { type: 'text', maxlength: '40', value: person.name, placeholder: 'Prénom', 'aria-label': `Prénom pour la connexion ${i + 1}` });
+          const name = h('input', { type: 'text', maxlength: '40', value: person.name, placeholder: 'Prénom', autocomplete: 'off', 'data-form-type': 'other', 'data-1p-ignore': '', 'data-lpignore': 'true', 'aria-label': `Prénom pour la connexion ${i + 1}` });
           name.addEventListener('input', () => { person.name = name.value; });
           return name;
         });
@@ -498,13 +499,13 @@ window.NouvelleReglages = (ui) => {
   }
 
   const SCREENS = {
-    abonnements: ['Abonnements', 'Ajouter, modifier, partager les connexions', subscriptions],
-    alertes: ['Alertes Telegram', 'Fin d’abonnement, pannes, résumé de la semaine', alerts],
-    acces: ['Accès à distance', 'Regarder hors de chez toi, codes, adresses bloquées', access],
-    guides: ['Guides TV', 'Ajouter des programmes en plus de ceux du fournisseur', guides],
-    sauvegardes: ['Sauvegardes', 'Copier, restaurer, exporter', backups],
-    diagnostic: ['Diagnostic', 'Vérifier que tout marche, mises à jour', diagnostic],
-    historique: ['Historique', 'Ce qui a été regardé depuis 30 jours', history],
+    abonnements: ['Abonnements', 'Ajouter, modifier, partager les connexions', subscriptions, 'key'],
+    alertes: ['Alertes Telegram', 'Fin d’abonnement, pannes, résumé de la semaine', alerts, 'bell'],
+    acces: ['Accès à distance', 'Regarder hors de chez toi, codes, adresses bloquées', access, 'globe'],
+    guides: ['Guides TV', 'Ajouter des programmes en plus de ceux du fournisseur', guides, 'guide'],
+    sauvegardes: ['Sauvegardes', 'Copier, restaurer, exporter', backups, 'save'],
+    diagnostic: ['Diagnostic', 'Vérifier que tout marche, mises à jour', diagnostic, 'pulse'],
+    historique: ['Historique', 'Ce qui a été regardé depuis 30 jours', history, 'clock'],
   };
   function open(id, box) {
     return SCREENS[id][2](box).catch((error) => {
@@ -513,8 +514,8 @@ window.NouvelleReglages = (ui) => {
   }
   return {
     has: (id) => Object.hasOwn(SCREENS, id),
-    links: () => card(Object.entries(SCREENS).filter(([id]) => id !== 'abonnements').map(([id, [title, text]]) => h('a', { class: 'link-row', href: `#reglages/${id}` },
-      h('span', { class: 'grow' }, h('strong', { text: title }), h('span', { class: 'muted small', text })), icon('next')))),
+    links: () => h('div', { class: 'tiles' }, Object.entries(SCREENS).filter(([id]) => id !== 'abonnements').map(([id, [title, text, , mark]], i) => h('a', { class: 'link-row', href: `#reglages/${id}` },
+      h('span', { class: `tile c${i}` }, icon(mark)), h('span', { class: 'grow' }, h('strong', { text: title }), h('span', { class: 'muted small', text })), icon('next')))),
     render(id) {
       const box = h('div', { class: 'stack wide', id: 'settings-box' }, muted('Chargement…'));
       ui.page(true, h('a', { class: 'back', href: '#reglages' }, icon('back'), 'Réglages'), h('h1', { text: SCREENS[id][0] }), box);
