@@ -20,7 +20,7 @@ SCRIPTS = {path.name: path.read_text("utf-8") for path in STATIC.glob("nouvelle*
 class NoMixedInterfacesTests(unittest.TestCase):
     def test_only_one_button_leaves_the_new_interface(self):
         whole = "\n".join(SCRIPTS.values())
-        self.assertNotRegex(whole, r"ui=1\b|location\.href\s*=")
+        self.assertNotRegex(whole, r"\?ui=|location\.href\s*=")
         self.assertEqual(whole.count("xtream-m3u-ui="), 1)
         self.assertEqual(len(re.findall(r"/#systeme", whole)), 1)  # leaveNew()
         self.assertEqual(whole.count("leaveNew"), 2)               # sa définition et son bouton

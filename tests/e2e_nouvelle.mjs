@@ -21,12 +21,10 @@ const H={'X-Requested-With':'XtreamM3ULocal','Content-Type':'application/json'};
 const api=async(m,u,d)=>{const r=await c.request.fetch(B+u,{method:m,headers:H,data:d&&JSON.stringify(d)}); const t=await r.text(); assert(r.ok(),m+u+t); return t?JSON.parse(t):null;};
 const step=(s)=>console.log('ok',s);
 for (const s of ['salon','avance','avance-copie']) await c.request.fetch(B+'/api/playlists/'+s,{method:'DELETE',headers:H});
-// nouvelle interface par le bouton
-await p.goto(B+'/');
-assert(!(await p.content()).includes('nouvelle.js'));
-await p.goto(B+'/#systeme');
-await p.reload();
-await p.click('#ui-new');
+// nouvelle interface par défaut ; l'ancienne ouverte par son adresse propose d'y revenir
+await p.goto(B+'/'); await p.waitForSelector('#home-title');
+await p.goto(B+'/?ui=1'); await p.waitForSelector('#ui-bar',{state:'visible'});
+await p.goto(B+'/?ui=1#systeme'); await p.reload(); await p.click('#ui-new');
 await p.waitForSelector('#home-title');
 step('bascule');
 // nouvelle playlist
@@ -253,7 +251,11 @@ await p.click('text=Revenir à l’ancienne');
 await p.waitForSelector('#ui-new',{state:'visible'});
 await p.goto(B+'/');
 assert(!(await p.content()).includes('nouvelle.js'));
+assert(await p.isHidden('#ui-bar'));
 step('retour ancienne interface');
+await p.goto(B+'/#systeme'); await p.reload(); await p.click('#ui-new'); await p.waitForSelector('#home-title');
+await p.reload(); await p.waitForSelector('#home-title');
+step('et de nouveau la nouvelle');
 assert.deepEqual(errs.filter((e)=>!/status of 400/.test(e)), []);  // 400 : mauvais mot de passe essayé plus haut
 await b.close();
 console.log('OK : nouvelle interface');

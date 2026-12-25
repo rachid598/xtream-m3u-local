@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import gzip
 import hmac
+import itertools
 import json
 import logging
 import re
@@ -20,7 +21,7 @@ import threading
 import time
 
 from .builder import (CUSTOM_PREFIX, FAVORITES_GROUP, add_favorites, display_logo, missing_group_channels, normalize,
-                      regional_group_key, select_items)
+                      regional_group_key, rule_matches, select_items)
 from .custom import SLUG_RE, uses
 from .epg import EpgUnavailable, read_schedule, xml_channel_id
 from .httputil import runtime_metrics as httputil_runtime_metrics
@@ -36,13 +37,15 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    # Nouvelle interface (Réglages → « Essayer la nouvelle interface »), servie sur « / » à la place de index.html.
+    # Nouvelle interface, servie sur « / » à la place de index.html sauf si ce navigateur a choisi l'ancienne.
     "/static/nouvelle.css": ("nouvelle.css", "text/css; charset=utf-8"),
     "/static/nouvelle.js": ("nouvelle.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-reglages.js": ("nouvelle-reglages.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-playlist.js": ("nouvelle-playlist.js", "text/javascript; charset=utf-8"),
     "/static/modeles.json": ("modeles.json", "application/json; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/static/marque.svg": ("marque.svg", "image/svg+xml"),
+    "/static/vendor/figtree.woff2": ("vendor/figtree.woff2", "font/woff2"),   # police Figtree, licence OFL, embarquée
     # Lecteur HLS pour l'aperçu dans le navigateur (hls.js 1.5.20, licence Apache 2.0, embarqué : aucun CDN).
     "/static/vendor/hls.light.min.js": ("vendor/hls.light.min.js", "text/javascript; charset=utf-8"),
 }
@@ -57,7 +60,7 @@ MIX_API = re.compile(r"^/api/providers/([1-9])/mix$")
 CREDENTIALS_API = re.compile(r"^/api/providers/([1-9])/credentials$")
 BACKUP_API = re.compile(r"^/api/backups/(backup-\d{8}-\d{6}(?:-\d{1,3})?\.json)$")
 CSP = (
-    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'{players}; "
+    "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; connect-src 'self'{players}; "
     "media-src 'self' blob:{players}; img-src 'self' data: http: https:; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'none'"
 )
@@ -323,6 +326,8 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.epg_groups(qs.get("slug", [""])[0])
         if path == "/api/epg/search":
             return self.epg_search(qs.get("q", [""])[0])
+        if path == "/api/covers":
+            return self.playlist_covers()
         if path == "/api/now":
             return self.now_on_tv(qs)
         series_match = SERIES_API.fullmatch(path)
@@ -334,10 +339,12 @@ class WebHandler(BaseHTTPRequestHandler):
         return self.json(404, {"error": "Route introuvable"})
 
     def wants_new_ui(self, forced: str) -> bool:
-        """Nouvelle interface : choisie dans les Réglages (cookie du navigateur) ; ``?ui=1`` / ``?ui=2`` l'emportent."""
+        """Nouvelle interface par défaut ; l'ancienne se choisit dans les Réglages (cookie du navigateur).
+
+        ``?ui=1`` / ``?ui=2`` ouvrent l'une ou l'autre sans changer ce choix."""
         if forced in ("1", "2"):
             return forced == "2"
-        return bool(re.search(r"(?:^|;\s*)xtream-m3u-ui=2(?:;|$)", self.headers.get("Cookie") or ""))
+        return not re.search(r"(?:^|;\s*)xtream-m3u-ui=1(?:;|$)", self.headers.get("Cookie") or "")
 
     # ------------------------------------------------------------ réglages
     def settings_status(self) -> dict:
@@ -920,6 +927,9 @@ class WebHandler(BaseHTTPRequestHandler):
         if self.streams is None:
             return {"limit": 0, "auto": False, "takeover": False, "streams": []}
         streams = self.streams.list()
+        for s in streams:
+            item = None if s["kind"] in ("movie", "series") else self.api.lookup("live", s["item_id"])
+            s["logo"] = best_logo(item, self.api.kind_state("live").categories or {}) if item else ""
         if profile:
             streams = [s for s in streams if str(s.get("provider")) == profile]
         return {"limit": self.streams.limit(profile or "1"), "auto": self.config.max_connections < 0,
@@ -1119,6 +1129,7 @@ class WebHandler(BaseHTTPRequestHandler):
             providers = self.api.accounts()
             if len(providers) > 1:
                 data["providers"] = providers
+            data["seats"] = settings.seats()
         return data
 
     def playlist_preview(self) -> None:
@@ -1716,9 +1727,19 @@ class WebHandler(BaseHTTPRequestHandler):
         suggestions = suggest_guides(sources, stats["missing"])
         return self.json(200, {"missing": len(stats["missing"]), "suggestions": suggestions})
 
+    def playlist_covers(self) -> None:
+        """Quelques logos par playlist, pour l'illustrer. Lit seulement les listes déjà en mémoire (aucun appel réseau)."""
+        try:
+            saved = self.store.list()
+        except RuntimeError:
+            return self.json(500, {"error": "Sauvegarde illisible"})
+        state = self.api.kind_state("live")
+        return self.json(200, {p["slug"]: cover_logos(p, state.items or [], state.by_id, state.categories or {}) for p in saved})
+
     def now_on_tv(self, qs: dict[str, list[str]]) -> None:
         """« En ce moment à la TV » : programme à l'instant ``at`` (défaut : maintenant) et suivant,
-        pour les chaînes d'une playlist (favoris et « Mes groupes » d'abord) ; ``q`` : recherche (7 jours)."""
+        pour les chaînes d'une playlist (favoris et « Mes groupes » d'abord) ; ``q`` : recherche (7 jours) ;
+        ``airing=N`` : seulement les N premières chaînes dont le programme en cours est connu."""
         slug = qs.get("slug", [""])[0]
         if not SLUG_RE.fullmatch(slug or ""):
             return self.json(400, {"error": "Playlist invalide"})
@@ -1771,6 +1792,10 @@ class WebHandler(BaseHTTPRequestHandler):
         if query:
             results.sort(key=lambda r: (r["start"], not r["mine"]))
             return self.json(200, {"at": at, "query": " ".join(query), "results": results[:200]})
+        airing = qs.get("airing", [""])[0]
+        if airing.isdigit():
+            return self.json(200, {"at": at, "channels": [c for c in channels if c["now"]][:min(int(airing), 50)],
+                                   "total": len(channels)})
         return self.json(200, {"at": at, "channels": channels[:500], "total": len(channels)})
 
     def refresh_epg(self) -> None:
@@ -1897,6 +1922,33 @@ def catalog_providers(api, raw: str) -> tuple[str, ...] | None:
     asked = set(raw.split(","))
     wanted = tuple(i for i in known if i in asked)
     return wanted if wanted and len(wanted) < len(known) else None
+
+
+def best_logo(item: dict, categories: dict[str, str]) -> str:
+    """Logo d'un élément du catalogue pour l'interface : haute qualité si connu, sinon celui du fournisseur."""
+    library = logos.current()
+    key = library.match(item["name"], categories.get(item.get("category_id", ""), "")) if library else None
+    return f"/logo/{key}.png" if key else display_logo(item)
+
+
+def cover_logos(saved: dict, items: list[dict], by_id: dict[str, dict], names: dict[str, str], count: int = 5) -> list[str]:
+    """Logos différents des premières chaînes d'une playlist : favoris, ajouts à l'unité, puis ses catégories."""
+    own = saved.get("item_logos") or {}
+    excluded = set(saved.get("excluded_stream_ids") or [])
+    rules = [r for r in saved.get("rules") or [] if r["kind"] == "live"]
+    categories = set(saved.get("category_ids") or []) | {cid for cid, name in names.items() if any(rule_matches(name, r) for r in rules)}
+    chosen = (by_id.get(sid) for sid in [*(saved.get("favorites") or []), *(saved.get("included_stream_ids") or [])])
+    result: list[str] = []
+    candidates = itertools.chain(chosen, (c for c in items if categories and not categories.isdisjoint(c["category_ids"])))
+    for item in itertools.islice(candidates, 400):  # au-delà, ce fournisseur n'a pas de logo : inutile de tout lire
+        if item is None or item["stream_id"] in excluded:
+            continue
+        logo = own.get(item["stream_id"]) or (best_logo(item, names) if saved.get("hq_logos", True) else display_logo(item))
+        if logo and logo not in result:
+            result.append(logo)
+            if len(result) == count:
+                break
+    return result
 
 
 def catalog_payload(channels: list[dict], categories: dict[str, str], api: XtreamAPI | None = None,

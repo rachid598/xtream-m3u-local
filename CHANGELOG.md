@@ -2,6 +2,16 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.47.0] — 2026-12-25
+
+### Changement
+- **La nouvelle interface s'ouvre par défaut.** L'ancienne reste disponible : Réglages → « Revenir à l'ancienne interface ». Le choix est gardé par navigateur.
+- **Nouvelle apparence**, claire et sombre, sur ordinateur et téléphone : logos des chaînes partout (accueil, playlists, choix des chaînes, programme), une couleur par playlist et par appareil, relief, interrupteurs dans les options, police Figtree embarquée (licence OFL, aucun appel extérieur).
+- **Accueil** : chaque connexion de l'abonnement est un écran, allumé avec sa chaîne ou libre, avec le prénom de la personne à qui elle est donnée. Une rangée « À la télé en ce moment » montre les émissions en cours.
+
+### Correction
+- Partage des connexions : les gestionnaires de mots de passe (Dashlane, 1Password, LastPass) sont priés de ne plus ouvrir leur fenêtre par-dessus les appareils à cocher.
+
 ## [3.46.0] — 2026-12-25
 
 ### Nouveauté

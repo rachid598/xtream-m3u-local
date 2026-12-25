@@ -59,7 +59,7 @@ Elles survivent aux redémarrages, mises à jour et recréations du conteneur.
 
 ## Interface Web (port 7778)
 
-**Deux interfaces au choix.** Celle décrite ci-dessous est l'interface complète, affichée par défaut. **Système → « Nouvelle interface »** bascule vers une version plus simple (Accueil, Playlists, Appareils, Réglages) avec les mêmes données ; **Réglages → « Revenir à l'ancienne interface »** fait l'inverse. La nouvelle interface contient tous ses réglages : ce bouton est le seul qui en sort. Le choix est propre à chaque navigateur ; `/?ui=1` et `/?ui=2` ouvrent l'une ou l'autre sans le changer.
+**Deux interfaces au choix.** La nouvelle s'ouvre par défaut : quatre écrans (Accueil, Playlists, Appareils, Réglages). L'accueil montre les connexions de l'abonnement comme des écrans, allumés ou libres, et les émissions en cours. **Réglages → « Revenir à l'ancienne interface »** ouvre l'ancienne, décrite ci-dessous, et **Système → « Revenir à la nouvelle interface »** fait l'inverse. Les données sont les mêmes. Le choix est propre à chaque navigateur ; `/?ui=1` (ancienne) et `/?ui=2` (nouvelle) ouvrent l'une ou l'autre sans le changer.
 
 Entièrement en français, responsive (téléphone, tablette, ordinateur), barre de navigation latérale épurée et bascule **Thème Sombre / Clair** (`☀ / ☾`). Six vues :
 

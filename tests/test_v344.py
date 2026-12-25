@@ -29,15 +29,15 @@ class InterfaceChoiceTests(StackTestCase):
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
         return "nouvelle" if b"/static/nouvelle.js" in body else "ancienne"
 
-    def test_current_interface_stays_the_default(self):
-        self.assertEqual(self.page(), "ancienne")
-        self.assertEqual(self.page(cookie="xtream-m3u-ui=1"), "ancienne")
-        self.assertEqual(self.page(cookie="autre-xtream-m3u-ui=2"), "ancienne")
+    def test_new_interface_is_the_default(self):  # depuis la 3.47.0
+        self.assertEqual(self.page(), "nouvelle")
+        self.assertEqual(self.page(cookie="xtream-m3u-ui=2"), "nouvelle")
+        self.assertEqual(self.page(cookie="autre-xtream-m3u-ui=1"), "nouvelle")
 
-    def test_cookie_selects_the_new_interface_and_address_overrides_it(self):
-        self.assertEqual(self.page(cookie="a=b; xtream-m3u-ui=2"), "nouvelle")
-        self.assertEqual(self.page("/?ui=1", "xtream-m3u-ui=2"), "ancienne")
-        self.assertEqual(self.page("/?ui=2"), "nouvelle")
+    def test_cookie_selects_the_old_interface_and_address_overrides_it(self):
+        self.assertEqual(self.page(cookie="a=b; xtream-m3u-ui=1"), "ancienne")
+        self.assertEqual(self.page("/?ui=1"), "ancienne")
+        self.assertEqual(self.page("/?ui=2", "xtream-m3u-ui=1"), "nouvelle")
 
     def test_new_interface_files_are_served(self):
         for path, kind in (("/static/nouvelle.css", "text/css"), ("/static/nouvelle.js", "javascript")):

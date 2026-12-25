@@ -51,8 +51,14 @@ const errors = [];
 const catBox = (page, name) => page.getByRole('checkbox', { name: `Inclure la catégorie ${name}`, exact: true });
 const catCard = (page, name) => page.locator('#categories .cat').filter({ has: catBox(page, name) });
 const browser = await chromium.launch();
+/** Page dans l'ancienne interface (la nouvelle est celle par défaut). */
+const oldPage = async (options) => {
+  const context = await browser.newContext(options);
+  await context.addCookies([{ name: 'xtream-m3u-ui', value: '1', url: base }]);
+  return context.newPage();
+};
 try {
-  const page = openDrawersFor(await browser.newPage({ viewport: { width: 1366, height: 900 } }));
+  const page = openDrawersFor(await oldPage({ viewport: { width: 1366, height: 900 } }));
   page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource|ERR_NAME_NOT_RESOLVED/.test(m.text())) errors.push(m.text()); });
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(`${base}/`);
@@ -516,7 +522,7 @@ try {
 
   // Mise en page responsive
   for (const [width, height, name] of [[390, 844, 'mobile'], [768, 1024, 'tablette'], [1920, 1080, 'large']]) {
-    const p2 = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2 });
+    const p2 = await oldPage({ viewport: { width, height }, deviceScaleFactor: 2 });
     await p2.goto(`${base}/`);
     await p2.waitForSelector('#view-btn-playlists');
     await p2.click('#view-btn-playlists');        // l'interface s'ouvre sur le tableau de bord

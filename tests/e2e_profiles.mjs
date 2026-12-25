@@ -48,8 +48,14 @@ const api = async (path) => (await fetch(`${base}${path}`, { headers: { 'X-Reque
 
 const errors = [];
 const browser = await chromium.launch();
+/** Page dans l'ancienne interface (la nouvelle est celle par défaut). */
+const oldPage = async (options) => {
+  const context = await browser.newContext(options);
+  await context.addCookies([{ name: 'xtream-m3u-ui', value: '1', url: base }]);
+  return context.newPage();
+};
 try {
-  const page = openDrawersFor(await browser.newPage({ viewport: { width: 1366, height: 900 } }));
+  const page = openDrawersFor(await oldPage({ viewport: { width: 1366, height: 900 } }));
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.goto(`${base}/`);
   await waitFor(async () => (await page.getAttribute('#connection', 'class')) === 'pill ok', 'connexion catalogue');
@@ -167,7 +173,7 @@ try {
   }
 
   // Téléphone : pas de défilement horizontal avec la barre de profils
-  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  const phone = await oldPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   await phone.goto(`${base}/`);
   await waitFor(() => phone.isVisible('#profile-bar'), 'barre des profils (mobile)');
   const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
