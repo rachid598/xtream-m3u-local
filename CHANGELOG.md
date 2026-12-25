@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.43.1] — 2026-12-25
+
+### Corrections
+- **Zapping instantané & fin des écrans noirs au changement de chaîne** : fermeture immédiate de la socket fournisseur (`SHUT_RDWR` + `close`) au zapping (débloque en < 1 ms une lecture figée au lieu d'attendre 1,5 à 6 s), et désactivation par défaut du délai de grâce (`LIVE_GRACE_SECONDS=0`) pour libérer la connexion fournisseur avant d'ouvrir la chaîne suivante.
+- **Alignement MPEG-TS strict sur 188 octets** dans le tampon partagé `LiveHub` (`_consume_ts`) : plus aucun paquet TS coupé en fin de bloc (`65536 % 188 = 112` octets) pouvant désynchroniser le décodeur TV (freezes / écran noir) lors d'un partage ou d'une reprise.
+- **Garde-fou anti-gel `TsFreezeDetector` durci** : ignore les flux remuxés sans vrai PTS (`PTS == 0`), scanne intégralement les blocs lors de grosses I-frames 4K/FHD, et relève le seuil par défaut à 20 s (`FAILOVER_FREEZE_SECONDS=20`) pour éviter toute coupure intempestive.
+
 ## [3.43.0] — 2026-12-24
 
 ### Nouveauté

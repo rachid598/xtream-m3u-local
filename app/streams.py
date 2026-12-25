@@ -942,6 +942,28 @@ class StreamManager:
         return len(sessions)
 
 
+def _shutdown_upstream(upstream) -> None:
+    """Ferme immédiatement la socket fournisseur (SHUT_RDWR + close) pour débloquer instantanément un read() en cours."""
+    if upstream is None:
+        return
+    sock = None
+    fp = getattr(upstream, "fp", None)
+    if fp is not None:
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None) if raw is not None else getattr(fp, "_sock", None)
+    if sock is None:
+        sock = getattr(upstream, "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    try:
+        upstream.close()
+    except Exception:
+        pass
+
+
 def _ts_align(chunk: bytes) -> bytes:
     """Aligne un bloc sur une frontière de paquet MPEG-TS (0x47 tous les 188 octets) si détectée."""
     if len(chunk) >= 376:
@@ -1016,11 +1038,11 @@ class TsFreezeDetector:
     """
 
     MIN_TS_PACKETS = 20
-    MAX_SCAN_PACKETS = 192       # ~36 Ko par échantillon (< 0,15 ms CPU)
+    MAX_SCAN_PACKETS = 192       # ~36 Ko par échantillon en régime nominal (< 0,15 ms CPU)
     MAX_SEEN_PTS = 2000          # ~40–80 s de PTS uniques (résolution 10 ms)
     MIN_VIDEO_BITRATE_BPS = 16 * 1024
 
-    def __init__(self, *, freeze_seconds: float = 12.0, low_bitrate_seconds: float = 14.0,
+    def __init__(self, *, freeze_seconds: float = 20.0, low_bitrate_seconds: float = 22.0,
                  min_bitrate_bps: float = MIN_VIDEO_BITRATE_BPS, sample_interval: float = 0.35):
         self.freeze_seconds = max(1.0, float(freeze_seconds))
         self.low_bitrate_seconds = max(self.freeze_seconds, float(low_bitrate_seconds))
@@ -1093,9 +1115,14 @@ class TsFreezeDetector:
             self._started_at = now
         rate = self._record_bytes(len(chunk), now)
 
-        # Échantillonnage léger à haut débit pour garder un coût CPU négligeable.
-        if (self.ts_packets >= 200 and len(chunk) >= 32 * 1024
-                and (now - self._last_scan_at) < self.sample_interval):
+        # Échantillonnage léger uniquement quand le flux vidéo vient de prouver qu'il progresse :
+        # si aucun PTS frais n'a été vu depuis > 2 s, on scanne tout le bloc (évite de rater un PES après une grosse I-frame 4K/FHD).
+        recently_healthy = (
+            self.ts_packets >= 200
+            and (not self.has_seen_pts or (self._last_fresh_pts_at > 0 and (now - self._last_fresh_pts_at) < 2.0))
+            and (not self.video_pids or (self._last_video_pkt_at > 0 and (now - self._last_video_pkt_at) < 2.0))
+        )
+        if recently_healthy and len(chunk) >= 32 * 1024 and (now - self._last_scan_at) < self.sample_interval:
             return ""
         self._last_scan_at = now
 
@@ -1105,7 +1132,10 @@ class TsFreezeDetector:
         if not aligned:
             return ""
 
-        limit = min(len(aligned) - 187, self.MAX_SCAN_PACKETS * 188)
+        limit = (
+            min(len(aligned) - 187, self.MAX_SCAN_PACKETS * 188)
+            if recently_healthy else (len(aligned) - 187)
+        )
         scanned = 0
         null_or_psi = 0
         video_pkts = 0
@@ -1137,25 +1167,29 @@ class TsFreezeDetector:
                     stream_id = aligned[pos + 3]
                     if 0xE0 <= stream_id <= 0xEF:
                         self.video_pids.add(pid)
-                        pts_flags = (aligned[pos + 7] >> 6) & 0x03
-                        if pts_flags & 0x02:
-                            b0 = aligned[pos + 9]
-                            b1 = aligned[pos + 10]
-                            b2 = aligned[pos + 11]
-                            b3 = aligned[pos + 12]
-                            b4 = aligned[pos + 13]
-                            pts = (((b0 & 0x0E) << 29) | (b1 << 22) | ((b2 & 0xFE) << 14)
-                                   | (b3 << 7) | ((b4 & 0xFE) >> 1))
-                            bucket = pts // 900  # résolution 10 ms
-                            self.has_seen_pts = True
-                            if bucket not in self._seen_pts_set:
-                                self._seen_pts_set.add(bucket)
-                                self._seen_pts_fifo.append(bucket)
-                                if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
-                                    self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
-                                self._last_fresh_pts_at = now
-                            elif self._last_fresh_pts_at == 0.0:
-                                self._last_fresh_pts_at = now
+                        if (aligned[pos + 6] & 0xC0) == 0x80 and aligned[pos + 8] >= 5:
+                            pts_flags = (aligned[pos + 7] >> 6) & 0x03
+                            if pts_flags & 0x02:
+                                b0 = aligned[pos + 9]
+                                b1 = aligned[pos + 10]
+                                b2 = aligned[pos + 11]
+                                b3 = aligned[pos + 12]
+                                b4 = aligned[pos + 13]
+                                if (b0 & 0x01) and (b2 & 0x01) and (b4 & 0x01):
+                                    pts = (((b0 & 0x0E) << 29) | (b1 << 22) | ((b2 & 0xFE) << 14)
+                                           | (b3 << 7) | ((b4 & 0xFE) >> 1))
+                                    # Ignorer PTS == 0 (remuxeurs IPTV sans horodatage réel sur flux pourtant lisible)
+                                    if pts > 0:
+                                        bucket = pts // 900  # résolution 10 ms
+                                        self.has_seen_pts = True
+                                        if bucket not in self._seen_pts_set:
+                                            self._seen_pts_set.add(bucket)
+                                            self._seen_pts_fifo.append(bucket)
+                                            if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
+                                                self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
+                                            self._last_fresh_pts_at = now
+                                        elif self._last_fresh_pts_at == 0.0:
+                                            self._last_fresh_pts_at = now
             if pid in self.video_pids:
                 video_pkts += 1
 
@@ -1212,7 +1246,7 @@ class LiveChannelPump:
     rapide et net sur un 2e écran ou lors d'une reconnexion brève (délai de grâce).
     """
 
-    JOIN_BURST_BYTES = 512 * 1024  # pré-remplissage envoyé à un nouvel écran (démarrage rapide)
+    JOIN_BURST_BYTES = 256 * 1024  # pré-remplissage envoyé à un nouvel écran (démarrage rapide)
 
     def __init__(self, sid: str, upstream, session: StreamSession, streams: StreamManager, hub: "LiveHub", *,
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
@@ -1251,9 +1285,47 @@ class LiveChannelPump:
         self._pat_pkt = b""
         self._pmt_pkt = b""
         self._pmt_pid = -1
+        self._ts_synced = False
+        self._ts_tail = b""
         self._ring: deque[bytes] = deque()
         self._ring_bytes = 0
         session.attach(self.force_close)
+
+    def _consume_ts(self, chunk: bytes) -> tuple[bytes, bytes]:
+        """Réassemble les paquets MPEG-TS sur des multiples exacts de 188 octets sans jamais couper un paquet.
+
+        Retourne ``(bloc_a_diffuser, bloc_ts_aligne_complet)``. Les flux non-MPEG-TS passent tels quels.
+        """
+        if self._ts_synced:
+            buf = self._ts_tail + chunk
+            if buf and buf[0] == 0x47:
+                if len(buf) < 188:
+                    self._ts_tail = buf
+                    return b"", b""
+                usable = (len(buf) // 188) * 188
+                self._ts_tail = buf[usable:]
+                complete = buf[:usable]
+                return complete, complete
+            aligned = _ts_align(buf)
+            if aligned:
+                usable = (len(aligned) // 188) * 188
+                self._ts_tail = aligned[usable:]
+                complete = aligned[:usable]
+                return complete, complete
+            if len(buf) < 376:
+                self._ts_tail = buf
+                return b"", b""
+            self._ts_synced = False
+            self._ts_tail = b""
+            return buf, b""
+        aligned = _ts_align(chunk)
+        if aligned:
+            self._ts_synced = True
+            usable = (len(aligned) // 188) * 188
+            self._ts_tail = aligned[usable:]
+            complete = aligned[:usable]
+            return complete, complete
+        return chunk, b""
 
     @property
     def accepting(self) -> bool:
@@ -1360,10 +1432,7 @@ class LiveChannelPump:
             if release_now:
                 self._released = True
         self.hub._remove(self)
-        try:
-            self.upstream.close()
-        except Exception:
-            pass
+        _shutdown_upstream(self.upstream)
         for q in queues:
             _put_sentinel(q)
         if release_now:
@@ -1381,10 +1450,7 @@ class LiveChannelPump:
             if release_now:
                 self._released = True
         self.hub._remove(self)
-        try:
-            self.upstream.close()
-        except Exception:
-            pass
+        _shutdown_upstream(self.upstream)
         for q in queues:
             _put_sentinel(q)
         if release_now:
@@ -1428,10 +1494,7 @@ class LiveChannelPump:
                 self._cancel_grace_timer_locked()
         if close_now:
             self.hub._remove(self)
-            try:
-                self.upstream.close()
-            except Exception:
-                pass
+            _shutdown_upstream(self.upstream)
         if release_now:
             self.streams.release(self.session)
         return transferred
@@ -1462,17 +1525,19 @@ class LiveChannelPump:
                             outcome = "client"
                             break
                 try:
-                    chunk = reader(64 * 1024)
+                    raw_chunk = reader(64 * 1024)
                 except (socket.timeout, TimeoutError):
                     outcome = "cancelled" if self.session.cancelled.is_set() else "stalled"
                     break
                 except Exception:
                     outcome = "cancelled" if self.session.cancelled.is_set() else "failed"
                     break
-                if not chunk:
+                if not raw_chunk:
                     outcome = "ended"
                     break
-                aligned = _ts_align(chunk)
+                chunk, aligned = self._consume_ts(raw_chunk)
+                if not chunk:
+                    continue
                 with self._lock:
                     if aligned:
                         self._push_ring_locked(aligned)
