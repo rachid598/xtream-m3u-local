@@ -2,6 +2,20 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.45.0] — 2026-12-25
+
+### Correction
+- **La nouvelle interface ne renvoie plus vers l'ancienne** : huit boutons ouvraient encore l'ancienne interface, faute d'écran équivalent. Ces écrans existent maintenant dans la nouvelle, et seul « Revenir à l'ancienne interface » en sort.
+
+### Nouveauté (nouvelle interface)
+- **Réglages** : Abonnements (ajout, modification, codes, connexions gardées), Alertes Telegram, Accès à distance (code obligatoire, Tailscale, tunnel Cloudflare, adresses publiques et bloquées), Guides TV, Sauvegardes (copies, restauration avec aperçu, exports), Diagnostic et Historique.
+- **Playlist, onglet Ordre** : groupes tout prêts (TNT, Bouquet Canal+, Maroc, Sport…) ou créés à la main, numérotation des chaînes, favoris, liste des chaînes réglées à la main. Un groupe encore vide peut recevoir ses chaînes en un clic.
+- **Playlist, onglets Options et Programme** : règles automatiques, format, replay, logos, secours étendu ; chaînes sans programme TV et choix de leur guide.
+- **Crayon à côté de chaque chaîne** : nom, numéro, logo, groupe, favori et programme TV au même endroit.
+- **Appareil** : l'adresse IP demandée par Plex se règle aussi ici.
+
+L'ancienne interface ne change pas.
+
 ## [3.44.0] — 2026-12-25
 
 ### Nouveauté

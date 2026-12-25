@@ -19,7 +19,8 @@ from .epg import EpgCache
 import threading
 import time
 
-from .builder import CUSTOM_PREFIX, FAVORITES_GROUP, add_favorites, display_logo, normalize, regional_group_key, select_items
+from .builder import (CUSTOM_PREFIX, FAVORITES_GROUP, add_favorites, display_logo, missing_group_channels, normalize,
+                      regional_group_key, select_items)
 from .custom import SLUG_RE, uses
 from .epg import EpgUnavailable, read_schedule, xml_channel_id
 from .httputil import runtime_metrics as httputil_runtime_metrics
@@ -38,6 +39,9 @@ STATIC_FILES = {
     # Nouvelle interface (Réglages → « Essayer la nouvelle interface »), servie sur « / » à la place de index.html.
     "/static/nouvelle.css": ("nouvelle.css", "text/css; charset=utf-8"),
     "/static/nouvelle.js": ("nouvelle.js", "text/javascript; charset=utf-8"),
+    "/static/nouvelle-reglages.js": ("nouvelle-reglages.js", "text/javascript; charset=utf-8"),
+    "/static/nouvelle-playlist.js": ("nouvelle-playlist.js", "text/javascript; charset=utf-8"),
+    "/static/modeles.json": ("modeles.json", "application/json; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
     # Lecteur HLS pour l'aperçu dans le navigateur (hls.js 1.5.20, licence Apache 2.0, embarqué : aucun CDN).
     "/static/vendor/hls.light.min.js": ("vendor/hls.light.min.js", "text/javascript; charset=utf-8"),
@@ -1147,8 +1151,26 @@ class WebHandler(BaseHTTPRequestHandler):
                 g["items"].append(row)
                 total_emitted += 1
         counts["groups"] = len(grouped)
-        return self.json(200, {"counts": counts, "groups": list(grouped.values()),
-                               "matches": sum(g["total"] for g in grouped.values())})
+        result = {"counts": counts, "groups": list(grouped.values()),
+                  "matches": sum(g["total"] for g in grouped.values())}
+        if body.get("preview_live_ids"):
+            # Chaînes du direct dans l'ordre affiché sur la TV, une seule fois chacune (numérotation).
+            result["live_ids"] = list(dict.fromkeys(item["stream_id"] for item, gid in ordered
+                                                    if item.get("kind", "live") == "live" and gid != FAVORITES_GROUP))
+        return self.json(200, result)
+
+    def group_channels(self) -> None:
+        """Chaînes à ajouter à la playlist (même non enregistrée) pour compléter un de ses groupes perso."""
+        body = self.read_payload()
+        if body is None:
+            return
+        try:
+            saved = validate_playlist({**body, "slug": "apercu", "name": "Aperçu"})
+            return self.json(200, {"add": missing_group_channels(self.api, saved, str(body.get("group") or ""))})
+        except InvalidPlaylist as exc:
+            return self.json(400, {"error": str(exc)})
+        except UpstreamError as exc:
+            return self.json(502, {"error": str(exc)})
 
     # ----------------------------------------------------------- mutations
     def read_payload(self) -> dict | None:
@@ -1182,6 +1204,8 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.refresh_epg()
         if path == "/api/playlists/preview":
             return self.playlist_preview()
+        if path == "/api/playlists/group-channels":
+            return self.group_channels()
         if path == "/api/devices":
             return self.device_write("POST", None)
         if path == "/api/providers/probe":
