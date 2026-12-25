@@ -58,17 +58,11 @@ class NewInterfaceSourceTests(unittest.TestCase):
         known = set(re.findall(r'\bid="([\w-]+)"', page)) | set(re.findall(r"\bid: '([\w-]+)'", script))
         self.assertEqual(set(re.findall(r"\$\('([\w-]+)'\)", script)) - known, set())
 
-    def test_links_to_the_complete_interface_target_existing_sections(self):
-        script = (STATIC / "nouvelle.js").read_text("utf-8")
-        classic = (STATIC / "app.js").read_text("utf-8")
-        tabs = re.search(r"SYS_TABS = \[([^\]]*)\]", classic).group(1)
-        for tab in re.findall(r"&t=(\w+)#systeme", script):
-            self.assertIn(f"'{tab}'", tabs)
-
     @unittest.skipUnless(shutil.which("node"), "node absent")
     def test_script_syntax(self):
-        done = subprocess.run(["node", "--check", str(STATIC / "nouvelle.js")], capture_output=True, text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        for path in STATIC.glob("nouvelle*.js"):
+            done = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
 
 
 class CatalogByProviderTests(StackTestCase):

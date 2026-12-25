@@ -1,11 +1,11 @@
 /* Xtream M3U Local — nouvelle interface (aucune dépendance externe).
-   Même serveur et mêmes données que l'interface complète (index.html / app.js), qui reste accessible par « /?ui=1 ». */
+   Même serveur et mêmes données que l'ancienne interface (index.html / app.js). Tous les écrans sont ici : seul le bouton
+   « Revenir à l'ancienne interface » en sort. Compléments : nouvelle-playlist.js et nouvelle-reglages.js. */
 'use strict';
 
 (() => {
   const $ = (id) => document.getElementById(id);
   const PAGE = 100;
-  const FULL = '/?ui=1';
   const collator = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
   const ICONS = {
     tv: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/>',
@@ -18,6 +18,7 @@
     pen: '<path d="M4 20l1-4L16 5l3 3L8 19z"/>',
     search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
     next: '<path d="M9 6l6 6-6 6"/>',
+    back: '<path d="M15 6l-6 6 6 6"/>',
   };
   const KINDS = {
     live: { prefix: '', fields: ['category_ids', 'included_stream_ids', 'excluded_stream_ids'], one: 'chaîne', many: 'chaînes', tab: 'Chaînes', find: 'Chercher une chaîne ou une catégorie' },
@@ -65,7 +66,6 @@
   const iconBtn = (name, label, onclick, props = {}) => h('button', { type: 'button', class: 'icon', 'aria-label': label, title: label, onclick, ...props }, icon(name));
   const nf = (n) => Number(n || 0).toLocaleString('fr-FR');
   const plural = (n, one, many) => `${nf(n)} ${n > 1 ? many : one}`;
-  const fullLink = (query) => `${FULL}${query}`;
   function debounce(fn, wait) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), wait); }; }
   function storage(key, value) {
     try {
@@ -184,6 +184,7 @@
     const base = s.public_base_url ? s.public_base_url.replace(/\/$/, '') : lanBase();
     return `${base}/p/${slug}.m3u${s.access_token ? `?token=${encodeURIComponent(s.access_token)}` : ''}`;
   }
+  const guideUrl = (slug) => playlistUrl(slug).replace('.m3u', '.xml');
   function copyPlaylist(p) {
     if (state.status && state.status.token_required && !state.status.access_token) {
       toast('Un code est exigé : prends plutôt le lien dans Appareils → Connecter', true);
@@ -245,7 +246,7 @@
       if (typeof indexedDB === 'undefined') return Promise.resolve(null);
       db = db || new Promise((resolve) => {
         try {
-          const req = indexedDB.open('xtream-m3u-catalog-v2', 1);  // partagé avec l'interface complète
+          const req = indexedDB.open('xtream-m3u-catalog-v2', 1);  // partagé avec l'ancienne interface
           req.onupgradeneeded = () => req.result.createObjectStore('catalogs');
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => resolve(null);
@@ -393,7 +394,7 @@
       const cat = state.cat[kind];
       if (!cat) continue;
       const s = sel(kind), field = KINDS[kind].fields[2];
-      // Exclusions devenues inutiles (catégorie décochée) : oubliées, comme dans l'interface complète.
+      // Exclusions devenues inutiles (catégorie décochée) : oubliées, comme dans l'ancienne interface.
       data[field] = (data[field] || []).filter((id) => { const c = cat.byId.get(id); return !c || c.category_ids.some(s.on); });
     }
     return data;
@@ -444,10 +445,6 @@
     if (answer !== 'drop') return false;
     setDraft(null);
     return true;
-  }
-  /** Ouvre un écran de l'interface complète (fonctions avancées). */
-  async function openFull(query) {
-    if (await mayLeave()) location.href = fullLink(query);
   }
 
   // ------------------------------------------------------------- données
@@ -528,7 +525,7 @@
     document.querySelectorAll('[data-nav]').forEach((a) => {
       if (a.dataset.nav === VIEWS[view]) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
-    ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), appareils: renderDevices, programme: () => renderGuide(arg), reglages: renderSettings })[view]();
+    ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), appareils: renderDevices, programme: () => renderGuide(arg), reglages: () => renderSettings(arg) })[view]();
   }
   let current = location.hash;
   async function onRoute() {
@@ -645,7 +642,7 @@
   const lists0 = () => !state.playlists.some((p) => p.slug === 'salon');
 
   // Éditeur
-  const TABS = [['live', 'Chaînes'], ['vod', 'Films'], ['series', 'Séries'], ['order', 'Ordre'], ['options', 'Options']];
+  const TABS = [['live', 'Chaînes'], ['vod', 'Films'], ['series', 'Séries'], ['order', 'Ordre'], ['options', 'Options'], ['guide', 'Programme']];
   function renderEditor(slug) {
     if (slug === 'nouvelle' ? !state.draft || state.slug !== null : state.slug !== slug || !state.draft) {
       const p = state.playlists.find((x) => x.slug === slug);
@@ -687,8 +684,9 @@
   function renderEditorBody() {
     const body = $('ed-body');
     if (!body) return;
-    if (state.tab === 'options') return void body.replaceChildren(optionsView());
-    if (state.tab === 'order') return void body.replaceChildren(orderView());
+    if (state.tab === 'options') return void body.replaceChildren(lists.optionsView());
+    if (state.tab === 'order') return void body.replaceChildren(lists.orderView());
+    if (state.tab === 'guide') return void body.replaceChildren(lists.guideView());
     const kind = state.tab, cat = state.cat[kind];
     if (!cat || cat.scope !== scopeOf(state.draft)) {
       body.replaceChildren(h('p', { class: 'muted loading', text: `Chargement des ${KINDS[kind].many}…` }));
@@ -762,7 +760,7 @@
     $('ed-list').replaceChildren(h('div', { class: 'stack' },
       cats.length ? h('section', { class: 'sec' }, h('h2', { text: plural(cats.length, 'catégorie', 'catégories') }), h('div', { class: 'card list' }, cats.slice(0, 40).map((c) => categoryRow(kind, c, true)))) : null,
       total ? h('section', { class: 'sec' }, h('h2', { text: plural(total, K.one, K.many) }), h('div', { class: 'card list' },
-        items.map((c) => h('div', { class: 'cat' }, itemLabel(kind, c, names.get(c.category_id)))),
+        items.map((c) => itemRow(kind, c, names.get(c.category_id))),
         total > items.length ? h('div', { class: 'more' }, btn(`Voir la suite (${nf(total - items.length)})`, () => { state.limit += PAGE; renderResults(); }, 'text')) : null)) : null,
       !cats.length && !total ? h('p', { class: 'muted', text: 'Rien ne correspond à ta recherche.' }) : null));
   }
@@ -772,6 +770,7 @@
     box.addEventListener('change', () => { setItem(kind, c, box.checked); afterToggle(); refreshCategory(kind, c.category_ids); });
     return h('label', {}, box, h('span', { class: category ? 'name' : 'grow' }, tidy(c.name) || c.name, category ? h('small', { text: tidy(category.name) }) : null));
   }
+  const itemRow = (kind, c, category) => h('div', { class: 'cat' }, itemLabel(kind, c, category), iconBtn('pen', `Régler ${tidy(c.name) || c.name}`, () => lists.itemDialog(kind, c)));
   /** Met à jour la case et le compteur d'une catégorie affichée sans redessiner la liste (le focus reste en place). */
   function refreshCategory(kind, ids) {
     for (const id of ids) document.querySelectorAll(`[data-cat="${CSS.escape(id)}"]`).forEach((node) => node._sync && node._sync());
@@ -780,23 +779,25 @@
     const K = KINDS[kind];
     const box = h('input', { type: 'checkbox' });
     const count = h('span', { class: 'count' });
+    const ruled = h('small', { text: 'Ajoutée par une règle', hidden: true });
     const name = full ? tidy(c.name) : c.label;
     const source = multi() && c.provider !== state.profile ? (state.sources.find((s) => s.id === c.provider) || {}).name : '';
     const more = h('button', { type: 'button', class: 'btn text', text: 'Détail', 'aria-label': `Détail de ${name}`, 'aria-expanded': 'false' });
     const holder = h('div', { class: 'chans', hidden: true });
     const node = h('div', { 'data-cat': c.id },
-      h('div', { class: 'cat' }, h('label', { title: c.name }, box, h('span', { class: 'name' }, name, source ? h('small', { text: source }) : null), count), more), holder);
+      h('div', { class: 'cat' }, h('label', { title: c.name }, box, h('span', { class: 'name' }, name, source ? h('small', { text: source }) : null, ruled), count), more), holder);
     node._sync = () => {
       const s = sel(kind), n = kept(kind, c.id);
       box.checked = s.on(c.id) && n > 0;
       box.indeterminate = n > 0 && n < c.count;
       box.disabled = s.ruled.has(c.id);
-      count.textContent = `${n && n < c.count ? `${nf(n)} sur ` : ''}${plural(c.count, K.one, K.many)}${s.ruled.has(c.id) ? ', ajoutée par une règle' : ''}`;
+      count.textContent = `${n && n < c.count ? `${nf(n)} sur ` : ''}${plural(c.count, K.one, K.many)}`;
+      ruled.hidden = !s.ruled.has(c.id);
     };
     let limit = PAGE;
     const fill = () => {
       const all = state.cat[kind].byCat.get(c.id) || [];
-      holder.replaceChildren(...all.slice(0, limit).map((item) => itemLabel(kind, item)));
+      holder.replaceChildren(...all.slice(0, limit).map((item) => itemRow(kind, item)));
       if (all.length > limit) holder.append(h('div', { class: 'more' }, btn(`Voir la suite (${nf(all.length - limit)})`, () => { limit += PAGE; fill(); }, 'text')));
     };
     box.addEventListener('change', () => { setCategory(kind, c.id, box.checked); node._sync(); afterToggle(); if (!holder.hidden) fill(); });
@@ -829,68 +830,6 @@
     s.inc.size ? h('li', {}, h('span', { text: `${plural(s.inc.size, `${K.one} ajouté${kind === 'vod' ? '' : 'e'}`, `${K.many} ajouté${kind === 'vod' ? '' : 'e'}s`)} à l’unité` })) : null)
       : h('p', { class: 'muted', text: 'Coche une catégorie pour commencer.' }),
     on.length > shown.length ? btn(`Voir les ${nf(on.length)} catégories`, () => { pane.dataset.all = '1'; renderPane(); }, 'text') : null].filter(Boolean));
-  }
-
-  // Ordre des groupes
-  function orderView() {
-    if (!state.preview) return h('p', { class: 'muted loading', text: 'Calcul de l’ordre…' });
-    if (state.preview.error) return h('p', { class: 'note bad', text: state.preview.error });
-    const groups = state.preview.groups.filter((g) => g.kind !== 'favorites');
-    if (!groups.length) return h('p', { class: 'muted', text: 'Choisis d’abord des chaînes : leurs groupes apparaîtront ici.' });
-    const move = (from, to, which) => {
-      const [g] = groups.splice(from, 1);
-      groups.splice(to, 0, g);
-      // Les groupes connus mais vides en ce moment gardent leur place à la fin.
-      const ids = groups.map((x) => x.id);
-      state.draft.group_order = [...ids, ...(state.draft.group_order || []).filter((id) => !ids.includes(id))];
-      const kept2 = { ...state.preview, groups: [...state.preview.groups.filter((x) => x.kind === 'favorites'), ...groups] };
-      changed();
-      state.preview = kept2;
-      renderEditorBody();
-      const row = document.querySelectorAll('.order .item')[to];
-      const target = row && (row.querySelector(`[data-act="${which}"]:not(:disabled)`) || row.querySelector('.icon:not(:disabled)'));
-      if (target) target.focus();
-    };
-    const rename = async (g) => {
-      const name = await askText('Renommer le groupe', 'Nom affiché sur la TV', g.name, 'Renommer');
-      if (!name) return;
-      state.draft.group_names = { ...(state.draft.group_names || {}), [g.id]: name };
-      changed();
-      renderEditorBody();
-    };
-    return h('div', { class: 'stack' }, h('p', { class: 'muted', text: 'Les groupes apparaissent sur la TV dans cet ordre.' }),
-      h('div', { class: 'card list order' }, groups.map((g, i) => h('div', { class: 'item' }, h('span', { class: 'pos', text: String(i + 1) }),
-        h('div', { class: 'grow' }, h('strong', { text: tidy(g.name) || g.name }), h('span', { class: 'muted small', text: plural(g.total, 'élément', 'éléments') })),
-        h('div', { class: 'row' },
-          g.custom ? null : iconBtn('pen', `Renommer ${g.name}`, () => rename(g)),
-          iconBtn('top', `Mettre ${g.name} en premier`, () => move(i, 0, 'top'), { disabled: i === 0, 'data-act': 'top' }),
-          iconBtn('up', `Monter ${g.name}`, () => move(i, i - 1, 'up'), { disabled: i === 0, 'data-act': 'up' }),
-          iconBtn('down', `Descendre ${g.name}`, () => move(i, i + 1, 'down'), { disabled: i === groups.length - 1, 'data-act': 'down' }))))),
-      advanced('Créer mes propres groupes ou ranger une chaîne à la main', 'organize'));
-  }
-  const advanced = (text, section) => h('div', { class: 'card' }, h('button', { type: 'button', class: 'link-row',
-    onclick: () => openFull(state.slug ? `&p=${encodeURIComponent(state.slug)}&s=${section}` : '') },
-  h('span', { class: 'grow' }, h('strong', { text }), h('span', { class: 'muted small', text: 'S’ouvre dans l’interface complète' })), icon('next')));
-
-  // Options
-  function optionsView() {
-    const d = state.draft;
-    const set = (key, value) => { d[key] = value; changed(); };
-    const check = (key, title, text, fallback = false) => h('label', { class: 'opt' }, h('span', {}, h('strong', { text: title }), h('small', { text })),
-      h('input', { type: 'checkbox', checked: d[key] === undefined ? fallback : Boolean(d[key]), onchange: (e) => set(key, e.target.checked) }));
-    const pick = (key, title, text, options, fallback) => h('label', { class: 'opt' }, h('span', {}, h('strong', { text: title }), h('small', { text })),
-      h('select', { onchange: (e) => set(key, e.target.value) }, options.map(([value, label]) => h('option', { value, text: label, selected: (d[key] || fallback) === value }))));
-    const partners = mixPartners();
-    return h('div', { class: 'stack' }, h('div', { class: 'card list' },
-      check('clean_names', 'Noms courts', 'Affiche « TF1 » au lieu de « FR: TF1 FHD ».'),
-      check('dedupe', 'Une seule fois chaque chaîne', 'Garde la meilleure version et cache les doublons.'),
-      check('failover', 'Changer de version si une chaîne coupe', 'Passe tout seul à une autre version de la même chaîne.'),
-      multi() && partners.length ? h('label', { class: 'opt' }, h('span', {}, h('strong', { text: 'Compléter avec mes autres abonnements' }), h('small', { text: `Ajoute les chaînes de ${partners.map((p) => p.name).join(', ')}.` })),
-        h('input', { type: 'checkbox', checked: isMixed(d), onchange: (e) => { d.provider = state.profile; set('mix', e.target.checked); } })) : null,
-      check('hide_adult', 'Cacher les chaînes pour adultes', 'Les retire de la playlist, même si leur catégorie est cochée.'),
-      check('hide_separators', 'Cacher les fausses chaînes', 'Retire les lignes du genre « ##### SPORT ##### ».'),
-      pick('uhd', 'Versions 4K', 'Certaines TV les lisent mal.', [['backup', 'Seulement en secours'], ['normal', 'Comme les autres'], ['never', 'Jamais']], 'backup')),
-    advanced('Règles automatiques, format, replay et guide TV', 'options'));
   }
 
   async function playlistMenu() {
@@ -961,9 +900,14 @@
     tivimate: { name: 'TiviMate', text: 'Dans TiviMate : Ajouter une playlist, puis « Xtream Codes ».', mode: 'xtream' },
     smarters: { name: 'IPTV Smarters', text: 'Dans IPTV Smarters : « Se connecter avec Xtream Codes ».', mode: 'xtream' },
     vlc: { name: 'VLC', text: 'Dans VLC : « Ouvrir un flux réseau », puis colle cette adresse.', mode: 'm3u' },
-    plex: { name: 'Plex ou Jellyfin', text: 'Ajoute un tuner HDHomeRun avec cette adresse. Pour Plex, l’adresse IP du serveur Plex doit aussi être indiquée dans l’interface complète.', mode: 'hdhr' },
+    plex: { name: 'Plex ou Jellyfin', text: 'Ajoute un tuner HDHomeRun avec cette adresse. Pour Plex, indique aussi l’adresse IP de ton serveur Plex dans les réglages de cet appareil.', mode: 'hdhr' },
     other: { name: 'Autre', text: 'Ton application demande soit une adresse M3U, soit trois codes Xtream.', mode: 'all' },
   };
+  function qrNode(box, text) {
+    const svg = new DOMParser().parseFromString(text || '', 'image/svg+xml').documentElement;
+    if (svg && svg.nodeName.toLowerCase() === 'svg') box.replaceChildren(document.importNode(svg, true));
+    else box.textContent = 'QR code indisponible';
+  }
   function connectPanel(d) {
     const base = deviceBase(d), qs = new URLSearchParams({ username: d.username, password: d.password });
     const m3u = d.playlist ? `${base}/p/${d.playlist}.m3u?token=${encodeURIComponent(d.password)}` : `${base}/get.php?${qs}&type=m3u_plus&output=ts`;
@@ -981,9 +925,7 @@
     const qr = h('div', { class: 'qr small', text: 'QR code…' });
     if (app.mode !== 'hdhr') {
       request(`/api/devices/${encodeURIComponent(d.id)}/qr?mode=${app.mode === 'xtream' ? 'xtream' : 'm3u'}`).then((data) => {
-        const svg = new DOMParser().parseFromString(data.qr_svg || '', 'image/svg+xml').documentElement;
-        if (svg && svg.nodeName.toLowerCase() === 'svg') qr.replaceChildren(document.importNode(svg, true));
-        else qr.textContent = 'QR code indisponible';
+        qrNode(qr, data.qr_svg);
       }).catch(() => { qr.textContent = 'QR code indisponible'; });
     }
     return h('div', { class: 'connect' },
@@ -1022,6 +964,7 @@
       priority: h('select', {}, choices([['high', 'Haute : jamais coupée'], ['normal', 'Normale'], ['low', 'Basse : laisse sa place']], d.priority || 'normal')),
       quality_profile: h('select', {}, choices([['', 'Automatique'], ['fhd', 'Pas de 4K'], ['hd', 'Économique']], d.quality_profile || '')),
       links: h('select', {}, choices([['lan', 'À la maison'], ...(publicBases().length ? publicBases().map((u) => [u, `Dehors : ${u.replace('https://', '')}`]) : [['external', 'Dehors']])], d.links === 'external' ? publicBases()[0] || 'external' : d.links || 'lan')),
+      ip: h('input', { type: 'text', value: d.ip || '', maxlength: '45', placeholder: '192.168.1.20', spellcheck: 'false', autocomplete: 'off' }),
       schedule_start: h('input', { type: 'time', value: d.schedule_start || '' }),
       schedule_end: h('input', { type: 'time', value: d.schedule_end || '' }),
     };
@@ -1029,7 +972,7 @@
     const answer = await openDialog(d.name, h('div', { class: 'stack' },
       h('div', { class: 'row' }, btn(d.paused ? 'Reprendre' : 'Mettre en pause', () => closeDialog('pause')), btn('Changer le mot de passe', () => closeDialog('code'))),
       h('div', { class: 'fields' }, field('Nom', 'name'), field('Playlist', 'playlist'), field('Écrans en même temps', 'max_connections'), field('Priorité', 'priority'),
-        field('Qualité', 'quality_profile'), field('Utilisé', 'links'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
+        field('Qualité', 'quality_profile'), field('Utilisé', 'links'), field('Adresse IP (pour Plex)', 'ip'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
       h('p', { class: 'muted small', text: 'Laisse les deux heures vides pour autoriser toute la journée.' })), [
       { text: 'Supprimer', kind: 'bad', left: true, value: 'delete' }, { text: 'Annuler', value: null },
       { text: 'Enregistrer', kind: 'main', run: async () => {
@@ -1085,9 +1028,9 @@
   }
 
   // Réglages
-  function renderSettings() {
+  function renderSettings(section) {
+    if (section && settings.has(section)) { settings.render(section); return; }
     const theme = storage('xtream-m3u-theme');
-    const link = (title, text, query) => h('a', { class: 'link-row', href: fullLink(query) }, h('span', { class: 'grow' }, h('strong', { text: title }), h('span', { class: 'muted small', text })), icon('next'));
     const accounts = state.accounts;
     page(true, h('h1', { text: 'Réglages' }),
       h('section', { class: 'sec' }, h('h2', { text: 'Abonnements' }), h('div', { class: 'card list', id: 'accounts' },
@@ -1096,7 +1039,7 @@
           const text = !a ? 'Le fournisseur n’a pas répondu' : [a.status === 'Active' || !a.status ? 'Actif' : `État : ${a.status}`, a.exp_date ? `jusqu’au ${longDate(a.exp_date)}` : '', Number(a.max_connections) ? plural(Number(a.max_connections), 'connexion', 'connexions') : ''].filter(Boolean).join(', ');
           return h('div', { class: 'item' }, h('div', { class: 'grow' }, h('strong', { text: p.name }), h('span', { class: 'muted small', text })));
         }) : h('p', { class: 'empty', text: 'Abonnements indisponibles pour le moment.' })),
-      h('div', { class: 'row' }, btn('Mettre à jour la liste des chaînes', async (e) => {
+      h('div', { class: 'row' }, h('a', { class: 'btn', href: '#reglages/abonnements', text: 'Gérer les abonnements' }), btn('Mettre à jour la liste des chaînes', async (e) => {
         e.target.disabled = true;
         e.target.textContent = 'Mise à jour…';
         await attempt(() => loadCatalog('live', scopeOf(null), true), 'Liste des chaînes à jour');
@@ -1105,13 +1048,7 @@
       h('section', { class: 'sec' }, h('h2', { text: 'Affichage' }), h('div', { class: 'card list' },
         h('label', { class: 'opt' }, h('span', {}, h('strong', { text: 'Couleurs' })), h('select', { onchange: (e) => { storage('xtream-m3u-theme', e.target.value); applyTheme(); } }, choices([['', 'Comme l’appareil'], ['light', 'Clair'], ['dark', 'Sombre']], theme))),
         h('div', { class: 'item' }, h('div', { class: 'grow' }, h('strong', { text: 'Ancienne interface' }), h('span', { class: 'muted small', text: 'Tes playlists et tes appareils restent les mêmes.' })), btn('Revenir à l’ancienne interface', leaveNew)))),
-      h('section', { class: 'sec' }, h('h2', { text: 'Réglages avancés' }), h('p', { class: 'muted', text: 'Ils s’ouvrent dans l’interface complète. Un bouton en haut te ramène ici.' }), h('div', { class: 'card list' },
-        link('Gérer les abonnements', 'Ajouter, modifier, connexions réservées', '&t=providers#systeme'),
-        link('Alertes Telegram', 'Expiration, pannes, résumé de la semaine', '&t=alerts#systeme'),
-        link('Accès à distance et guides TV', 'Tunnel Cloudflare, code obligatoire, sources du guide', '&t=network#systeme'),
-        link('Sauvegardes', 'Copie, restauration, exports', '&t=backup#systeme'),
-        link('Diagnostic', 'Vérifier le serveur et les chaînes', '&t=overview#systeme'),
-        link('Historique des lectures', 'Chaînes les plus regardées ou instables', '#tableau-de-bord'))),
+      h('section', { class: 'sec' }, h('h2', { text: 'Autres réglages' }), settings.links()),
       h('p', { class: 'muted small', text: state.status ? `Version ${state.status.version}` : '' }));
   }
   function leaveNew() {
@@ -1125,6 +1062,17 @@
     if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
     else delete document.documentElement.dataset.theme;
   }
+
+  /** Après un changement d'abonnement : espaces, comptes et catalogues relus. */
+  async function afterProviders() {
+    state.cat = {};
+    await loadBase();
+    await loadAccounts();
+  }
+  const tools = { state, KINDS, h, btn, icon, iconBtn, request, attempt, toast, copy, openDialog, closeDialog, confirmBox, askText, choices, plural, nf, norm, tidy, debounce, duration, longDate,
+    changed, payload, loadCatalog, redraw: renderEditorBody, ruleMatches, multi, mixPartners, isMixed, spaceQuery, guideUrl, page, qrNode, accountOf, loadBase, afterProviders };
+  const lists = window.NouvellePlaylist(tools);
+  const settings = window.NouvelleReglages(tools);
 
   // ----------------------------------------------------------- démarrage
   $('dialog-x').addEventListener('click', () => closeDialog(null));
@@ -1163,6 +1111,6 @@
     pollStreams();
     // Les chaînes sont chargées d'avance : l'écran de choix s'ouvre sans attendre.
     if (!state.offline) loadCatalog('live', scopeOf(state.draft)).catch(() => {});
-    loadAccounts().then(() => { if (['accueil', 'reglages'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') renderHomeStatus(); else render(); } });
+    loadAccounts().then(() => { if (['accueil', 'reglages'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') renderHomeStatus(); else if (!route().arg) render(); } });
   });
 })();

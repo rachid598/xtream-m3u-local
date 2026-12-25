@@ -844,6 +844,46 @@ def playlist_providers(saved: dict) -> set[str] | None:
     return {provider}
 
 
+def missing_group_channels(api, saved: dict, group_id: str) -> list[str]:
+    """Chaînes du catalogue à ajouter à la playlist pour compléter un groupe perso.
+
+    Une seule version par nom de chaîne (la meilleure), et rien pour un nom que la playlist contient déjà.
+    Les chaînes retirées à la main ne reviennent pas.
+    """
+    group = next((g for g in ordered_custom_groups(saved) if g["id"] == group_id), None)
+    if group is None or not group["_patterns"]:
+        return []
+    items, categories = api.catalog(kind="live")
+    allowed = playlist_providers(saved) if len(getattr(api, "apis", ())) > 1 else None
+    rules = [r for r in saved.get("rules") or [] if r["kind"] == "live"]
+    chosen = set(saved.get("category_ids") or [])
+    chosen |= {cid for cid, name in categories.items() if any(rule_matches(name, r) for r in rules)}
+    included, excluded = set(saved.get("included_stream_ids") or []), set(saved.get("excluded_stream_ids") or [])
+    scope, uhd = group.get("region"), saved.get("uhd") or "backup"
+    present: set[str] = set()
+    best: dict[str, tuple[float, str]] = {}
+    for item in items:
+        sid, name = item["stream_id"], item["name"]
+        if sid in excluded or is_separator(name) or (allowed is not None and api.provider_of(sid) not in allowed):
+            continue
+        core = match_name(name)
+        if scope:
+            region, core = regional_group_key(name, categories.get(item["category_id"], ""))
+            if region != scope:
+                continue
+        if group_matches(core, group) is None or (saved.get("hide_adult") and is_adult_item(item, categories)):
+            continue
+        if sid in included or chosen.intersection(item["category_ids"]):
+            present.add(core)
+            continue
+        score = quality(name)
+        if score == UHD_QUALITY and uhd != "normal":
+            score = 0.5
+        if core not in best or score > best[core][0]:
+            best[core] = (score, sid)
+    return [sid for core, (_, sid) in best.items() if core not in present]
+
+
 def select_items(api, saved: dict, kind: str, *, refresh: bool = False) -> tuple[list[tuple[dict, str]], dict[str, str]]:
     """Éléments d'un type (direct, films ou séries) retenus par la playlist, personnalisations comprises.
 
