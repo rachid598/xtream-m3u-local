@@ -1,6 +1,6 @@
 /* Xtream M3U Local — nouvelle interface (aucune dépendance externe).
    Même serveur et mêmes données que l'ancienne interface (index.html / app.js). Tous les écrans sont ici : seul le bouton
-   « Revenir à l'ancienne interface » en sort. Compléments : nouvelle-playlist.js et nouvelle-reglages.js. */
+   « Revenir à l'ancienne interface » en sort. Compléments : nouvelle-playlist.js, nouvelle-personnes.js et nouvelle-reglages.js. */
 'use strict';
 
 (() => {
@@ -9,6 +9,7 @@
   const collator = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
   const ICONS = {
     tv: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/>',
+    phone: '<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',
     list: '<path d="M4 6h16M4 12h16M4 18h10"/>',
     dots: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
     x: '<path d="M6 6l12 12M18 6L6 18"/>',
@@ -37,7 +38,7 @@
 
   const state = {
     status: null, accounts: null, account: null, profile: '1', profiles: [], sources: [],
-    playlists: [], devices: [], streams: null, offline: false,
+    playlists: [], devices: [], people: [], reservations: {}, streams: null, offline: false,
     cat: {},            // {live|vod|series: {scope, cats, byCat, byId, items}}
     draft: null,        // playlist en cours de modification
     original: '',       // sa version enregistrée (JSON)
@@ -230,7 +231,7 @@
   const guideUrl = (slug) => playlistUrl(slug).replace('.m3u', '.xml');
   function copyPlaylist(p) {
     if (state.status && state.status.token_required && !state.status.access_token) {
-      toast('Un code est exigé : prends plutôt le lien dans Appareils → Connecter', true);
+      toast('Un code est exigé : prends plutôt le lien dans Personnes, avec « Connecter » sur l’appareil', true);
       return;
     }
     copy(playlistUrl(p.slug));
@@ -494,9 +495,10 @@
 
   // ------------------------------------------------------------- données
   async function loadBase() {
-    const [status, playlists, devices] = await Promise.allSettled([request('/api/status'), request('/api/playlists'), request('/api/devices')]);
+    const [status, playlists, devices, people] = await Promise.allSettled([request('/api/status'), request('/api/playlists'), request('/api/devices'), request('/api/people')]);
     if (status.status === 'fulfilled') {
-      state.status = status.value;
+      // Le nombre de connexions ne vient qu'avec loadAccounts : gardé jusque-là.
+      state.status = { connections: (state.status || {}).connections, ...status.value };
       state.sources = state.status.sources || [];
       state.profiles = state.status.profiles || [];
       const wanted = storage('xtream-m3u-profile');
@@ -505,10 +507,13 @@
     state.offline = status.status !== 'fulfilled';
     if (playlists.status === 'fulfilled') state.playlists = playlists.value;
     if (devices.status === 'fulfilled') state.devices = devices.value.devices;
-    for (const result of [playlists, devices]) if (result.status === 'rejected' && !state.offline) toast(result.reason.message, true);
-    $('space').hidden = state.profiles.length < 2;
+    if (people.status === 'fulfilled') { state.people = people.value.people; state.reservations = people.value.reservations; }
+    for (const result of [playlists, devices, people]) if (result.status === 'rejected' && !state.offline) toast(result.reason.message, true);
+    showSpaces();
     $('space-select').replaceChildren(...state.profiles.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === state.profile })));
   }
+  /** « Personnes » montre tout le monde : le choix de l'espace n'y sert à rien. */
+  function showSpaces() { $('space').hidden = state.profiles.length < 2 || VIEWS[route().view] === 'personnes'; }
   async function loadAccounts() {
     try {
       const status = await request('/api/status?account=1');
@@ -519,25 +524,27 @@
   }
   const accountOf = (id) => ((state.accounts || []).find((a) => String(a.index) === String(id)) || {}).account;
   async function reloadDevices() {
-    try { state.devices = (await request('/api/devices')).devices; } catch (error) { toast(error.message, true); }
+    await loadBase();
     render();
   }
 
   let streamTimer = null;
   async function pollStreams() {
     clearTimeout(streamTimer);
-    if (!document.hidden && ['accueil', 'appareils'].includes(route().view)) {
+    if (!document.hidden && ['accueil', 'personnes', 'personne'].includes(route().view)) {
       let next = null;
-      try { next = await request(`/api/streams${spaceQuery()}`); state.offline = false; } catch (_) { state.offline = true; }
+      try { next = await request('/api/streams'); state.offline = false; } catch (_) { state.offline = true; }
       state.streams = next;
       // Ne pas redessiner sous les doigts : seules les zones « en direct » sont mises à jour.
       if (route().view === 'accueil' && $('home-title')) { renderHomeStatus(); renderNow(); }
+      if (VIEWS[route().view] === 'personnes') people.refresh();
       for (const d of state.devices) { const node = $(`dev-state-${d.id}`); if (node) showDeviceState(node, d); }
     }
     streamTimer = setTimeout(pollStreams, 5000);
   }
   /** Lectures en cours (un flux HLS sans demande depuis 20 s est fini). */
   const playing = () => ((state.streams && state.streams.streams) || []).filter((s) => !(s.kind === 'hls' && s.idle > 20));
+  const playingHere = () => playing().filter((s) => !multi() || String(s.provider) === state.profile);
   function streamsOf(d) {
     return playing().filter((s) => {
       if (Array.isArray(s.device_ids) && s.device_ids.length) return s.device_ids.includes(d.id);
@@ -560,10 +567,13 @@
   }
 
   // -------------------------------------------------------------- écrans
-  const VIEWS = { accueil: 'accueil', playlists: 'playlists', playlist: 'playlists', appareils: 'appareils', programme: 'accueil', reglages: 'reglages' };
+  const VIEWS = { accueil: 'accueil', playlists: 'playlists', playlist: 'playlists', personnes: 'personnes', personne: 'personnes', programme: 'accueil', reglages: 'reglages' };
   function route() {
-    const [view, arg] = decodeURIComponent(location.hash.slice(1)).split('/');
-    return { view: VIEWS[view] ? view : 'accueil', arg: arg || '' };
+    let text = location.hash.slice(1);
+    try { text = decodeURIComponent(text); } catch (_) { /* adresse abîmée : prise telle quelle */ }
+    const [first, ...rest] = text.split('/');
+    const view = first === 'appareils' ? 'personnes' : first;   // ancien favori : les appareils sont chez les personnes
+    return { view: VIEWS[view] ? view : 'accueil', arg: rest.join('/') };
   }
   function page(narrow, ...nodes) {
     $('main').className = narrow ? 'narrow' : '';
@@ -574,7 +584,8 @@
     document.querySelectorAll('[data-nav]').forEach((a) => {
       if (a.dataset.nav === VIEWS[view]) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
-    ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), appareils: renderDevices, programme: () => renderGuide(arg), reglages: () => renderSettings(arg) })[view]();
+    showSpaces();
+    ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), personnes: people.render, personne: () => people.renderOne(arg), programme: () => renderGuide(arg), reglages: () => renderSettings(arg) })[view]();
   }
   /** Petite apparition, seulement en changeant d'écran (jamais quand un écran se met à jour). */
   function enter() {
@@ -611,7 +622,7 @@
     const now = Date.now() / 1000;
     if (a.status && a.status !== 'Active') return ['Abonnement inactif', `Le fournisseur indique : ${a.status}.`];
     if (a.exp_date && a.exp_date < now) return ['Ton abonnement a expiré', `Il s’est terminé le ${longDate(a.exp_date)} : les chaînes ne se lanceront plus.`];
-    const used = Math.max(Number(a.active_connections) || 0, playing().length);
+    const used = Math.max(Number(a.active_connections) || 0, playingHere().length);
     const parts = [a.exp_date ? `Abonnement valable jusqu’au ${longDate(a.exp_date)}.` : 'Abonnement actif.',
       Number(a.max_connections) ? `${plural(used, 'connexion utilisée', 'connexions utilisées')} sur ${a.max_connections}.` : ''];
     if (a.exp_date && a.exp_date - now < 14 * 86400) return ['Ton abonnement expire bientôt', parts.join(' ')];
@@ -637,11 +648,11 @@
   let nowKey = '';
   /** Les connexions de l'abonnement, comme de petits écrans : allumés avec leur chaîne, ou éteints et libres. */
   function renderNow(force = false) {
-    const list = playing(), a = accountOf(state.profile) || {};
+    const list = playingHere(), a = accountOf(state.profile) || {};
     const max = Number(a.max_connections) || 0;
     const elsewhere = Math.max(0, Math.min(max, Number(a.active_connections) || 0) - list.length);
     const free = Math.max(0, max - elsewhere - list.length);
-    const seats = ((state.status || {}).seats || {})[state.profile] || [];
+    const seats = state.people.filter((p) => p.reserved.includes(state.profile));
     const key = JSON.stringify([list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches]), free, elsewhere, seats]);
     if (!force && key === nowKey) return;
     nowKey = key;
@@ -975,7 +986,7 @@
   }
 
   // Appareils
-  function deviceRow(d, withPlaylist = false) {
+  function deviceRow(d, withPlaylist = false, extra = null) {
     const p = state.playlists.find((x) => x.slug === d.playlist);
     const list = p ? `Playlist ${p.name}` : d.playlist ? 'Playlist supprimée' : 'Tout le catalogue';
     const now = h('span', { id: `dev-state-${d.id}` });
@@ -984,16 +995,13 @@
       h('div', { class: 'grow' }, h('strong', { text: d.name }), h('span', { class: 'muted small' }, withPlaylist ? h('span', { class: 'block', text: list }) : null, now)),
       h('div', { class: 'row' },
         d.paused ? btn('Reprendre', () => pauseDevice(d, false), '', { 'aria-label': `Reprendre ${d.name}` })
-          : withPlaylist && state.connect === d.id ? btn('Fermer', () => { state.connect = ''; render(); }, 'text')
-            : btn('Connecter', () => { state.connect = d.id; if (route().view === 'appareils') render(); else location.hash = '#appareils'; }, '', { 'aria-label': `Connecter ${d.name}` }),
+          : route().view !== 'accueil' && state.connect === d.id ? btn('Fermer', () => { state.connect = ''; render(); }, 'text')
+            : btn('Connecter', () => { state.connect = d.id; if (route().view !== 'accueil') render(); else location.hash = placeOf(d); }, extra ? 'text' : '', { 'aria-label': `Connecter ${d.name}` }),
+        extra,
         iconBtn('dots', `Réglages de ${d.name}`, () => deviceMenu(d))));
   }
-  function renderDevices() {
-    const devices = spaceDevices();
-    page(true, h('div', { class: 'head' }, h('h1', { text: 'Appareils' }), btn('Ajouter un appareil', addDevice, 'main')),
-      h('div', { class: devices.length ? 'stack tight' : 'card' }, devices.length ? devices.map((d) => h('div', { class: 'card' }, deviceRow(d, true), state.connect === d.id ? connectPanel(d) : null))
-        : h('p', { class: 'empty', text: 'Aucun appareil. Ajoute ta TV ou ton téléphone pour obtenir ses codes.' })));
-  }
+  /** Écran où se trouve un appareil : la fiche de sa personne, ou la liste s'il n'est encore à personne. */
+  const placeOf = (d) => { const p = people.ownerOf(d.id); return p ? people.link(p.name) : '#personnes'; };
   async function pauseDevice(d, paused) {
     await attempt(() => request(`/api/devices/${d.id}`, 'PUT', { paused }), paused ? `${d.name} est en pause` : `${d.name} peut de nouveau regarder`);
     reloadDevices();
@@ -1046,19 +1054,22 @@
     const first = spacePlaylists()[0];
     const name = h('input', { type: 'text', maxlength: '60', placeholder: 'TV Salon' });
     const playlist = h('select', {}, playlistOptions(first ? first.slug : ''));
+    const person = h('select', {}, choices([['', 'Personne pour l’instant'], ...state.people.map((p) => [p.name, p.name])], ''));
     let created = null;
-    const ok = await openDialog('Ajouter un appareil', h('div', { class: 'fields' }, h('label', { class: 'field' }, 'Nom', name), h('label', { class: 'field' }, 'Playlist à regarder', playlist)), [
+    const ok = await openDialog('Ajouter un appareil', h('div', { class: 'fields' }, h('label', { class: 'field' }, 'Nom', name), h('label', { class: 'field' }, 'Playlist à regarder', playlist),
+      state.people.length ? h('label', { class: 'field' }, 'Pour qui', person) : null), [
       { text: 'Annuler', value: null },
       { text: 'Ajouter', kind: 'main', run: async () => {
         if (!name.value.trim()) { toast('Donne un nom à l’appareil', true); name.focus(); return false; }
-        return attempt(async () => { created = await request('/api/devices', 'POST', { name: name.value.trim(), playlist: playlist.value, profile: multi() ? state.profile : '' }); });
+        return attempt(async () => { created = await request('/api/devices', 'POST', { name: name.value.trim(), playlist: playlist.value, profile: multi() ? state.profile : '', person: person.value }); });
       } }]);
     if (!ok || !created) return;
     state.connect = created.id;
     await reloadDevices();
-    location.hash = '#appareils';
+    location.hash = placeOf(created);
   }
   async function deviceMenu(d) {
+    const owner = people.ownerOf(d.id);
     const f = {
       name: h('input', { type: 'text', value: d.name, maxlength: '60' }),
       playlist: h('select', {}, playlistOptions(d.playlist || '')),
@@ -1072,7 +1083,7 @@
     };
     const field = (label, key) => h('label', { class: 'field' }, label, f[key]);
     const answer = await openDialog(d.name, h('div', { class: 'stack' },
-      h('div', { class: 'row' }, btn(d.paused ? 'Reprendre' : 'Mettre en pause', () => closeDialog('pause')), btn('Changer le mot de passe', () => closeDialog('code'))),
+      h('div', { class: 'row' }, owner ? btn('Donner à quelqu’un d’autre', () => closeDialog('give')) : null, owner ? btn(`N’est plus à ${owner.name}`, () => closeDialog('free')) : null, btn(d.paused ? 'Reprendre' : 'Mettre en pause', () => closeDialog('pause')), btn('Changer le mot de passe', () => closeDialog('code'))),
       h('div', { class: 'fields' }, field('Nom', 'name'), field('Playlist', 'playlist'), field('Écrans en même temps', 'max_connections'), field('Priorité', 'priority'),
         field('Qualité', 'quality_profile'), field('Utilisé', 'links'), field('Adresse IP (pour Plex)', 'ip'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
       h('p', { class: 'muted small', text: 'Laisse les deux heures vides pour autoriser toute la journée.' })), [
@@ -1088,6 +1099,8 @@
       } }]);
     if (answer === 'saved') reloadDevices();
     if (answer === 'pause') pauseDevice(d, !d.paused);
+    if (answer === 'give') people.give(d);
+    if (answer === 'free') people.takeBack(d);
     if (answer === 'code' && await confirmBox('Changer le mot de passe ?', `L’ancien ne marchera plus : il faudra saisir le nouveau sur ${d.name}.`, 'Changer')) {
       if (await attempt(() => request(`/api/devices/${d.id}`, 'PUT', { regenerate: true }), 'Nouveau mot de passe créé')) { state.connect = d.id; reloadDevices(); }
     }
@@ -1172,9 +1185,11 @@
     await loadAccounts();
   }
   const tools = { state, KINDS, h, btn, icon, iconBtn, request, attempt, toast, copy, openDialog, closeDialog, confirmBox, askText, choices, plural, nf, norm, tidy, debounce, duration, longDate,
-    changed, payload, loadCatalog, redraw: renderEditorBody, ruleMatches, multi, mixPartners, isMixed, spaceQuery, guideUrl, page, qrNode, accountOf, loadBase, afterProviders };
+    changed, payload, loadCatalog, redraw: renderEditorBody, ruleMatches, multi, mixPartners, isMixed, spaceQuery, guideUrl, page, qrNode, accountOf, loadBase, afterProviders,
+    logo, tintIn, hhmm, progress, playing, streamsOf, streamAction, deviceRow, connectPanel, deviceBase, isExternal, route, render, pollStreams };
   const lists = window.NouvellePlaylist(tools);
   const settings = window.NouvelleReglages(tools);
+  const people = window.NouvellePersonnes(tools);
 
   // ----------------------------------------------------------- démarrage
   $('dialog-x').addEventListener('click', () => closeDialog(null));
@@ -1215,6 +1230,6 @@
     loadCovers();
     // Les chaînes sont chargées d'avance : l'écran de choix s'ouvre sans attendre.
     if (!state.offline) loadCatalog('live', scopeOf(state.draft)).catch(() => {});
-    loadAccounts().then(() => { if (['accueil', 'reglages'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') { renderHomeStatus(); renderNow(); } else if (!route().arg) render(); } });
+    loadAccounts().then(() => { if (['accueil', 'reglages', 'personnes', 'personne'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') { renderHomeStatus(); renderNow(); } else if (!route().arg || route().view === 'personne') render(); } });
   });
 })();

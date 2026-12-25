@@ -11,9 +11,9 @@ import re
 from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, access, alerts, backups, logos, nightly, provider_store, qrcode_svg, restoration, settings, tunnel
+from . import __version__, access, alerts, backups, logos, nightly, people, provider_store, qrcode_svg, restoration, settings, tunnel
 from .httputil import MIN_GZIP_SIZE, accepts_gzip, encode_body, etag_matches, etag_of
 from .custom import InvalidPlaylist, PlaylistStore, validate_playlist
 from .epg import EpgCache
@@ -42,6 +42,7 @@ STATIC_FILES = {
     "/static/nouvelle.js": ("nouvelle.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-reglages.js": ("nouvelle-reglages.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-playlist.js": ("nouvelle-playlist.js", "text/javascript; charset=utf-8"),
+    "/static/nouvelle-personnes.js": ("nouvelle-personnes.js", "text/javascript; charset=utf-8"),
     "/static/modeles.json": ("modeles.json", "application/json; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/static/marque.svg": ("marque.svg", "image/svg+xml"),
@@ -53,6 +54,7 @@ SLUG_API = re.compile(r"^/api/playlists/([a-z0-9][a-z0-9_-]{0,59})$")
 SERIES_API = re.compile(r"^/api/series/([0-9]{1,12})$")
 DEVICE_API = re.compile(r"^/api/devices/([A-Za-z0-9_-]{1,16})$")
 DEVICE_QR_API = re.compile(r"^/api/devices/([A-Za-z0-9_-]{1,16})/qr$")
+PERSON_API = re.compile(r"^/api/people/([^/]{1,400})$")
 STREAM_STOP_API = re.compile(r"^/api/streams/([0-9]{1,9})/stop$")
 STREAM_SWITCH_API = re.compile(r"^/api/streams/([0-9]{1,9})/switch$")
 PROVIDER_API = re.compile(r"^/api/providers/([2-9])$")
@@ -296,6 +298,8 @@ class WebHandler(BaseHTTPRequestHandler):
             ))
         if path == "/api/devices":
             return self.devices_status()
+        if path == "/api/people":
+            return self.people_status()
         dev_qr = DEVICE_QR_API.fullmatch(path)
         if dev_qr:
             return self.device_qr(dev_qr.group(1), qs)
@@ -735,6 +739,17 @@ class WebHandler(BaseHTTPRequestHandler):
                 self.devices.set_require_token(bool(body.get("require_token")))
                 return self.devices_status()
             if method == "POST":
+                person = str(body.get("person") or "")
+                known = self._device_names()
+                if person:
+                    found = people.find(person)
+                    if found is None:
+                        return self.json(404, {"error": "Personne introuvable"})
+                    # Un nouvel écran suit les mêmes règles que les autres écrans de cette personne.
+                    others = [d for d in self.devices.list() if d["id"] in found["devices"]]
+                    for key in ("quality_profile", "schedule_start", "schedule_end"):
+                        if others:
+                            body.setdefault(key, others[0].get(key, ""))
                 created = self.devices.create(
                     body.get("name"), body.get("playlist", ""), body.get("username"),
                     body.get("priority", "normal"), body.get("ip", ""), body.get("links", "lan"),
@@ -743,14 +758,14 @@ class WebHandler(BaseHTTPRequestHandler):
                     body.get("quality_profile", ""),
                     body.get("max_connections", 0),
                 )
+                if person:
+                    if others and all(d.get("paused") for d in others):
+                        created = self.devices.update(created["id"], {"paused": True})
+                    self._save_person(person, {"devices": [*found["devices"], created["id"]]},
+                                      {**known, created["id"]: created["name"]})
                 self._auto_backup()
                 return self.json(201, created)
-            updated = self.devices.update(device_id, body)
-            if self.streams is not None:
-                if device_is_blocked(updated):
-                    self.streams.stop_device(device_id)
-                elif int(updated.get("max_connections") or 0) > 0:
-                    self.streams.enforce_device_limit(device_id, int(updated["max_connections"]))
+            updated = self._update_device(device_id, body)
             self._auto_backup()
             return self.json(200, updated)
         except KeyError:
@@ -759,6 +774,90 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.json(400, {"error": str(exc)})
         except RuntimeError as exc:
             return self.json(500, {"error": str(exc)})
+
+    def _update_device(self, device_id: str, body: dict) -> dict:
+        """Modifie un appareil et arrête aussitôt ses lectures si elles ne sont plus permises."""
+        updated = self.devices.update(device_id, body)
+        if self.streams is not None:
+            if device_is_blocked(updated):
+                self.streams.stop_device(device_id)
+            elif int(updated.get("max_connections") or 0) > 0:
+                self.streams.enforce_device_limit(device_id, int(updated["max_connections"]))
+        return updated
+
+    # ----------------------------------------------------------- personnes
+    def _device_names(self) -> dict[str, str]:
+        return {d["id"]: d["name"] for d in self.devices.list()} if self.devices is not None else {}
+
+    def _provider_of_playlist(self, slug: str) -> str:
+        saved = self.store.get(slug) if slug else None
+        return str((saved or {}).get("provider") or "1")
+
+    def _home_provider(self, device_ids: list[str]) -> str:
+        """Abonnement d'une personne : celui de la playlist de son premier appareil."""
+        devices = {d["id"]: d for d in self.devices.list()} if self.devices is not None else {}
+        device = next((devices[i] for i in device_ids if i in devices), None)
+        if device is None:
+            return "1"
+        return self._provider_of_playlist(device["playlist"]) if device.get("playlist") else str(device.get("profile") or "1")
+
+    def people_status(self) -> None:
+        """Personnes, leur abonnement, leur connexion réservée et leurs dernières lectures."""
+        try:
+            names = self._device_names()
+        except RuntimeError:
+            return self.json(500, {"error": "devices.json illisible : vérifie le dossier /data"})
+        history = self.streams.history() if self.streams is not None else []
+        rows, art = [], {}
+        for person in people.listing():
+            person["devices"] = [d for d in person["devices"] if d in names]
+            person["provider"] = person["reserved"][0] if person["reserved"] else self._home_provider(person["devices"])
+            person["recent"] = people.recent(history, {d: names[d] for d in person["devices"]})
+            for entry in person["recent"]:
+                key = (entry["kind"], entry["item_id"])
+                if key not in art:
+                    art[key] = self._stream_logo(*key)
+                entry["logo"] = art[key]
+            rows.append(person)
+        return self.json(200, {"people": rows, "reservations": settings.reservations()})
+
+    def _save_person(self, name: str, body: dict, known: dict[str, str]) -> dict:
+        new_home = self._provider_of_playlist(str(body["playlist"])) if body.get("playlist") else ""
+        person, _ = people.save(name, body, known=known, home=self._home_provider, new_home=new_home,
+                                capacity=self._provider_max_connections)
+        return person
+
+    def person_write(self, method: str, name: str) -> None:
+        """Crée, modifie ou oublie une personne. Les réglages communs vont à tous ses appareils."""
+        if method == "DELETE":
+            if not self.same_origin():
+                return
+            return self.json(200, {"deleted": True}) if people.delete(name) else self.json(404, {"error": "Personne introuvable"})
+        body = self.read_payload()
+        if body is None:
+            return
+        try:
+            known = self._device_names()
+            patch = {k: body[k] for k in people.DEVICE_KEYS if k in body}
+            if patch:
+                self.devices.check(patch)          # avant toute écriture : jamais de réglage à moitié appliqué
+            person = self._save_person("" if method == "POST" else name, body, known)
+            if patch:
+                for device_id in person["devices"]:
+                    self._update_device(device_id, patch)
+                self._auto_backup()
+            if self.streams is not None and ({"reserved", "devices", "playlist"} & body.keys()):
+                for provider in settings.seats():
+                    self.streams.enforce_seats(provider)
+            return self.json(201 if method == "POST" else 200, person)
+        except KeyError:
+            return self.json(404, {"error": "Personne introuvable"})
+        except (InvalidDevice, ValueError) as exc:
+            return self.json(400, {"error": str(exc)})
+        except RuntimeError as exc:
+            return self.json(500, {"error": str(exc)})
+        except OSError:
+            return self.json(500, {"error": "Impossible d'enregistrer /data/settings.json"})
 
     def device_qr(self, device_id: str, qs: dict) -> None:
         """Génère un QR code SVG local pour configurer rapidement un appareil (URL M3U ou serveur Xtream)."""
@@ -923,13 +1022,16 @@ class WebHandler(BaseHTTPRequestHandler):
         return self.json(200, {"started_at": int(started), "seconds": round(time.time() - started, 1),
                                "version": __version__, "results": results})
 
+    def _stream_logo(self, kind: str, item_id: str) -> str:
+        item = None if kind in ("movie", "series") else self.api.lookup("live", item_id)
+        return best_logo(item, self.api.kind_state("live").categories or {}) if item else ""
+
     def streams_status(self, profile: str = "") -> dict:
         if self.streams is None:
             return {"limit": 0, "auto": False, "takeover": False, "streams": []}
         streams = self.streams.list()
         for s in streams:
-            item = None if s["kind"] in ("movie", "series") else self.api.lookup("live", s["item_id"])
-            s["logo"] = best_logo(item, self.api.kind_state("live").categories or {}) if item else ""
+            s["logo"] = self._stream_logo(s["kind"], s["item_id"])
         if profile:
             streams = [s for s in streams if str(s.get("provider")) == profile]
         return {"limit": self.streams.limit(profile or "1"), "auto": self.config.max_connections < 0,
@@ -1130,6 +1232,8 @@ class WebHandler(BaseHTTPRequestHandler):
             if len(providers) > 1:
                 data["providers"] = providers
             data["seats"] = settings.seats()
+            data["connections"] = {str(i): self._provider_max_connections(i)
+                                   for i in getattr(self.api, "indices", None) or [1]}
         return data
 
     def playlist_preview(self) -> None:
@@ -1270,6 +1374,8 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.group_channels()
         if path == "/api/devices":
             return self.device_write("POST", None)
+        if path == "/api/people":
+            return self.person_write("POST", "")
         if path == "/api/providers/probe":
             return self.provider_probe()
         if path == "/api/providers":
@@ -1357,6 +1463,9 @@ class WebHandler(BaseHTTPRequestHandler):
         device = DEVICE_API.fullmatch(urlsplit(self.path).path)
         if device:
             return self.device_write("PUT", device.group(1))
+        person = PERSON_API.fullmatch(urlsplit(self.path).path)
+        if person:
+            return self.person_write("PUT", unquote(person.group(1)))
         provider = PROVIDER_API.fullmatch(urlsplit(self.path).path)
         if provider:
             return self.provider_write("PUT", int(provider.group(1)))
@@ -1739,7 +1848,8 @@ class WebHandler(BaseHTTPRequestHandler):
     def now_on_tv(self, qs: dict[str, list[str]]) -> None:
         """« En ce moment à la TV » : programme à l'instant ``at`` (défaut : maintenant) et suivant,
         pour les chaînes d'une playlist (favoris et « Mes groupes » d'abord) ; ``q`` : recherche (7 jours) ;
-        ``airing=N`` : seulement les N premières chaînes dont le programme en cours est connu."""
+        ``airing=N`` : seulement les N premières chaînes dont le programme en cours est connu ;
+        ``ids=1,2`` : seulement ces chaînes."""
         slug = qs.get("slug", [""])[0]
         if not SLUG_RE.fullmatch(slug or ""):
             return self.json(400, {"error": "Playlist invalide"})
@@ -1767,7 +1877,10 @@ class WebHandler(BaseHTTPRequestHandler):
         favorites = set(saved.get("favorites") or [])
         names = saved.get("group_names") or {}
         channels, results = [], []
+        wanted = set(qs.get("ids", [""])[0].split(",")) - {""}
         for channel, group in ordered:
+            if wanted and not wanted & {channel["stream_id"], *(channel.get("alternates") or [])}:
+                continue
             programmes = (schedule.get(xml_channel_id(channel).lower())
                           or schedule.get(f"xtream-{channel['stream_id']}") or [])
             info = {"id": channel["stream_id"], "name": channel["name"], "logo": display_logo(channel),
@@ -1775,6 +1888,8 @@ class WebHandler(BaseHTTPRequestHandler):
                     "mine": group.startswith(CUSTOM_PREFIX) or channel["stream_id"] in favorites}
             if channel.get("alternates"):
                 # Versions de secours de la chaîne (doublons masqués), dans l'ordre d'essai de la bascule.
+                if wanted:
+                    info["ids"] = [channel["stream_id"], *channel["alternates"]]
                 info["backups"] = [(self.api.lookup("live", sid) or {}).get("name") or sid for sid in channel["alternates"]]
             if query:
                 for start, stop, title, desc in programmes:
@@ -1858,6 +1973,9 @@ class WebHandler(BaseHTTPRequestHandler):
         device = DEVICE_API.fullmatch(path)
         if device:
             return self.device_write("DELETE", device.group(1))
+        person = PERSON_API.fullmatch(path)
+        if person:
+            return self.person_write("DELETE", unquote(person.group(1)))
         provider = PROVIDER_API.fullmatch(path)
         if provider:
             return self.provider_write("DELETE", int(provider.group(1)))

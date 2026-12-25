@@ -570,7 +570,7 @@ class StreamManager:
             return
         entry = {"started_at": int(session.started), "seconds": int(time.time() - session.started),
                  "kind": session.kind, "item_id": session.item_id, "label": session.channel or session.label,
-                 "device": session.device, "client": session.client, "switches": session.switches,
+                 "device": session.device, "device_id": str(session.device_id or ""), "client": session.client, "switches": session.switches,
                  "bytes": session.bytes, "provider": str(session.provider),
                  "profile": str(session.consumer_profile or session.provider)}
         with self._history_lock:
