@@ -2,6 +2,11 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.47.2] — 2026-12-25
+
+### Nouveauté
+- **La bascule automatique surveille aussi le son.** Elle ne regardait que l'image. Si le son disparaît environ 10 secondes alors que l'image continue, ou si l'horloge du son s'écarte de plus de 5 secondes de celle de l'image, la chaîne passe à une autre version, comme pour une image figée. Demande l'option « Changer de version si une chaîne coupe » et au moins une version de secours. Un silence envoyé par la chaîne elle-même ne peut pas être détecté.
+
 ## [3.47.1] — 2026-12-25
 
 ### Correction

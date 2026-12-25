@@ -1162,34 +1162,57 @@ def _extract_pat_pmt(aligned: bytes) -> tuple[bytes, bytes, int]:
 
 
 _VIDEO_STREAM_TYPES = frozenset({0x01, 0x02, 0x10, 0x1B, 0x24, 0x42, 0xEA})
+_AUDIO_STREAM_TYPES = frozenset({0x03, 0x04, 0x0F, 0x11, 0x81, 0x84, 0x87})  # MP2, AAC, AC-3, E-AC-3
+_AUDIO_DESCRIPTORS = frozenset({0x6A, 0x7A, 0x7B, 0x7C})   # données privées (type 0x06) : AC-3, E-AC-3, DTS, AAC
+_PTS_WRAP = 1 << 33
+
+
+def _pes_pts(data: bytes, pos: int) -> int:
+    """Horodatage (90 kHz) d'un en-tête PES commençant à ``pos`` ; 0 s'il est absent ou invalide."""
+    if (data[pos + 6] & 0xC0) != 0x80 or data[pos + 8] < 5 or not data[pos + 7] & 0x80:
+        return 0
+    b0, b1, b2, b3, b4 = data[pos + 9:pos + 14]
+    if not (b0 & 0x01 and b2 & 0x01 and b4 & 0x01):
+        return 0
+    return ((b0 & 0x0E) << 29) | (b1 << 22) | ((b2 & 0xFE) << 14) | (b3 << 7) | ((b4 & 0xFE) >> 1)
+
 
 
 class TsFreezeDetector:
     """Garde-fou MPEG-TS léger (100 % stdlib) détectant un flux live figé même quand des octets arrivent.
 
-    Détecte 4 pannes réelles d'encodeur/fournisseur qui échappent au timeout TCP :
+    Détecte des pannes réelles d'encodeur/fournisseur qui échappent au timeout TCP :
     1. ``null`` : ≥ 95 % de paquets nuls (PID 0x1FFF) ou PSI seuls pendant ``freeze_seconds`` ;
     2. ``no-video`` : PID vidéo annoncé par la PMT (ou observé) mais 0 paquet vidéo pendant ``freeze_seconds`` ;
     3. ``pts`` : horodatages PTS vidéo figés ou bouclant sur le même tampon pendant ``freeze_seconds`` ;
     4. ``low-bitrate`` : flux vidéo tombé sous 16 Ko/s (~128 kbit/s) dès le départ ou en cours de lecture
-       pendant ``low_bitrate_seconds`` (les radios sans PID vidéo ne sont jamais concernées).
+       pendant ``low_bitrate_seconds`` (les radios sans PID vidéo ne sont jamais concernées) ;
+    5. ``no-audio`` : le son, présent jusque-là, a disparu depuis ``freeze_seconds / 2`` alors que l'image continue ;
+    6. ``audio-shift`` : les horloges du son et de l'image s'écartent de plus de 5 s pendant autant de temps.
 
     Inerte sur les payloads non-MPEG-TS ou trop courts (< 20 paquets 0x47 alignés).
     """
 
     MIN_TS_PACKETS = 20
     MAX_SCAN_PACKETS = 192       # ~36 Ko par échantillon en régime nominal (< 0,15 ms CPU)
+    MAX_AUDIO_SHIFT = 5          # secondes d'écart entre le son et l'image (normal : moins de 2)
     MAX_SEEN_PTS = 2000          # ~40–80 s de PTS uniques (résolution 10 ms)
     MIN_VIDEO_BITRATE_BPS = 16 * 1024
 
     def __init__(self, *, freeze_seconds: float = 20.0, low_bitrate_seconds: float = 22.0,
                  min_bitrate_bps: float = MIN_VIDEO_BITRATE_BPS, sample_interval: float = 0.35):
         self.freeze_seconds = max(1.0, float(freeze_seconds))
+        self.audio_seconds = max(1.0, self.freeze_seconds / 2)   # sans son, inutile d'attendre aussi longtemps
         self.low_bitrate_seconds = max(self.freeze_seconds, float(low_bitrate_seconds))
         self.min_bitrate_bps = max(1024.0, float(min_bitrate_bps))
         self.sample_interval = max(0.0, float(sample_interval))
         self.pmt_pid = -1
         self.video_pids: set[int] = set()
+        self.audio_pids: set[int] = set()
+        self._pmt_parsed = False
+        self._last_audio_pkt_at = 0.0        # 0 : aucun son entendu, rien à surveiller
+        self._video_pts = self._audio_pts = 0
+        self._shifted_since = 0.0
         self.ts_packets = 0
         self.has_seen_pts = False
         self.reason = ""
@@ -1218,7 +1241,7 @@ class TsFreezeDetector:
         span = max(1.0, min(6.0, now - max(self._started_at, cutoff)))
         return sum(b for _, b in self._bytes_window) / span
 
-    def _parse_pmt_video_pids(self, data: bytes, off: int) -> None:
+    def _parse_pmt_pids(self, data: bytes, off: int) -> None:
         afc = (data[off + 3] >> 4) & 0x03
         if not (data[off + 1] & 0x40) or afc not in (1, 3):
             return
@@ -1242,7 +1265,20 @@ class TsFreezeDetector:
             es_len = ((data[q + 3] & 0x0F) << 8) | data[q + 4]
             if stype in _VIDEO_STREAM_TYPES and 0 < epid < 0x1FFF:
                 self.video_pids.add(epid)
+            elif 0 < epid < 0x1FFF and (stype in _AUDIO_STREAM_TYPES or (
+                    stype == 0x06 and self._has_audio_descriptor(data[q + 5:min(q + 5 + es_len, sec_end)]))):
+                self.audio_pids.add(epid)
             q += 5 + es_len
+        self._pmt_parsed = True
+
+    @staticmethod
+    def _has_audio_descriptor(info: bytes) -> bool:
+        pos = 0
+        while pos + 2 <= len(info):
+            if info[pos] in _AUDIO_DESCRIPTORS:
+                return True
+            pos += 2 + info[pos + 1]
+        return False
 
     def feed(self, chunk: bytes, *, now: float | None = None) -> str:
         """Analyse un bloc entrant. Retourne ``""`` si sain ou la raison du gel détecté."""
@@ -1261,6 +1297,7 @@ class TsFreezeDetector:
             self.ts_packets >= 200
             and (not self.has_seen_pts or (self._last_fresh_pts_at > 0 and (now - self._last_fresh_pts_at) < 2.0))
             and (not self.video_pids or (self._last_video_pkt_at > 0 and (now - self._last_video_pkt_at) < 2.0))
+            and (not self._last_audio_pkt_at or (now - self._last_audio_pkt_at) < 2.0)
         )
         if recently_healthy and len(chunk) >= 32 * 1024 and (now - self._last_scan_at) < self.sample_interval:
             return ""
@@ -1279,6 +1316,7 @@ class TsFreezeDetector:
         scanned = 0
         null_or_psi = 0
         video_pkts = 0
+        audio_pkts = 0
         for off in range(0, limit, 188):
             if aligned[off] != 0x47:
                 break
@@ -1293,8 +1331,8 @@ class TsFreezeDetector:
                 continue
             if pid == self.pmt_pid:
                 null_or_psi += 1
-                if not self.video_pids:
-                    self._parse_pmt_video_pids(aligned, off)
+                if not self._pmt_parsed:
+                    self._parse_pmt_pids(aligned, off)
                 continue
             pusi = bool(aligned[off + 1] & 0x40)
             afc = (aligned[off + 3] >> 4) & 0x03
@@ -1307,31 +1345,27 @@ class TsFreezeDetector:
                     stream_id = aligned[pos + 3]
                     if 0xE0 <= stream_id <= 0xEF:
                         self.video_pids.add(pid)
-                        if (aligned[pos + 6] & 0xC0) == 0x80 and aligned[pos + 8] >= 5:
-                            pts_flags = (aligned[pos + 7] >> 6) & 0x03
-                            if pts_flags & 0x02:
-                                b0 = aligned[pos + 9]
-                                b1 = aligned[pos + 10]
-                                b2 = aligned[pos + 11]
-                                b3 = aligned[pos + 12]
-                                b4 = aligned[pos + 13]
-                                if (b0 & 0x01) and (b2 & 0x01) and (b4 & 0x01):
-                                    pts = (((b0 & 0x0E) << 29) | (b1 << 22) | ((b2 & 0xFE) << 14)
-                                           | (b3 << 7) | ((b4 & 0xFE) >> 1))
-                                    # Ignorer PTS == 0 (remuxeurs IPTV sans horodatage réel sur flux pourtant lisible)
-                                    if pts > 0:
-                                        bucket = pts // 900  # résolution 10 ms
-                                        self.has_seen_pts = True
-                                        if bucket not in self._seen_pts_set:
-                                            self._seen_pts_set.add(bucket)
-                                            self._seen_pts_fifo.append(bucket)
-                                            if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
-                                                self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
-                                            self._last_fresh_pts_at = now
-                                        elif self._last_fresh_pts_at == 0.0:
-                                            self._last_fresh_pts_at = now
+                        pts = _pes_pts(aligned, pos)
+                        # Ignorer PTS == 0 (remuxeurs IPTV sans horodatage réel sur flux pourtant lisible)
+                        if pts > 0:
+                            self._video_pts = pts
+                            bucket = pts // 900  # résolution 10 ms
+                            self.has_seen_pts = True
+                            if bucket not in self._seen_pts_set:
+                                self._seen_pts_set.add(bucket)
+                                self._seen_pts_fifo.append(bucket)
+                                if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
+                                    self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
+                                self._last_fresh_pts_at = now
+                            elif self._last_fresh_pts_at == 0.0:
+                                self._last_fresh_pts_at = now
+                    elif 0xC0 <= stream_id <= 0xDF or pid in self.audio_pids:
+                        self.audio_pids.add(pid)
+                        self._audio_pts = _pes_pts(aligned, pos) or self._audio_pts
             if pid in self.video_pids:
                 video_pkts += 1
+            elif pid in self.audio_pids:
+                audio_pkts += 1
 
         self.ts_packets += scanned
         if self.ts_packets < self.MIN_TS_PACKETS:
@@ -1365,7 +1399,23 @@ class TsFreezeDetector:
                 self.reason = "pts"
                 return self.reason
 
-        # 4) Débit vidéo effondré (< 16 Ko/s) dès le début ou en cours de lecture (radios exclues)
+        # 4) L'image continue mais le son a disparu, ou son horloge s'est écartée de celle de l'image
+        if audio_pkts:
+            self._last_audio_pkt_at = now
+        elif self._last_audio_pkt_at and self.video_pids and now - self._last_audio_pkt_at >= self.audio_seconds:
+            self.reason = "no-audio"
+            return self.reason
+        if self._video_pts and self._audio_pts:
+            gap = abs(self._video_pts - self._audio_pts)
+            if min(gap, _PTS_WRAP - gap) < self.MAX_AUDIO_SHIFT * 90000:
+                self._shifted_since = 0.0
+            elif self._shifted_since == 0.0:
+                self._shifted_since = now
+            elif now - self._shifted_since >= self.audio_seconds:
+                self.reason = "audio-shift"
+                return self.reason
+
+        # 5) Débit vidéo effondré (< 16 Ko/s) dès le début ou en cours de lecture (radios exclues)
         if self.video_pids and (now - self._started_at) >= min(4.0, self.low_bitrate_seconds * 0.5):
             if rate < self.min_bitrate_bps:
                 if self._low_rate_since == 0.0:
