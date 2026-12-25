@@ -61,6 +61,9 @@ PROVIDER_API = re.compile(r"^/api/providers/([2-9])$")
 MIX_API = re.compile(r"^/api/providers/([1-9])/mix$")
 CREDENTIALS_API = re.compile(r"^/api/providers/([1-9])/credentials$")
 BACKUP_API = re.compile(r"^/api/backups/(backup-\d{8}-\d{6}(?:-\d{1,3})?\.json)$")
+# Adresses qui changent la configuration : l'état est copié avant (voir ``_copy_before``).
+CHANGE_API = re.compile(r"^/api/(?:settings|(?:playlists|devices|people|providers)"
+                        r"(?:/(?!(?:preview|group-channels|probe)$).+)?)$")
 CSP = (
     "default-src 'none'; style-src 'self'; font-src 'self'; script-src 'self'; connect-src 'self'{players}; "
     "media-src 'self' blob:{players}; img-src 'self' data: http: https:; base-uri 'none'; form-action 'none'; "
@@ -610,6 +613,7 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.json(400, {"error": str(exc)})
         except OSError:
             return self.json(500, {"error": "Impossible d'enregistrer /data/settings.json"})
+        self._auto_backup()
         mix_set = settings.mixable()
         aux_set = settings.aux_providers()
         return self.json(200, {
@@ -642,6 +646,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     settings.set_aux(index, False)
                     settings.clear_reservations_for(index)
                 self.reload_providers()
+                self._auto_backup()
                 return self.json(200, {"deleted": True})
             current = next((p for p in store.list() if p["index"] == index), None) if index else None
             if method == "PUT" and current is None:
@@ -689,6 +694,7 @@ class WebHandler(BaseHTTPRequestHandler):
                         settings.set_mixable(index, bool(body.get("mixable")))
                     self._apply_sharing(index, body, people, probed_max or self._provider_max_connections(index))
             self.reload_providers()
+            self._auto_backup()
             pub = provider_store.public(entry)
             pub["aux"] = str(entry["index"]) in settings.aux_providers() and entry["index"] != 1
             pub["max_connections"] = probed_max or self._provider_max_connections(entry["index"])
@@ -832,7 +838,10 @@ class WebHandler(BaseHTTPRequestHandler):
         if method == "DELETE":
             if not self.same_origin():
                 return
-            return self.json(200, {"deleted": True}) if people.delete(name) else self.json(404, {"error": "Personne introuvable"})
+            if not people.delete(name):
+                return self.json(404, {"error": "Personne introuvable"})
+            self._auto_backup()
+            return self.json(200, {"deleted": True})
         body = self.read_payload()
         if body is None:
             return
@@ -845,7 +854,7 @@ class WebHandler(BaseHTTPRequestHandler):
             if patch:
                 for device_id in person["devices"]:
                     self._update_device(device_id, patch)
-                self._auto_backup()
+            self._auto_backup()
             if self.streams is not None and ({"reserved", "devices", "playlist"} & body.keys()):
                 for provider in settings.seats():
                     self.streams.enforce_seats(provider)
@@ -907,6 +916,15 @@ class WebHandler(BaseHTTPRequestHandler):
             self._backup_mgr().create(self.store, self.devices, reason=reason, min_interval=min_interval)
         except Exception:
             pass
+
+    def _copy_before(self) -> None:
+        """Copie de l'état avant un changement (au plus une par heure)."""
+        if self.headers.get("X-Requested-With") != "XtreamM3ULocal" or not CHANGE_API.fullmatch(urlsplit(self.path).path):
+            return
+        try:
+            self._backup_mgr().before_change(self.store, self.devices)
+        except Exception:
+            LOG.warning("Copie avant changement impossible", exc_info=True)
 
     def _security_guards(self) -> list[access.FailureGuard]:
         guards = []
@@ -974,7 +992,8 @@ class WebHandler(BaseHTTPRequestHandler):
             with self.store._lock:
                 document = {"generator": f"Xtream M3U Local {__version__}", "format": 1,
                             "exported_at": int(time.time()), "playlists": self.store.list(),
-                            "devices": self.devices.export() if self.devices is not None else None}
+                            "devices": self.devices.export() if self.devices is not None else None,
+                            "sharing": restoration.sharing(self.config.data_dir)}
         except RuntimeError:
             return self.json(500, {"error": "Sauvegarde illisible dans /data"})
         data = json.dumps(document, ensure_ascii=False, indent=1).encode("utf-8")
@@ -996,6 +1015,7 @@ class WebHandler(BaseHTTPRequestHandler):
         body = self.read_payload()
         if body is None:
             return
+        before = self._device_names() if body.get("dry_run") is not True else {}
         try:
             result = restoration.restore(self._backup_mgr(), self.store, self.devices, body, local=local)
         except restoration.RestoreConflict as exc:
@@ -1009,7 +1029,22 @@ class WebHandler(BaseHTTPRequestHandler):
         except OSError:
             LOG.exception("Échec du stockage lors de la restauration")
             return self.json(500, {"error": "Échec de la restauration. Vérifie le stockage et le journal du serveur."})
+        if body.get("dry_run") is not True:
+            if local and body.get("exact") is True and self.providers_editable():
+                self.reload_providers()
+            self._apply_rights(before)
         return self.json(200, result)
+
+    def _apply_rights(self, before: dict[str, str]) -> None:
+        """Après une restauration, arrête les lectures qui ne sont plus permises."""
+        if self.streams is None or self.devices is None:
+            return
+        now = {d["id"]: d for d in self.devices.list()}
+        for device_id in {*before, *now}:
+            if device_id not in now or device_is_blocked(now[device_id]):
+                self.streams.stop_device(device_id)
+        for provider in settings.seats():
+            self.streams.enforce_seats(provider)
 
     def diagnostic(self) -> None:
         if not self.same_origin():
@@ -1365,6 +1400,7 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.check_auth():
             return
+        self._copy_before()
         path = urlsplit(self.path).path
         if path == "/api/epg/refresh":
             return self.refresh_epg()
@@ -1460,6 +1496,7 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         if not self.check_auth():
             return
+        self._copy_before()
         device = DEVICE_API.fullmatch(urlsplit(self.path).path)
         if device:
             return self.device_write("PUT", device.group(1))
@@ -1966,6 +2003,7 @@ class WebHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self.check_auth():
             return
+        self._copy_before()
         path = urlsplit(self.path).path
         backup = BACKUP_API.fullmatch(path)
         if backup:

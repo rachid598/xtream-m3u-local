@@ -8,13 +8,16 @@ import secrets
 import tempfile
 from pathlib import Path
 
-from .backups import BackupManager
+from . import provider_store, settings
+from .backups import BackupManager, PRIVATE_FILES, read_private
 from .custom import InvalidPlaylist, PlaylistStore
 from .devices import DeviceStore, InvalidDevice, MAX_DEVICES
 
 _REVISION_KEY = secrets.token_bytes(32)
 _PENDING = ".restore-pending"
-_FILES = ("playlists.json", "devices.json")
+_FILES = ("playlists.json", "devices.json", *PRIVATE_FILES)
+# Partage des connexions emporté dans le fichier à télécharger : ni adresse, ni code, ni réglage d'accès.
+SHARING = ("people", "seats", "reservations", "mixable", "aux_providers")
 
 
 class RestoreConflict(ValueError):
@@ -48,7 +51,61 @@ def recover(data_dir: str | Path) -> None:
         _sync(root)
 
 
-def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], config: dict | None) -> None:
+def sharing(data_dir: str | Path) -> dict:
+    """Personnes et partage des connexions, pour la sauvegarde à télécharger."""
+    values = settings.Settings(str(data_dir)).get()
+    return {key: values[key] for key in SHARING}
+
+
+def _with_sharing(current: dict | None, raw: object, device_ids: set[str]) -> dict:
+    """Réglages actuels avec les personnes et le partage d'une sauvegarde, sans appareil inconnu."""
+    if not isinstance(raw, dict):
+        raise InvalidPlaylist("Cette sauvegarde ne contient pas les personnes.")
+    seats = {k: [{**p, "devices": [d for d in p["devices"] if d in device_ids]} for p in rows]
+             for k, rows in settings._seats(raw.get("seats")).items()}
+    seats = settings._seats(seats)
+    people = [{**p, "devices": [d for d in p["devices"] if d in device_ids]}
+              for p in settings._people(raw.get("people"), settings._seats(raw.get("seats")))]
+    return {**(current or {}), "seats": seats, "people": settings._people(people, seats),
+            "reservations": settings._reservations(raw.get("reservations")),
+            "mixable": settings._indices(raw.get("mixable")),
+            "aux_providers": [i for i in settings._indices(raw.get("aux_providers")) if i != 1]}
+
+
+def _check_private(raw: object) -> dict:
+    """Partie privée d'une copie locale, vérifiée avant toute écriture."""
+    if not isinstance(raw, dict) or set(raw) != set(PRIVATE_FILES):
+        raise InvalidPlaylist("Cette copie date d'avant la 4.1 : elle ne contient ni les personnes ni les abonnements.")
+    saved, providers = raw["settings.json"], raw["providers.json"]
+    if saved is not None and not isinstance(saved, dict):
+        raise InvalidPlaylist("Réglages illisibles dans cette copie")
+    if providers is not None and not (isinstance(providers, dict) and isinstance(providers.get("providers"), list)
+                                      and all(isinstance(p, dict) for p in providers["providers"])):
+        raise InvalidPlaylist("Abonnements illisibles dans cette copie")
+    return raw
+
+
+def _people_rows(saved: dict | None) -> list[dict]:
+    saved = saved or {}
+    seats = settings._seats(saved.get("seats"))
+    held = {p["name"]: k for k, rows in seats.items() for p in rows}
+    return [{**p, "reserved": held.get(p["name"], "")} for p in settings._people(saved.get("people"), seats)]
+
+
+def _provider_rows(saved: dict | None) -> list[dict]:
+    return [{**p, "index": p.get("index"), "name": str(p.get("name") or "")} for p in (saved or {}).get("providers") or []]
+
+
+def _forget_caches(root: Path) -> None:
+    """Les réglages et les abonnements sont relus depuis le disque après un remplacement des fichiers."""
+    for holder in (settings.current(), provider_store.current()):
+        if holder is not None and holder.path.parent == root:
+            holder._cache = None
+
+
+def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], config: dict | None,
+             private: dict | None = None) -> None:
+    """``private`` : contenu de ``PRIVATE_FILES`` à remplacer (``None`` pour un fichier à retirer)."""
     root = store.path.parent
     journal = root / _PENDING
     if journal.exists():
@@ -59,7 +116,16 @@ def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], 
         staged._write(playlists)
         if config is not None:
             DeviceStore(str(stage))._write(config)
-        files = _FILES if config is not None else _FILES[:1]
+        private = private or {}
+        for name, content in private.items():
+            if content is None:
+                continue
+            fd = os.open(stage / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(content, handle, ensure_ascii=False, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+        files = ["playlists.json", *(["devices.json"] if config is not None else []), *private]
         for name in files:
             path = root / name
             if path.exists():
@@ -69,7 +135,7 @@ def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], 
                     dst.write(src.read())
                     dst.flush()
                     os.fsync(dst.fileno())
-                os.chmod(previous, 0o600 if name == "devices.json" else 0o644)
+                os.chmod(previous, 0o644 if name == "playlists.json" else 0o600)
             else:
                 (stage / (name + ".absent")).touch()
         store.backup_previous()
@@ -78,7 +144,10 @@ def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], 
         try:
             _sync(root)
             for name in files:
-                os.replace(journal / name, root / name)
+                if name in private and private[name] is None:
+                    (root / name).unlink(missing_ok=True)
+                else:
+                    os.replace(journal / name, root / name)
             _sync(root)
             # Une fois le journal retiré, les deux nouvelles versions sont en place.
             os.replace(journal, stage)
@@ -87,6 +156,7 @@ def _publish(store: PlaylistStore, devices: DeviceStore, playlists: list[dict], 
             raise
         finally:
             devices._cache = None
+            _forget_caches(root)
         _sync(root)
 
 
@@ -130,6 +200,11 @@ def _changes(before: list, after: list, key: str, fields: tuple) -> list:
 def restore(manager: BackupManager, store: PlaylistStore, devices: DeviceStore,
             body: dict, *, local: bool = False) -> dict:
     """Garder le même ordre de verrouillage que BackupManager.create pour tout le cycle."""
+    # ``exact`` : revenir à une copie complète du serveur, sans rien mélanger avec l'état actuel.
+    exact = local and body.get("exact") is True
+    if exact:
+        body = {**{k: body[k] for k in ("name", "dry_run", "revision") if k in body},
+                "mode": "replace", "device_mode": "replace"}
     with manager._lock, store._lock, devices._lock:
         if not isinstance(body.get("dry_run", False), bool):
             raise InvalidPlaylist("Le choix de simulation doit être un booléen")
@@ -139,6 +214,15 @@ def restore(manager: BackupManager, store: PlaylistStore, devices: DeviceStore,
             raise InvalidPlaylist("Liste de playlists absente ou invalide dans la sauvegarde")
         mode = body.get("mode", "replace" if local else "merge")
         has_devices = backup.get("devices") is not None
+        root = store.path.parent
+        try:
+            private_now = read_private(root)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Réglages illisibles dans /data. Restauration annulée.") from exc
+        private = _check_private(backup.get("private")) if exact else {}
+        sharing_mode = body.get("sharing_mode", "keep")
+        if sharing_mode not in ("keep", "replace"):
+            raise InvalidPlaylist("Choix inconnu pour les personnes")
         device_mode = body.get("device_mode", mode if body.get("include_devices", local) and has_devices else "keep")
         if not has_devices and "device_mode" in body and device_mode != "keep":
             raise InvalidDevice("Cette sauvegarde ne contient pas d’appareils. Choisis de garder les appareils actuels.")
@@ -156,15 +240,26 @@ def restore(manager: BackupManager, store: PlaylistStore, devices: DeviceStore,
                 raise InvalidDevice("Affectation inconnue, relance la simulation")
             final[int(index)]["playlist"] = slug
         config = {**config, "devices": final}
-        detached = [i for i, d in enumerate(final) if d.get("playlist") and d["playlist"] not in slugs]
+        if sharing_mode == "replace":
+            private = {"settings.json": _with_sharing(private_now["settings.json"], backup.get("sharing"),
+                                                      {d["id"] for d in final if d.get("id")})}
+        detached = [] if exact else [i for i, d in enumerate(final) if d.get("playlist") and d["playlist"] not in slugs]
         device_rows = _changes(current["devices"], final, "username", ("name", "playlist"))
         playlist_rows = _changes(original, playlists, "slug", ("slug", "name"))
         # L'empreinte porte sur les entrées, avant réparation des anciens ID et dates manquants.
-        raw = json.dumps([original, current, backup, mode, device_mode, assignments],
+        raw = json.dumps([original, current, private_now, backup, mode, device_mode, sharing_mode, exact, assignments],
                          sort_keys=True, ensure_ascii=False).encode()
         revision = hmac.digest(_REVISION_KEY, raw, "sha256").hex()
         if body.get("dry_run") is True:
-            return {"revision": revision, "playlists": playlist_rows, "devices": device_rows,
+            extra = {}
+            if private:
+                extra["people"] = _changes(_people_rows(private_now["settings.json"]), _people_rows(private["settings.json"]),
+                                           "name", ("name",))
+            if "providers.json" in private:
+                extra["providers"] = _changes(_provider_rows(private_now["providers.json"]),
+                                              _provider_rows(private["providers.json"]), "index", ("name",))
+                extra["same"] = (original, current, private_now) == (playlists, config, private)
+            return {**extra, "has_sharing": isinstance(backup.get("sharing"), dict), "revision": revision, "playlists": playlist_rows, "devices": device_rows,
                     "detached": detached, "conflicts": conflicts, "has_devices": has_devices,
                     "token_changed": current["require_token"] != config["require_token"],
                     "requires_token": config["require_token"]}
@@ -173,16 +268,17 @@ def restore(manager: BackupManager, store: PlaylistStore, devices: DeviceStore,
         if detached:
             raise RestoreConflict("Des appareils perdraient leur playlist. Simule la restauration pour les réaffecter.")
         if ((original and not playlists) or any(row["action"] == "removed" for row in device_rows)
-                or assignments) and body.get("revision") != revision:
+                or assignments or private) and body.get("revision") != revision:
             raise RestoreConflict("Simule et confirme les suppressions ou réaffectations avant la restauration.")
         try:
             meta = manager.create(store, devices, reason="pre-restore", min_interval=0)
             copy = manager.read(meta["name"]) if meta else {}
-            if copy.get("playlists") != original or copy.get("devices") != current:
+            if (copy.get("playlists") != original or copy.get("devices") != current
+                    or copy.get("private") != private_now):
                 raise ValueError("Instantané incomplet")
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             raise RuntimeError("Copie de sécurité impossible à vérifier. Restauration annulée.") from exc
-        _publish(store, devices, playlists, config if config != current else None)
+        _publish(store, devices, playlists, config if config != current else None, private)
         if local:
             result["restored"] = name
         return result

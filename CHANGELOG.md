@@ -2,6 +2,17 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.1.0] — 2026-12-25
+
+### Nouveauté
+- **Revenir en arrière** (nouvelle interface, Réglages → Sauvegardes) : chaque copie du serveur est maintenant complète. Elle garde aussi les personnes, le partage des connexions, les réglages et les abonnements ajoutés dans l'interface. « Revenir à cette copie » montre ce qui va changer, copie l'état actuel, puis remet tout d'un coup. Une coupure pendant l'opération ne laisse jamais un mélange. Telegram et le tunnel Cloudflare ne sont pas touchés.
+- **Copie automatique avant chaque mise à jour**, faite au premier démarrage de la nouvelle version. Ces copies et celles que tu demandes ne sont plus chassées par les copies automatiques.
+- Le fichier à télécharger contient aussi les personnes et le partage des connexions, à reprendre ou non lors d'une restauration.
+- **Images numérotées** : chaque version publiée a son étiquette (`:4.1.0`), pour remettre une version précise sur Unraid.
+
+### Correction
+- Les copies automatiques étaient faites après un changement : une suppression par erreur pouvait n'avoir aucune copie juste avant. L'état est maintenant copié avant une série de changements (au plus une copie par heure), et aussi pour les personnes, les abonnements et les réglages.
+
 ## [4.0.0] — 2026-12-25
 
 ### Nouveauté
