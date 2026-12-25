@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
-from .httputil import (ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
+from .httputil import (CancellableOpen, ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
                        gzip_stream, runtime_metrics, tune_stream_socket)
 from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, quality as channel_quality, select_items
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
@@ -174,6 +174,10 @@ LOOPBACK = access.parse_networks("127.0.0.1/32, ::1/128")   # cloudflared tourne
 
 # Le fournisseur refuse une connexion de plus (abonnement déjà utilisé ailleurs) : 429, 458, 509.
 BUSY_CODES = (429, 458, 509)
+# Zapping : le fournisseur met parfois quelques secondes à libérer la connexion que l'on vient de fermer.
+# Pendant ce délai, un refus « abonnement occupé » est réessayé au lieu de bloquer tout l'abonnement.
+ZAP_RETRY_SECONDS = 8.0
+ZAP_RETRY_MULTI_SECONDS = 3.0   # un autre abonnement peut prendre le relais : on insiste moins
 BUSY_PAUSE = 30     # secondes sans redemander le fournisseur après un refus (réessais rapides des lecteurs)
 
 CALM_AFTER_429 = 600      # catalogue en cache gardé (pas de rafraîchissement) 10 min après un 429
@@ -1457,6 +1461,52 @@ class Handler(BaseHTTPRequestHandler):
                     exc.code, pause)
         return pause
 
+    def retry_after_zap(self, session, provider: str, opener, *, budget: float = ZAP_RETRY_SECONDS):
+        """Exécute ``opener()`` ; réessaie un refus « occupé » tant qu'il s'explique par notre propre zapping.
+
+        Sans connexion fermée récemment par nous, ou si le fournisseur impose une attente plus longue
+        (``Retry-After``), le refus est transmis aussitôt : l'abonnement est vraiment utilisé ailleurs.
+        """
+        delay = 0.3
+        while True:
+            try:
+                return opener()
+            except HTTPError as exc:
+                if exc.code not in BUSY_CODES or session.cancelled.is_set():
+                    raise
+                left = budget - self.streams.freed_ago(provider)
+                try:
+                    imposed = float((exc.headers or {}).get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    imposed = 0.0
+                pause = max(delay, imposed)
+                if pause > left:
+                    raise
+                exc.close()
+            LOG.info("Connexion précédente pas encore libérée par le fournisseur : nouvel essai dans %.1f s", pause)
+            if session.cancelled.wait(pause):
+                raise ConnectionAbortedError("lecture remplacée")
+            delay = min(delay * 1.5, 1.0)
+
+    def open_upstream(self, request: Request, session, *, provider: str, timeout: float,
+                      budget: float = ZAP_RETRY_SECONDS):
+        """Ouvre un flux fournisseur pour ``session`` : annulable par un zapping, tolérant juste après un zapping."""
+        self.streams.note_freed(session.slot_provider)   # version précédente de cette même lecture
+        session.slot_provider = ""
+
+        def attempt():
+            scope = CancellableOpen()
+            session.slot_provider = str(provider)
+            session.attach(scope.cancel)
+            try:
+                return scope.open(request, timeout=timeout)
+            except HTTPError as exc:
+                if exc.code in BUSY_CODES:
+                    session.slot_provider = ""           # refusé : aucune connexion occupée
+                raise
+
+        return self.retry_after_zap(session, provider, attempt, budget=budget)
+
     def send_busy(self, wait: int, code: int | None = None, *, head_only: bool = False) -> None:
         detail = f" (HTTP {code})" if code else ""
         message = (f"Abonnement occupé : le fournisseur refuse une connexion de plus{detail}. Une autre lecture "
@@ -1555,6 +1605,15 @@ class Handler(BaseHTTPRequestHandler):
                 return item["name"]
         return {"series": "Épisode", "movie": "Film"}.get(kind, "Chaîne") + f" {item_id}"
 
+    def send_replaced(self, headers_sent: bool) -> None:
+        """Lecture remplacée par une autre (zapping) avant d'avoir commencé : le lecteur n'attend plus rien."""
+        self.close_connection = True
+        if not headers_sent:
+            try:
+                self._error(503, "Lecture remplacée par une autre chaîne", head_only=False)
+            except (OSError, ValueError):
+                pass
+
     def relay(self, upstream_url: str, *, head_only: bool, default_type: str = "video/mp2t",
               track: tuple[str, str] | None = None, touch=None) -> None:
         """Relaie un flux fournisseur. ``track=(type, id)`` : lecture comptée dans la limite de connexions."""
@@ -1601,7 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
                 reconnects = 0
                 while not session.cancelled.is_set():
                     t0 = time.monotonic()
-                    upstream = urlopen(request, timeout=45)
+                    upstream = self.open_upstream(request, session, provider=session.provider, timeout=45)
                     try:
                         tune_stream_socket(upstream.fp.raw._sock)
                     except AttributeError:
@@ -1631,6 +1690,8 @@ class Handler(BaseHTTPRequestHandler):
                         and not self.busy_wait(session.provider)
                     )
                     if not should_retry:
+                        if not headers_sent:
+                            self.send_replaced(False)
                         return
                     reconnects += 1
                     session.switches += 1
@@ -1640,7 +1701,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             reconnects = 0
             while True:
-                with urlopen(request, timeout=45) as upstream:
+                with (urlopen(request, timeout=45) if session is None else
+                      self.open_upstream(request, session, provider=session.provider, timeout=45)) as upstream:
                     try:
                         tune_stream_socket(upstream.fp.raw._sock)
                         if live_stall is not None:
@@ -1716,7 +1778,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(1.0)
         except HTTPError as exc:
             LOG.warning("Upstream stream error status=%s", exc.code)
-            if exc.code in BUSY_CODES and track:
+            if session is not None and session.cancelled.is_set():
+                self.send_replaced(headers_sent)
+            elif exc.code in BUSY_CODES and track:
                 pause = self.mark_busy(track[1], exc)
                 if not headers_sent:
                     self.send_busy(pause, exc.code, head_only=head_only)
@@ -1728,6 +1792,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.close_connection = True
         except (URLError, TimeoutError, OSError, HTTPException, ValueError):
+            if session is not None and session.cancelled.is_set():
+                self.send_replaced(headers_sent)
+                return
             LOG.warning("Upstream stream network failure")
             if not headers_sent:
                 try:
@@ -1934,6 +2001,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.streams.release(session)
             if state["headers_sent"]:
                 self.close_connection = True
+            elif session.cancelled.is_set():
+                self.send_replaced(False)
             elif state.get("busy"):
                 self.send_busy(*state["busy"])
             elif state.get("last_busy"):
@@ -1955,8 +2024,12 @@ class Handler(BaseHTTPRequestHandler):
         request = Request(url, headers={"User-Agent": self.user_agent_for(url), "Accept": "*/*"})
         t0 = time.monotonic()
         try:
-            upstream = urlopen(request, timeout=connect_timeout)
+            upstream = self.open_upstream(
+                request, session, provider=self.api.provider_of(sid), timeout=connect_timeout,
+                budget=ZAP_RETRY_MULTI_SECONDS if multi_provider else ZAP_RETRY_SECONDS)
         except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+            if session.cancelled.is_set():
+                return "cancelled"
             LOG.warning("Version %s indisponible (%s)", sid, getattr(exc, "code", type(exc).__name__))
             if isinstance(exc, HTTPError) and exc.code in BUSY_CODES:
                 pause = self.mark_busy(sid, exc)
@@ -2559,7 +2632,10 @@ class Handler(BaseHTTPRequestHandler):
             timeout = self.config.failover_connect_seconds if has_next else 20.0
             t0 = time.monotonic()
             try:
-                raw, final_url = self._fetch_hls_manifest(url, timeout=timeout, use_cache=(idx == 0))
+                raw, final_url = self.retry_after_zap(
+                    session, provider,
+                    lambda u=url, t=timeout, c=(idx == 0): self._fetch_hls_manifest(u, timeout=t, use_cache=c),
+                    budget=ZAP_RETRY_MULTI_SECONDS if multi_provider else ZAP_RETRY_SECONDS)
                 manifest_text = raw.decode("utf-8", "replace")
                 if not manifest_text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
                     raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")

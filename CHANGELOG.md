@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.43.2] — 2026-12-25
+
+### Corrections
+- **Zapping bloqué 30 s sur un abonnement à une connexion** : quand le fournisseur met un moment à libérer la connexion que le serveur vient de fermer, il refuse la nouvelle chaîne (HTTP 429, 458 ou 509). Ce refus est maintenant réessayé pendant 8 s au plus (3 s si un autre abonnement peut prendre le relais) au lieu de bloquer aussitôt tout l'abonnement. Un abonnement utilisé par une autre application reste refusé immédiatement. Vaut pour MPEG-TS, HLS, films et épisodes.
+- **Zapping pendant l'ouverture d'une chaîne lente** : la demande en cours est annulée tout de suite et ne garde plus la connexion du fournisseur. Corrige aussi une erreur `TypeError` dans les journaux.
+- **Lecteur qui garde l'ancienne chaîne ouverte sans la lire** : elle est libérée en 0,3 s au lieu d'environ 4 s.
+
 ## [3.43.1] — 2026-12-25
 
 ### Corrections

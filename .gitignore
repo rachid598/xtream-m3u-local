@@ -11,3 +11,5 @@ __pycache__/
 .DS_Store
 node_modules/
 *.zip
+# Exports du catalogue (Réglages → Sauvegarde & Exports) : ne pas publier
+chaines-tous-abonnements-*
