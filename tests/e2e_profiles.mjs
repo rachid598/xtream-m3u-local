@@ -74,6 +74,7 @@ try {
   assert(await page.inputValue('#opt-provider') === '2', 'nouvelle playlist sur l\'abonnement de Sœur');
   const choices = await page.locator('#opt-provider option').allInnerTexts();
   assert(choices.length === 1, `mélange désactivé par défaut : ${choices}`);
+  await waitFor(async () => /\(0\/\d+\)/.test(await countText()), 'compteur de catégories (Sœur)');
   const hers = Number((await countText()).match(/\/(\d+)/)[1]);
   assert(hers === mine, `même nombre de catégories (même faux fournisseur) : ${hers} / ${mine}`);
   await page.fill('#name', 'Playlist sœur');

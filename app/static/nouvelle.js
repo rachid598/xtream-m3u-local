@@ -1,0 +1,1168 @@
+/* Xtream M3U Local — nouvelle interface (aucune dépendance externe).
+   Même serveur et mêmes données que l'interface complète (index.html / app.js), qui reste accessible par « /?ui=1 ». */
+'use strict';
+
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const PAGE = 100;
+  const FULL = '/?ui=1';
+  const collator = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
+  const ICONS = {
+    tv: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/>',
+    list: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+    dots: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
+    x: '<path d="M6 6l12 12M18 6L6 18"/>',
+    up: '<path d="M6 14l6-6 6 6"/>',
+    down: '<path d="M6 10l6 6 6-6"/>',
+    top: '<path d="M6 5h12M6 16l6-6 6 6"/>',
+    pen: '<path d="M4 20l1-4L16 5l3 3L8 19z"/>',
+    search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+    next: '<path d="M9 6l6 6-6 6"/>',
+  };
+  const KINDS = {
+    live: { prefix: '', fields: ['category_ids', 'included_stream_ids', 'excluded_stream_ids'], one: 'chaîne', many: 'chaînes', tab: 'Chaînes', find: 'Chercher une chaîne ou une catégorie' },
+    vod: { prefix: 'vod:', fields: ['vod_category_ids', 'included_vod_ids', 'excluded_vod_ids'], one: 'film', many: 'films', tab: 'Films', find: 'Chercher un film ou une catégorie' },
+    series: { prefix: 'series:', fields: ['series_category_ids', 'included_series_ids', 'excluded_series_ids'], one: 'série', many: 'séries', tab: 'Séries', find: 'Chercher une série ou une catégorie' },
+  };
+
+  const state = {
+    status: null, accounts: null, account: null, profile: '1', profiles: [], sources: [],
+    playlists: [], devices: [], streams: null, offline: false,
+    cat: {},            // {live|vod|series: {scope, cats, byCat, byId, items}}
+    draft: null,        // playlist en cours de modification
+    original: '',       // sa version enregistrée (JSON)
+    slug: null,         // null = nouvelle playlist
+    tab: 'live', group: '', query: '', open: '', limit: PAGE,
+    preview: null,      // rendu calculé par le serveur (compteurs, groupes)
+    connect: '', app: 'tivimate',
+  };
+
+  // --------------------------------------------------------------- outils
+  function h(tag, props, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else if (key in node && typeof value !== 'string') node[key] = value;
+      else node.setAttribute(key, value === true ? '' : value);
+    }
+    for (const child of children.flat(3)) {
+      if (child === null || child === undefined || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+  function icon(name) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.innerHTML = ICONS[name];  // tracés constants ci-dessus, jamais de donnée extérieure
+    return svg;
+  }
+  const btn = (text, onclick, kind = '', props = {}) => h('button', { type: 'button', class: `btn ${kind}`.trim(), text, onclick, ...props });
+  const iconBtn = (name, label, onclick, props = {}) => h('button', { type: 'button', class: 'icon', 'aria-label': label, title: label, onclick, ...props }, icon(name));
+  const nf = (n) => Number(n || 0).toLocaleString('fr-FR');
+  const plural = (n, one, many) => `${nf(n)} ${n > 1 ? many : one}`;
+  const fullLink = (query) => `${FULL}${query}`;
+  function debounce(fn, wait) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), wait); }; }
+  function storage(key, value) {
+    try {
+      if (value === undefined) return localStorage.getItem(key) || '';
+      if (value) localStorage.setItem(key, value); else localStorage.removeItem(key);
+    } catch (_) { /* navigation privée */ }
+    return '';
+  }
+  function duration(sec) {
+    const hh = Math.floor(sec / 3600), mm = Math.floor((sec % 3600) / 60);
+    return hh ? `${hh} h ${String(mm).padStart(2, '0')}` : mm ? `${mm} min` : 'quelques secondes';
+  }
+  const hhmm = (ts) => new Date(ts * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const longDate = (ts) => new Date(ts * 1000).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
+
+  async function request(path, method = 'GET', body) {
+    const options = { method, headers: { Accept: 'application/json', 'X-Requested-With': 'XtreamM3ULocal' }, credentials: 'same-origin' };
+    if (body !== undefined) {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+    let response;
+    try { response = await fetch(path, options); } catch (_) { throw new Error('Serveur injoignable : vérifie que le conteneur est démarré.'); }
+    let data = null;
+    try { data = await response.json(); } catch (_) { /* réponse non JSON */ }
+    if (!response.ok) throw new Error((data && data.error) || `Erreur HTTP ${response.status}`);
+    return data;
+  }
+  function toast(message, bad = false) {
+    const node = h('div', { class: `toast${bad ? ' bad' : ''}`, role: 'status', text: message });
+    $('toasts').append(node);
+    setTimeout(() => node.remove(), bad ? 6000 : 3000);
+  }
+  /** Lance une action du serveur ; l'erreur éventuelle est affichée. Retourne vrai si elle a réussi. */
+  async function attempt(fn, done) {
+    try { await fn(); if (done) toast(done); return true; } catch (error) { toast(error.message, true); return false; }
+  }
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); } catch (_) {
+      // Page en http:// : presse-papiers moderne indisponible. Dans une fenêtre ouverte, le champ doit y être placé.
+      const area = h('textarea', { 'aria-hidden': 'true', readonly: true });
+      area.value = text;
+      ($('dialog').open ? $('dialog') : document.body).append(area);
+      area.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (__) { /* refusé */ }
+      area.remove();
+      if (!ok) { toast(`Copie impossible ici. Adresse : ${text}`, true); return; }
+    }
+    toast('Copié');
+  }
+
+  // -------------------------------------------------------------- fenêtre
+  /** Fenêtre unique. ``actions`` : [{text, kind, left, run}] ; run() qui retourne false garde la fenêtre ouverte. */
+  let dialogDone = null;
+  function openDialog(title, body, actions = []) {
+    const dialog = $('dialog');
+    if (dialog.open) closeDialog(null);
+    $('dialog-title').textContent = title;
+    $('dialog-body').replaceChildren(...[body].flat());
+    $('dialog-foot').hidden = !actions.length;
+    $('dialog-foot').replaceChildren(...actions.map((a) => h('button', {
+      type: a.kind === 'main' ? 'submit' : 'button', class: `btn ${a.kind || ''}${a.left ? ' left' : ''}`, text: a.text,
+      onclick: async (event) => {
+        event.preventDefault();
+        const result = a.run ? await a.run() : a.value;
+        if (result !== false) closeDialog(result === undefined ? true : result);
+      },
+    })));
+    dialog.showModal();
+    // Petite question : on peut taper et valider tout de suite (le navigateur choisirait sinon la croix).
+    const fields = $('dialog-body').querySelectorAll('input, select');
+    if (fields.length && fields.length < 3) { fields[0].focus(); if (fields[0].select) fields[0].select(); }
+    return new Promise((resolve) => { dialogDone = resolve; });
+  }
+  function closeDialog(value) {
+    const done = dialogDone;
+    dialogDone = null;
+    if ($('dialog').open) $('dialog').close();
+    if (done) done(value);
+  }
+  const confirmBox = (title, text, ok, bad = false) => openDialog(title, h('p', { text }),
+    [{ text: 'Annuler', value: null }, { text: ok, kind: bad ? 'main bad-main' : 'main', run: () => true }]);
+  async function askText(title, label, value, ok) {
+    const input = h('input', { type: 'text', value, maxlength: '100' });
+    return openDialog(title, h('label', { class: 'field' }, label, input),
+      [{ text: 'Annuler', value: null }, { text: ok, kind: 'main', run: () => input.value.trim() || false }]);
+  }
+
+  // -------------------------------------------------------------- espaces
+  const multi = () => state.sources.length > 1;
+  const inSpace = (p) => !multi() || String(p.provider || '1') === state.profile;
+  const spacePlaylists = () => state.playlists.filter(inSpace).sort((a, b) => collator.compare(a.name, b.name));
+  const mixPartners = () => state.sources.filter((s) => s.mixable && s.id !== state.profile);
+  const isMixed = (p) => multi() && Boolean(p.mix || !p.provider);
+  const spaceQuery = () => (multi() ? `?profile=${encodeURIComponent(state.profile)}` : '');
+  function spaceDevices() {
+    if (state.profiles.length < 2) return state.devices;
+    return state.devices.filter((d) => {
+      const p = state.playlists.find((x) => x.slug === d.playlist);
+      return p ? inSpace(p) : String(d.profile || '1') === state.profile;
+    });
+  }
+
+  // ------------------------------------------------------------- adresses
+  const hostName = () => (location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname);
+  const lanBase = () => `http://${hostName()}:${(state.status && state.status.playlist_port) || 7777}`;
+  const publicBases = () => ((state.status && state.status.public_addresses) || []).map((a) => a.url.replace(/\/$/, ''));
+  const isExternal = (d) => d.links === 'external' || String(d.links || '').startsWith('https://');
+  function deviceBase(d) {
+    if (!isExternal(d)) return lanBase();
+    return (publicBases().includes(d.links) ? d.links : publicBases()[0]) || lanBase();
+  }
+  function playlistUrl(slug) {
+    const s = state.status || {};
+    const base = s.public_base_url ? s.public_base_url.replace(/\/$/, '') : lanBase();
+    return `${base}/p/${slug}.m3u${s.access_token ? `?token=${encodeURIComponent(s.access_token)}` : ''}`;
+  }
+  function copyPlaylist(p) {
+    if (state.status && state.status.token_required && !state.status.access_token) {
+      toast('Un code est exigé : prends plutôt le lien dans Appareils → Connecter', true);
+      return;
+    }
+    copy(playlistUrl(p.slug));
+  }
+
+  // ------------------------------------------------------------ catalogue
+  const NON_ASCII = /[^\x00-\x7f]/;
+  const SMALL = {
+    'ᴀ': 'A', 'ʙ': 'B', 'ᴄ': 'C', 'ᴅ': 'D', 'ᴇ': 'E', 'ꜰ': 'F', 'ɢ': 'G', 'ʜ': 'H', 'ɪ': 'I', 'ᴊ': 'J', 'ᴋ': 'K', 'ʟ': 'L', 'ᴍ': 'M',
+    'ɴ': 'N', 'ᴏ': 'O', 'ᴘ': 'P', 'ǫ': 'Q', 'ʀ': 'R', 'ꜱ': 'S', 'ᴛ': 'T', 'ᴜ': 'U', 'ᴠ': 'V', 'ᴡ': 'W', 'ʏ': 'Y', 'ᴢ': 'Z', 'ᶦ': 'i',
+  };
+  const SMALL_RE = new RegExp(`[${Object.keys(SMALL).join('')}]`, 'g');
+  /** « ᴿᴬᵂ », « ⁴ᴷ », « ꜰʜᴅ » → lettres ordinaires. */
+  const plain = (text) => (NON_ASCII.test(text) ? text.replace(SMALL_RE, (c) => SMALL[c])
+    .replace(/[\u02b0-\u02ff\u1d2c-\u1d6a\u1d78\u1d9b-\u1dbf\u2070-\u209f\u2c7c\u2c7d\u00b2\u00b3\u00b9]/g, (c) => c.normalize('NFKD')) : text);
+  const norm = (text) => {
+    const s = plain(String(text || ''));
+    return (NON_ASCII.test(s) ? s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '') : s).toLowerCase();
+  };
+  const squash = (text) => norm(text).split(/\s+/).filter(Boolean).join(' ');
+  const tidy = (text) => plain(text).replace(/[◉●★☆▶►•♦♣✦▼▲☼⚽✟\ufe0f]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  // Pays d'une catégorie, d'après son début (« FR| SPORT », « FRANCE HD », « BELGIQUE NL »…).
+  const WORDS = [
+    ['Malte', /^ma\W+malta/], ['Taïwan', /^tn\W+taiwan/], ['Bosnie', /^bh\W+bosnia|^bosni/], ['Monténégro', /^cg\W+montenegro/],
+    ['France', /^(fr|fra|france|french)\b/], ['Belgique', /^(be|bel|belgi\w*)\b/], ['Suisse', /^(ch|suisse|swiss|switzerland)\b/],
+    ['Canada', /^(ca|canada|quebec)\b/], ['Maroc', /^(ma|maroc|morocco)\b/], ['Algérie', /^(dz|algeri\w*)\b/], ['Tunisie', /^(tn|tunisi\w*)\b/],
+    ['Monde arabe', /^(ar|arab\w*|osn|mbc|shahid|quran|egypt\w*|liban|lebanon|cartoon ar)\b/], ['Afrique', /^(af|afr|afri\w*)\b/],
+    ['Royaume-Uni', /^(uk|gb|united kingdom|england)\b/], ['États-Unis', /^(us|usa)\b/], ['Espagne', /^(es|spain|espan\w*)\b/],
+    ['Italie', /^(it|ital\w*)\b/], ['Allemagne', /^(de|german\w*|allemagne)\b/], ['Portugal', /^(pt|portugal)\b/], ['Pays-Bas', /^(nl|nether\w*|holland)\b/],
+    ['Turquie', /^(tr|tur\w*)\b/], ['Pologne', /^(pl|pol\w*)\b/], ['Grèce', /^(gr|greece|grece)\b/], ['Suède', /^(se|sweden|suede)\b/],
+    ['Norvège', /^(no|norway|norvege)\b/], ['Danemark', /^(dk|denmark|danemark)\b/], ['Finlande', /^(fi|finland\w*)\b/], ['Irlande', /^(ie|ireland)\b/],
+    ['Autriche', /^(at|austria|autriche)\b/], ['Brésil', /^(br|brazil|bresil)\b/], ['Mexique', /^(mx|mexico|mexique)\b/], ['Australie', /^(au|australi\w*)\b/],
+    ['Amérique latine', /^(la|latin\w*|argentin\w*)\b/], ['Israël', /^(il|israel)\b/], ['Roumanie', /^(ro|roman\w*|roumanie)\b/],
+    ['Bulgarie', /^(bg|bulgari\w*)\b/], ['Albanie', /^(al|albani\w*)\b/], ['Russie', /^(ru|russi\w*)\b/], ['Inde', /^(in|india|inde)\b/],
+    ['Tchéquie', /^(cz|czech)\b/], ['Hongrie', /^(hu|hungary)\b/], ['Croatie', /^(hr|croati\w*)\b/], ['Ex-Yougoslavie', /^(exyu|ex-yu)\b/],
+    ['Serbie', /^(sr|rs|serbi\w*)\b/], ['4K et 8K', /^(4k|8k|uhd)\b/],
+  ];
+  const FIRST = ['France', 'Belgique', 'Suisse', 'Canada', 'Maroc', 'Algérie', 'Tunisie', 'Monde arabe', 'Afrique', '4K et 8K'];
+  const OTHERS = 'Autres';
+  function countryOf(name) {
+    const text = norm(name).replace(/^[^a-z0-9]+/, '');
+    const found = WORDS.find(([, re]) => re.test(text));
+    return found ? found[0] : OTHERS;
+  }
+  /** Nom de catégorie sans le code pays déjà indiqué à gauche. */
+  function shortName(name, group) {
+    const text = tidy(name);
+    if (group === OTHERS) return text || name;
+    return text.replace(/^[\s|\[(]*[A-Za-z0-9]{2,4}\s*[|:\]]\s*/, '').replace(/^[|:\-\s]+|[|:\-\s]+$/g, '') || text || name;
+  }
+
+  const cache = (() => {
+    let db = null;
+    const open = () => {
+      if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+      db = db || new Promise((resolve) => {
+        try {
+          const req = indexedDB.open('xtream-m3u-catalog-v2', 1);  // partagé avec l'interface complète
+          req.onupgradeneeded = () => req.result.createObjectStore('catalogs');
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+      return db;
+    };
+    const run = async (mode, fn) => {
+      const base = await open();
+      if (!base) return null;
+      return new Promise((resolve) => {
+        try {
+          const req = fn(base.transaction('catalogs', mode).objectStore('catalogs'));
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+    };
+    return { get: (key) => run('readonly', (s) => s.get(key)), put: (key, value) => run('readwrite', (s) => s.put(value, key)) };
+  })();
+
+  const scopeOf = (p) => (multi() ? [state.profile, ...(p && isMixed(p) ? mixPartners().map((s) => s.id) : [])].sort().join(',') : '');
+
+  const loading = {};
+  /** Catalogue d'un type pour la playlist ouverte ; requêtes simultanées partagées. */
+  function loadCatalog(kind, scope = scopeOf(state.draft), force = false) {
+    const key = scope ? `${kind}|${scope}` : kind;
+    const have = state.cat[kind];
+    if (!force && have && have.scope === scope) return Promise.resolve(have);
+    if (loading[key]) return loading[key];
+    loading[key] = (async () => {
+      const cached = force ? null : await cache.get(key);
+      const headers = { Accept: 'application/json', 'X-Requested-With': 'XtreamM3ULocal' };
+      if (cached && cached.etag) headers['If-None-Match'] = cached.etag;
+      let response;
+      try {
+        response = await fetch(`/api/catalog?kind=${kind}${scope ? `&providers=${scope}` : ''}${force ? '&refresh=1' : ''}`, { headers, credentials: 'same-origin' });
+      } catch (_) { throw new Error('Serveur injoignable : vérifie que le conteneur est démarré.'); }
+      let data;
+      if (response.status === 304 && cached) data = cached.catalog;
+      else {
+        try { data = await response.json(); } catch (_) { data = null; }
+        if (!response.ok || !data) throw new Error((data && data.error) || `Erreur HTTP ${response.status}`);
+        const etag = response.headers.get('ETag');
+        if (etag) cache.put(key, { etag, catalog: data, savedAt: Date.now() });
+      }
+      state.cat[kind] = prepare(kind, data, scope);
+      return state.cat[kind];
+    })().finally(() => { delete loading[key]; });
+    return loading[key];
+  }
+  function prepare(kind, data, scope) {
+    const byCat = new Map(), byId = new Map();
+    for (const c of data.channels) {
+      byId.set(c.stream_id, c);
+      for (const id of c.category_ids) {
+        if (!byCat.has(id)) byCat.set(id, []);
+        byCat.get(id).push(c);
+      }
+    }
+    const cats = data.categories.filter((c) => c.count).map((c) => {
+      const group = countryOf(c.name);
+      return { id: c.category_id, name: c.name, group, label: shortName(c.name, group), count: c.count, provider: c.profile || '1', search: norm(c.name) };
+    });
+    return { kind, scope, cats, byCat, byId, items: data.channels, updated: data.updated_at };
+  }
+
+  // ------------------------------------------- sélection de la playlist
+  // Mêmes règles que le serveur : catégories cochées ou visées par une règle, moins les exclusions, plus les ajouts.
+  function ruleMatches(name, rule) {
+    const n = squash(name), v = squash(rule.value);
+    return rule.match === 'prefix' ? n.startsWith(v) : rule.match === 'exact' ? n === v : n.includes(v);
+  }
+  let selection = null;
+  /** Vue de travail de la sélection du type ``kind`` (recalculée après chaque modification). */
+  function sel(kind) {
+    if (!selection) selection = {};
+    if (!selection[kind]) {
+      const [cats, inc, exc] = KINDS[kind].fields.map((f) => new Set(state.draft[f] || []));
+      const rules = (state.draft.rules || []).filter((r) => r.kind === kind);
+      const ruled = new Set(rules.length && state.cat[kind] ? state.cat[kind].cats.filter((c) => rules.some((r) => ruleMatches(c.name, r))).map((c) => c.id) : []);
+      selection[kind] = { cats, inc, exc, ruled, on: (id) => cats.has(id) || ruled.has(id) };
+    }
+    return selection[kind];
+  }
+  function commit(kind) {
+    const s = sel(kind);
+    KINDS[kind].fields.forEach((f, i) => { state.draft[f] = [...[s.cats, s.inc, s.exc][i]]; });
+    changed();
+  }
+  const itemOn = (s, c) => !s.exc.has(c.stream_id) && (s.inc.has(c.stream_id) || c.category_ids.some(s.on));
+  function setItem(kind, c, on) {
+    const s = sel(kind), id = c.stream_id, inCat = c.category_ids.some(s.on);
+    s.inc.delete(id);
+    s.exc.delete(id);
+    if (on && !inCat) s.inc.add(id);
+    if (!on && inCat) s.exc.add(id);
+    commit(kind);
+  }
+  /** Cocher = toute la catégorie ; décocher = plus rien de cette catégorie (sauf ce qu'une autre catégorie cochée apporte). */
+  function setCategory(kind, id, on) {
+    const s = sel(kind);
+    if (on) s.cats.add(id); else s.cats.delete(id);
+    for (const c of (state.cat[kind] && state.cat[kind].byCat.get(id)) || []) {
+      s.inc.delete(c.stream_id);
+      if (on || !c.category_ids.some(s.on)) s.exc.delete(c.stream_id);
+    }
+    commit(kind);
+  }
+  function kept(kind, id) {
+    const s = sel(kind);
+    if (!s.on(id) && !s.inc.size) return 0;
+    let n = 0;
+    for (const c of state.cat[kind].byCat.get(id) || []) if (itemOn(s, c)) n += 1;
+    return n;
+  }
+
+  const isDirty = () => Boolean(state.draft) && JSON.stringify(state.draft) !== state.original;
+  function changed() {
+    selection = null;
+    state.preview = null;
+    $('savebar').hidden = !isDirty();
+    refreshPreview();
+  }
+  let previewTicket = 0;
+  const refreshPreview = debounce(async () => {
+    if (!state.draft) return;
+    const ticket = ++previewTicket;
+    const shape = (p) => JSON.stringify(((p && p.groups) || []).map((g) => [g.id, g.name, g.total]));
+    const before = state.preview && shape(state.preview);
+    try {
+      const data = await request('/api/playlists/preview', 'POST', payload());
+      if (ticket !== previewTicket || !state.draft) return;
+      state.preview = data;
+    } catch (error) {
+      if (ticket !== previewTicket || !state.draft) return;
+      state.preview = { error: error.message, counts: {}, groups: [] };
+    }
+    if (route().view === 'playlist') { renderPane(); if (state.tab === 'order' && shape(state.preview) !== before) renderEditorBody(); }
+  }, 350);
+
+  function payload() {
+    const data = { ...state.draft };
+    for (const kind of Object.keys(KINDS)) {
+      const cat = state.cat[kind];
+      if (!cat) continue;
+      const s = sel(kind), field = KINDS[kind].fields[2];
+      // Exclusions devenues inutiles (catégorie décochée) : oubliées, comme dans l'interface complète.
+      data[field] = (data[field] || []).filter((id) => { const c = cat.byId.get(id); return !c || c.category_ids.some(s.on); });
+    }
+    return data;
+  }
+
+  function slugFor(name) {
+    const base = norm(name).replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|-+$/g, '').slice(0, 55) || 'playlist';
+    const taken = new Set(state.playlists.map((p) => p.slug));
+    let slug = base;
+    for (let i = 2; taken.has(slug); i += 1) slug = `${base}-${i}`;
+    return slug;
+  }
+
+  async function saveDraft() {
+    if (!state.draft) return false;
+    if (!state.draft.name.trim()) { toast('Donne un nom à la playlist', true); return false; }
+    $('save-ok').disabled = true;
+    try {
+      const creating = state.slug === null;
+      const saved = creating ? await request('/api/playlists', 'POST', { ...payload(), slug: slugFor(state.draft.name) })
+        : await request(`/api/playlists/${encodeURIComponent(state.slug)}`, 'PUT', payload());
+      state.playlists = await request('/api/playlists');
+      setDraft(state.playlists.find((p) => p.slug === saved.slug) || saved);
+      toast(`« ${saved.name} » est enregistrée`);
+      if (creating) history.replaceState(null, '', `#playlist/${saved.slug}`);
+      render();
+      return true;
+    } catch (error) { toast(error.message, true); return false; } finally { $('save-ok').disabled = false; }
+  }
+  function setDraft(p) {
+    state.slug = p && p.slug ? p.slug : null;
+    state.draft = p ? structuredClone(p) : null;
+    state.original = state.draft ? JSON.stringify(state.draft) : '';
+    selection = null;
+    state.preview = null;
+    $('savebar').hidden = true;
+    if (state.draft) refreshPreview();
+  }
+  const emptyPlaylist = (name) => ({ name, provider: multi() ? state.profile : '', live_format: 'ts', catchup: true, hq_logos: true,
+    group_epg_external: true, uhd: 'backup', category_ids: [], included_stream_ids: [], excluded_stream_ids: [], rules: [] });
+
+  /** Avant de quitter une playlist modifiée. Retourne vrai si on peut partir. */
+  async function mayLeave() {
+    if (!isDirty()) return true;
+    const answer = await openDialog('Enregistrer tes modifications ?', h('p', { text: `« ${state.draft.name} » a été modifiée.` }), [
+      { text: 'Ne pas enregistrer', left: true, value: 'drop' }, { text: 'Rester ici', value: null }, { text: 'Enregistrer', kind: 'main', value: 'save' }]);
+    if (answer === 'save') return saveDraft();
+    if (answer !== 'drop') return false;
+    setDraft(null);
+    return true;
+  }
+  /** Ouvre un écran de l'interface complète (fonctions avancées). */
+  async function openFull(query) {
+    if (await mayLeave()) location.href = fullLink(query);
+  }
+
+  // ------------------------------------------------------------- données
+  async function loadBase() {
+    const [status, playlists, devices] = await Promise.allSettled([request('/api/status'), request('/api/playlists'), request('/api/devices')]);
+    if (status.status === 'fulfilled') {
+      state.status = status.value;
+      state.sources = state.status.sources || [];
+      state.profiles = state.status.profiles || [];
+      const wanted = storage('xtream-m3u-profile');
+      state.profile = state.profiles.some((p) => p.id === wanted) ? wanted : '1';
+    }
+    state.offline = status.status !== 'fulfilled';
+    if (playlists.status === 'fulfilled') state.playlists = playlists.value;
+    if (devices.status === 'fulfilled') state.devices = devices.value.devices;
+    for (const result of [playlists, devices]) if (result.status === 'rejected' && !state.offline) toast(result.reason.message, true);
+    $('space').hidden = state.profiles.length < 2;
+    $('space-select').replaceChildren(...state.profiles.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === state.profile })));
+  }
+  async function loadAccounts() {
+    try {
+      const status = await request('/api/status?account=1');
+      state.status = status;
+      state.account = status.account;
+      state.accounts = status.providers || [{ index: 1, name: (state.sources[0] || {}).name || 'Mon abonnement', account: status.account }];
+    } catch (_) { state.accounts = []; }
+  }
+  const accountOf = (id) => ((state.accounts || []).find((a) => String(a.index) === String(id)) || {}).account;
+  async function reloadDevices() {
+    try { state.devices = (await request('/api/devices')).devices; } catch (error) { toast(error.message, true); }
+    render();
+  }
+
+  let streamTimer = null;
+  async function pollStreams() {
+    clearTimeout(streamTimer);
+    if (!document.hidden && ['accueil', 'appareils'].includes(route().view)) {
+      let next = null;
+      try { next = await request(`/api/streams${spaceQuery()}`); state.offline = false; } catch (_) { state.offline = true; }
+      state.streams = next;
+      // Ne pas redessiner sous les doigts : seules les zones « en direct » sont mises à jour.
+      if (route().view === 'accueil' && $('home-title')) { renderHomeStatus(); renderNow(); }
+      for (const d of state.devices) { const node = $(`dev-state-${d.id}`); if (node) node.textContent = deviceState(d); }
+    }
+    streamTimer = setTimeout(pollStreams, 5000);
+  }
+  /** Lectures en cours (un flux HLS sans demande depuis 20 s est fini). */
+  const playing = () => ((state.streams && state.streams.streams) || []).filter((s) => !(s.kind === 'hls' && s.idle > 20));
+  function streamsOf(d) {
+    return playing().filter((s) => {
+      if (Array.isArray(s.device_ids) && s.device_ids.length) return s.device_ids.includes(d.id);
+      return s.device_id ? s.device_id === d.id : s.device === d.name;
+    });
+  }
+  function deviceState(d) {
+    if (d.paused) return 'En pause';
+    if (d.schedule_blocked) return `Hors horaire autorisé (${d.schedule_start} à ${d.schedule_end})`;
+    const live = streamsOf(d);
+    if (live.length) return `Regarde ${live[live.length - 1].channel || live[live.length - 1].label}`;
+    if (!d.last_seen) return 'Pas vu depuis le démarrage du serveur';
+    const day = new Date(d.last_seen * 1000), today = new Date();
+    const same = day.toDateString() === today.toDateString();
+    return `Vu ${same ? 'aujourd’hui' : `le ${day.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}`} à ${hhmm(d.last_seen)}`;
+  }
+
+  // -------------------------------------------------------------- écrans
+  const VIEWS = { accueil: 'accueil', playlists: 'playlists', playlist: 'playlists', appareils: 'appareils', programme: 'accueil', reglages: 'reglages' };
+  function route() {
+    const [view, arg] = decodeURIComponent(location.hash.slice(1)).split('/');
+    return { view: VIEWS[view] ? view : 'accueil', arg: arg || '' };
+  }
+  function page(narrow, ...nodes) {
+    $('main').className = narrow ? 'narrow' : '';
+    $('main').replaceChildren(...nodes.flat().filter(Boolean));
+  }
+  function render() {
+    const { view, arg } = route();
+    document.querySelectorAll('[data-nav]').forEach((a) => {
+      if (a.dataset.nav === VIEWS[view]) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), appareils: renderDevices, programme: () => renderGuide(arg), reglages: renderSettings })[view]();
+  }
+  let current = location.hash;
+  async function onRoute() {
+    if (location.hash === current) return;
+    const target = location.hash;
+    if (isDirty() && !(route().view === 'playlist' && route().arg === (state.slug || 'nouvelle'))) {
+      history.replaceState(null, '', current || '#accueil');
+      if (!(await mayLeave())) return;
+      history.replaceState(null, '', target);
+    }
+    current = location.hash;
+    if (route().view !== 'playlist') setDraft(null);
+    state.query = '';
+    state.open = '';
+    render();
+    window.scrollTo(0, 0);
+    $('main').focus({ preventScroll: true });
+    pollStreams();
+  }
+
+  // Accueil
+  function health() {
+    if (state.offline) return ['Le serveur ne répond pas', 'Vérifie que le conteneur est démarré. Nouvel essai toutes les 5 secondes.'];
+    const s = state.status || {};
+    const a = accountOf(state.profile);
+    if (state.accounts === null) return ['Bonjour', 'Vérification de l’abonnement…'];
+    if (!a) return ['Abonnement injoignable', 'Le fournisseur n’a pas répondu. Tes playlists enregistrées restent disponibles.'];
+    const now = Date.now() / 1000;
+    if (a.status && a.status !== 'Active') return ['Abonnement inactif', `Le fournisseur indique : ${a.status}.`];
+    if (a.exp_date && a.exp_date < now) return ['Ton abonnement a expiré', `Il s’est terminé le ${longDate(a.exp_date)} : les chaînes ne se lanceront plus.`];
+    const used = Math.max(Number(a.active_connections) || 0, playing().length);
+    const parts = [a.exp_date ? `Abonnement valable jusqu’au ${longDate(a.exp_date)}.` : 'Abonnement actif.',
+      Number(a.max_connections) ? `${plural(used, 'connexion utilisée', 'connexions utilisées')} sur ${a.max_connections}.` : ''];
+    if (a.exp_date && a.exp_date - now < 14 * 86400) return ['Ton abonnement expire bientôt', parts.join(' ')];
+    if (s.catalog_error && !s.catalog_updated_at) return ['Chaînes indisponibles', s.catalog_error];
+    return ['Tout fonctionne', parts.join(' ')];
+  }
+  function renderHomeStatus() {
+    const [title, text] = health();
+    if ($('home-title').textContent !== title) $('home-title').textContent = title;
+    if ($('home-text').textContent !== text) $('home-text').textContent = text;
+  }
+  const streamAction = (path, done) => async (event) => {
+    event.target.disabled = true;
+    await attempt(async () => {
+      const result = await request(path, 'POST');
+      if (result && result.has_backups === false) toast('Cette chaîne n’a pas d’autre version : la TV va réessayer la même', true);
+      else toast(done);
+    });
+    pollStreams();
+  };
+  let nowKey = '';
+  function renderNow(force = false) {
+    const list = playing();
+    const key = JSON.stringify(list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches]));
+    if (!force && key === nowKey) return;
+    nowKey = key;
+    $('home-now').hidden = !list.length;
+    $('home-now').replaceChildren(...list.map((s) => h('section', { class: 'now' }, icon('tv'),
+      h('div', { class: 'grow' },
+        h('p', { class: 'small', text: `En ce moment sur ${(Array.isArray(s.devices) && s.devices.length ? s.devices.join(', ') : s.device) || `l’appareil ${s.client}`}` }),
+        h('h3', { text: s.channel || s.label || s.item_id }),
+        h('p', { text: `Depuis ${duration(s.seconds)}${s.switches ? `, ${plural(s.switches, 'changement de source', 'changements de source')}` : ''}` })),
+      h('div', { class: 'row' },
+        s.kind === 'live' || s.kind === 'hls' ? btn('L’image est figée', streamAction(`/api/streams/${s.id}/switch`, 'On passe à une autre version de la chaîne')) : null,
+        btn('Arrêter', streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée'), 'main')))));
+  }
+  function renderHome() {
+    const lists = spacePlaylists(), devices = spaceDevices();
+    page(false,
+      h('div', { class: 'head' }, h('div', {}, h('h1', { id: 'home-title' }), h('p', { class: 'muted', id: 'home-text' }))),
+      h('div', { class: 'stack', id: 'home-now', hidden: true }),
+      h('div', { class: 'cols' },
+        h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes playlists' }), btn('Nouvelle playlist', newPlaylist, 'text')),
+          h('div', { class: 'card list' }, lists.length ? lists.map(playlistRow) : h('p', { class: 'empty', text: 'Aucune playlist. Crée la première pour choisir tes chaînes.' })),
+          lists.length ? h('a', { class: 'btn', href: '#programme', text: 'Voir ce qui passe à la télé' }) : null),
+        h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes appareils' }), btn('Ajouter un appareil', addDevice, 'text')),
+          h('div', { class: 'card list' }, devices.length ? devices.map((d) => deviceRow(d)) : h('p', { class: 'empty', text: 'Aucun appareil. Ajoute ta TV pour obtenir ses codes.' })))));
+    renderHomeStatus();
+    renderNow(true);
+  }
+
+  // Playlists
+  function contentOf(p) {
+    const n = Object.values(KINDS).map((k) => (p[k.fields[0]] || []).length + (p.rules || []).filter((r) => KINDS[r.kind] === k).length);
+    const parts = [];
+    const cats = n.reduce((a, b) => a + b, 0);
+    if (cats) parts.push(plural(cats, 'catégorie', 'catégories'));
+    const added = Object.values(KINDS).reduce((a, k) => a + (p[k.fields[1]] || []).length, 0);
+    if (added) parts.push(plural(added, 'ajout à l’unité', 'ajouts à l’unité'));
+    return parts.join(' et ') || 'Vide pour le moment';
+  }
+  const playlistRow = (p) => h('div', { class: 'item' }, icon('list'),
+    h('div', { class: 'grow' }, h('strong', {}, h('a', { href: `#playlist/${p.slug}`, text: p.name })), h('span', { class: 'muted small', text: contentOf(p) })),
+    h('div', { class: 'row' }, h('a', { class: 'btn', href: `#playlist/${p.slug}`, text: 'Modifier', 'aria-label': `Modifier ${p.name}` }),
+      btn('Copier le lien', () => copyPlaylist(p), '', { 'aria-label': `Copier le lien de ${p.name}` })));
+  function renderPlaylists() {
+    const lists = spacePlaylists();
+    page(true, h('div', { class: 'head' }, h('h1', { text: 'Playlists' }), btn('Nouvelle playlist', newPlaylist, 'main')),
+      h('div', { class: 'card list' }, lists.length ? lists.map(playlistRow) : h('p', { class: 'empty', text: 'Aucune playlist. Crée la première pour choisir tes chaînes.' })));
+  }
+  async function newPlaylist() {
+    const name = await askText('Nouvelle playlist', 'Nom', lists0() ? 'Salon' : '', 'Continuer');
+    if (!name) return;
+    setDraft(emptyPlaylist(name));
+    state.original = '';  // rien n'est encore enregistré
+    $('savebar').hidden = false;
+    state.tab = 'live';
+    state.group = '';
+    if (location.hash !== '#playlist/nouvelle') { current = '#playlist/nouvelle'; location.hash = current; }
+    render();
+    window.scrollTo(0, 0);
+  }
+  const lists0 = () => !state.playlists.some((p) => p.slug === 'salon');
+
+  // Éditeur
+  const TABS = [['live', 'Chaînes'], ['vod', 'Films'], ['series', 'Séries'], ['order', 'Ordre'], ['options', 'Options']];
+  function renderEditor(slug) {
+    if (slug === 'nouvelle' ? !state.draft || state.slug !== null : state.slug !== slug || !state.draft) {
+      const p = state.playlists.find((x) => x.slug === slug);
+      if (!p) { page(true, h('h1', { text: 'Playlist introuvable' }), h('a', { class: 'btn', href: '#playlists', text: 'Voir mes playlists' })); return; }
+      if (!inSpace(p) && state.profiles.some((x) => x.id === String(p.provider || '1'))) { storage('xtream-m3u-profile', String(p.provider || '1')); location.reload(); return; }
+      setDraft(p);
+      state.tab = 'live';
+      state.group = '';
+    }
+    page(false,
+      h('div', { class: 'head' }, h('h1', { id: 'pl-name', text: state.draft.name }),
+        h('div', { class: 'row' }, btn('Voir comme sur la TV', showTv), iconBtn('dots', 'Renommer, dupliquer ou supprimer', playlistMenu))),
+      h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Parties de la playlist' }, TABS.map(([id, label]) => h('button', {
+        type: 'button', role: 'tab', id: `tab-${id}`, 'aria-selected': String(id === state.tab), 'aria-controls': 'ed-body', tabindex: id === state.tab ? '0' : '-1', text: label,
+        onclick: () => selectTab(id), onkeydown: tabKeys }))),
+      h('div', { id: 'ed-body', role: 'tabpanel', 'aria-labelledby': `tab-${state.tab}` }));
+    renderEditorBody();
+  }
+  function selectTab(id, focus = false) {
+    state.tab = id;
+    state.group = '';
+    state.query = '';
+    state.open = '';
+    for (const [other] of TABS) {
+      $(`tab-${other}`).setAttribute('aria-selected', String(other === id));
+      $(`tab-${other}`).tabIndex = other === id ? 0 : -1;
+    }
+    $('ed-body').setAttribute('aria-labelledby', `tab-${id}`);
+    if (focus) $(`tab-${id}`).focus();
+    renderEditorBody();
+  }
+  function tabKeys(event) {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const i = TABS.findIndex(([id]) => id === state.tab);
+    selectTab(TABS[(i + step + TABS.length) % TABS.length][0], true);
+  }
+  function renderEditorBody() {
+    const body = $('ed-body');
+    if (!body) return;
+    if (state.tab === 'options') return void body.replaceChildren(optionsView());
+    if (state.tab === 'order') return void body.replaceChildren(orderView());
+    const kind = state.tab, cat = state.cat[kind];
+    if (!cat || cat.scope !== scopeOf(state.draft)) {
+      body.replaceChildren(h('p', { class: 'muted loading', text: `Chargement des ${KINDS[kind].many}…` }));
+      loadCatalog(kind).then(() => { selection = null; if (state.draft && state.tab === kind && route().view === 'playlist') renderEditorBody(); })
+        .catch((error) => { if (state.tab === kind && $('ed-body')) $('ed-body').replaceChildren(h('div', { class: 'stack' }, h('p', { class: 'note bad', text: `Liste indisponible : ${error.message}` }), btn('Réessayer', renderEditorBody))); });
+      return;
+    }
+    if (!cat.cats.length) return void body.replaceChildren(h('p', { class: 'muted', text: `Ton abonnement ne contient aucun${kind === 'vod' ? '' : 'e'} ${KINDS[kind].one}.` }));
+    const groups = countries(cat);
+    if (!groups.some((g) => g.name === state.group)) state.group = (groups.find((g) => countOn(kind, g.name)) || groups[0]).name;
+    const search = h('input', { type: 'search', id: 'ed-search', placeholder: KINDS[kind].find, 'aria-label': KINDS[kind].find, value: state.query, autocomplete: 'off' });
+    search.addEventListener('input', debounce(() => { if (!search.isConnected) return; state.query = search.value.trim(); state.limit = PAGE; renderResults(); }, 180));
+    const rail = groups.length > 1;
+    body.replaceChildren(h('div', { class: `editor${rail ? '' : ' no-rail'}` },
+      rail ? h('nav', { class: 'rail', id: 'ed-rail', 'aria-label': 'Pays' }) : null,
+      h('div', { class: 'stack' },
+        rail ? h('label', { class: 'rail-select' }, 'Pays', h('select', { id: 'ed-group', onchange: (e) => pickGroup(e.target.value) })) : null,
+        h('div', { class: 'search' }, icon('search'), search), h('div', { id: 'ed-list' })),
+      h('aside', { class: 'card pad pane', id: 'ed-pane', 'aria-label': 'Dans ta playlist' })));
+    renderRail();
+    renderResults();
+    renderPane();
+  }
+  function countries(cat) {
+    if (!cat.groups) {
+      const n = new Map();
+      for (const c of cat.cats) n.set(c.group, (n.get(c.group) || 0) + 1);
+      const rank = (g) => (g === OTHERS ? 1e6 : FIRST.includes(g) ? FIRST.indexOf(g) : 1e3 - n.get(g));
+      cat.groups = [...n.keys()].sort((a, b) => rank(a) - rank(b) || collator.compare(a, b)).map((name) => ({ name, n: n.get(name) }));
+    }
+    return cat.groups;
+  }
+  const countOn = (kind, group) => { const s = sel(kind); return state.cat[kind].cats.filter((c) => c.group === group && s.on(c.id)).length; };
+  function pickGroup(name) {
+    state.group = name;
+    state.open = '';
+    state.query = '';
+    $('ed-search').value = '';
+    renderRail();
+    renderResults();
+  }
+  function renderRail() {
+    if (!$('ed-rail')) return;
+    const kind = state.tab, groups = countries(state.cat[kind]);
+    const badge = (g) => { const n = countOn(kind, g.name); return n ? `${n} sur ${g.n}` : ''; };
+    const top = $('ed-rail').scrollTop, focused = document.activeElement && document.activeElement.dataset.group;
+    $('ed-rail').replaceChildren(...groups.map((g) => h('button', { type: 'button', 'data-group': g.name, 'aria-pressed': String(!state.query && g.name === state.group), onclick: () => pickGroup(g.name) },
+      h('span', { text: g.name }), h('span', { class: 'small', text: badge(g) }))));
+    $('ed-rail').scrollTop = top;
+    if (focused) [...$('ed-rail').children].find((b) => b.dataset.group === focused)?.focus({ preventScroll: true });
+    $('ed-group').replaceChildren(...groups.map((g) => h('option', { value: g.name, text: badge(g) ? `${g.name} (${badge(g)})` : g.name, selected: g.name === state.group })));
+  }
+  function renderResults() {
+    const kind = state.tab, cat = state.cat[kind], K = KINDS[kind];
+    renderRail();
+    if (state.query.length < 2) {
+      $('ed-list').replaceChildren(h('div', { class: 'card list' }, cat.cats.filter((c) => c.group === state.group).map((c) => categoryRow(kind, c))));
+      return;
+    }
+    const terms = norm(state.query).split(/\s+/).filter(Boolean);
+    const cats = cat.cats.filter((c) => terms.every((t) => c.search.includes(t)));
+    const items = [];
+    let total = 0;
+    for (const c of cat.items) {
+      if (c._s === undefined) c._s = norm(c.name);
+      if (!terms.every((t) => c._s.includes(t))) continue;
+      total += 1;
+      if (items.length < state.limit) items.push(c);
+    }
+    const names = new Map(cat.cats.map((c) => [c.id, c]));
+    $('ed-list').replaceChildren(h('div', { class: 'stack' },
+      cats.length ? h('section', { class: 'sec' }, h('h2', { text: plural(cats.length, 'catégorie', 'catégories') }), h('div', { class: 'card list' }, cats.slice(0, 40).map((c) => categoryRow(kind, c, true)))) : null,
+      total ? h('section', { class: 'sec' }, h('h2', { text: plural(total, K.one, K.many) }), h('div', { class: 'card list' },
+        items.map((c) => h('div', { class: 'cat' }, itemLabel(kind, c, names.get(c.category_id)))),
+        total > items.length ? h('div', { class: 'more' }, btn(`Voir la suite (${nf(total - items.length)})`, () => { state.limit += PAGE; renderResults(); }, 'text')) : null)) : null,
+      !cats.length && !total ? h('p', { class: 'muted', text: 'Rien ne correspond à ta recherche.' }) : null));
+  }
+  function afterToggle() { renderRail(); renderPane(); }
+  function itemLabel(kind, c, category) {
+    const box = h('input', { type: 'checkbox', checked: itemOn(sel(kind), c) });
+    box.addEventListener('change', () => { setItem(kind, c, box.checked); afterToggle(); refreshCategory(kind, c.category_ids); });
+    return h('label', {}, box, h('span', { class: category ? 'name' : 'grow' }, tidy(c.name) || c.name, category ? h('small', { text: tidy(category.name) }) : null));
+  }
+  /** Met à jour la case et le compteur d'une catégorie affichée sans redessiner la liste (le focus reste en place). */
+  function refreshCategory(kind, ids) {
+    for (const id of ids) document.querySelectorAll(`[data-cat="${CSS.escape(id)}"]`).forEach((node) => node._sync && node._sync());
+  }
+  function categoryRow(kind, c, full = false) {
+    const K = KINDS[kind];
+    const box = h('input', { type: 'checkbox' });
+    const count = h('span', { class: 'count' });
+    const name = full ? tidy(c.name) : c.label;
+    const source = multi() && c.provider !== state.profile ? (state.sources.find((s) => s.id === c.provider) || {}).name : '';
+    const more = h('button', { type: 'button', class: 'btn text', text: 'Détail', 'aria-label': `Détail de ${name}`, 'aria-expanded': 'false' });
+    const holder = h('div', { class: 'chans', hidden: true });
+    const node = h('div', { 'data-cat': c.id },
+      h('div', { class: 'cat' }, h('label', { title: c.name }, box, h('span', { class: 'name' }, name, source ? h('small', { text: source }) : null), count), more), holder);
+    node._sync = () => {
+      const s = sel(kind), n = kept(kind, c.id);
+      box.checked = s.on(c.id) && n > 0;
+      box.indeterminate = n > 0 && n < c.count;
+      box.disabled = s.ruled.has(c.id);
+      count.textContent = `${n && n < c.count ? `${nf(n)} sur ` : ''}${plural(c.count, K.one, K.many)}${s.ruled.has(c.id) ? ', ajoutée par une règle' : ''}`;
+    };
+    let limit = PAGE;
+    const fill = () => {
+      const all = state.cat[kind].byCat.get(c.id) || [];
+      holder.replaceChildren(...all.slice(0, limit).map((item) => itemLabel(kind, item)));
+      if (all.length > limit) holder.append(h('div', { class: 'more' }, btn(`Voir la suite (${nf(all.length - limit)})`, () => { limit += PAGE; fill(); }, 'text')));
+    };
+    box.addEventListener('change', () => { setCategory(kind, c.id, box.checked); node._sync(); afterToggle(); if (!holder.hidden) fill(); });
+    const toggle = (open) => {
+      holder.hidden = !open;
+      more.setAttribute('aria-expanded', String(open));
+      more.textContent = open ? 'Fermer' : 'Détail';
+      if (open) fill(); else holder.replaceChildren();
+      if (open) state.open = c.id; else if (state.open === c.id) state.open = '';
+    };
+    more.addEventListener('click', () => toggle(holder.hidden));
+    node._sync();
+    if (state.open === c.id) toggle(true);
+    return node;
+  }
+  function totals(counts) {
+    const parts = Object.entries(KINDS).filter(([k]) => counts[k]).map(([k, K]) => plural(counts[k], K.one, K.many));
+    return parts.join(', ') || 'Vide pour le moment';
+  }
+  function renderPane() {
+    const pane = $('ed-pane');
+    if (!pane) return;
+    const kind = state.tab, cat = state.cat[kind], K = KINDS[kind], s = sel(kind);
+    const on = cat.cats.filter((c) => s.on(c.id));
+    const shown = pane.dataset.all === '1' ? on : on.slice(0, 10);
+    pane.replaceChildren(...[h('div', {}, h('h2', { text: 'Dans ta playlist' }),
+      h('div', { class: state.preview && !state.preview.error ? '' : 'muted', role: 'status', text: state.preview ? (state.preview.error || totals(state.preview.counts)) : 'Calcul…' })),
+    on.length || s.inc.size ? h('ul', {}, shown.map((c) => h('li', {}, h('span', { text: tidy(c.name) }),
+      s.ruled.has(c.id) ? null : iconBtn('x', `Retirer ${tidy(c.name)}`, () => { setCategory(kind, c.id, false); renderResults(); renderPane(); }))),
+    s.inc.size ? h('li', {}, h('span', { text: `${plural(s.inc.size, `${K.one} ajouté${kind === 'vod' ? '' : 'e'}`, `${K.many} ajouté${kind === 'vod' ? '' : 'e'}s`)} à l’unité` })) : null)
+      : h('p', { class: 'muted', text: 'Coche une catégorie pour commencer.' }),
+    on.length > shown.length ? btn(`Voir les ${nf(on.length)} catégories`, () => { pane.dataset.all = '1'; renderPane(); }, 'text') : null].filter(Boolean));
+  }
+
+  // Ordre des groupes
+  function orderView() {
+    if (!state.preview) return h('p', { class: 'muted loading', text: 'Calcul de l’ordre…' });
+    if (state.preview.error) return h('p', { class: 'note bad', text: state.preview.error });
+    const groups = state.preview.groups.filter((g) => g.kind !== 'favorites');
+    if (!groups.length) return h('p', { class: 'muted', text: 'Choisis d’abord des chaînes : leurs groupes apparaîtront ici.' });
+    const move = (from, to, which) => {
+      const [g] = groups.splice(from, 1);
+      groups.splice(to, 0, g);
+      // Les groupes connus mais vides en ce moment gardent leur place à la fin.
+      const ids = groups.map((x) => x.id);
+      state.draft.group_order = [...ids, ...(state.draft.group_order || []).filter((id) => !ids.includes(id))];
+      const kept2 = { ...state.preview, groups: [...state.preview.groups.filter((x) => x.kind === 'favorites'), ...groups] };
+      changed();
+      state.preview = kept2;
+      renderEditorBody();
+      const row = document.querySelectorAll('.order .item')[to];
+      const target = row && (row.querySelector(`[data-act="${which}"]:not(:disabled)`) || row.querySelector('.icon:not(:disabled)'));
+      if (target) target.focus();
+    };
+    const rename = async (g) => {
+      const name = await askText('Renommer le groupe', 'Nom affiché sur la TV', g.name, 'Renommer');
+      if (!name) return;
+      state.draft.group_names = { ...(state.draft.group_names || {}), [g.id]: name };
+      changed();
+      renderEditorBody();
+    };
+    return h('div', { class: 'stack' }, h('p', { class: 'muted', text: 'Les groupes apparaissent sur la TV dans cet ordre.' }),
+      h('div', { class: 'card list order' }, groups.map((g, i) => h('div', { class: 'item' }, h('span', { class: 'pos', text: String(i + 1) }),
+        h('div', { class: 'grow' }, h('strong', { text: tidy(g.name) || g.name }), h('span', { class: 'muted small', text: plural(g.total, 'élément', 'éléments') })),
+        h('div', { class: 'row' },
+          g.custom ? null : iconBtn('pen', `Renommer ${g.name}`, () => rename(g)),
+          iconBtn('top', `Mettre ${g.name} en premier`, () => move(i, 0, 'top'), { disabled: i === 0, 'data-act': 'top' }),
+          iconBtn('up', `Monter ${g.name}`, () => move(i, i - 1, 'up'), { disabled: i === 0, 'data-act': 'up' }),
+          iconBtn('down', `Descendre ${g.name}`, () => move(i, i + 1, 'down'), { disabled: i === groups.length - 1, 'data-act': 'down' }))))),
+      advanced('Créer mes propres groupes ou ranger une chaîne à la main', 'organize'));
+  }
+  const advanced = (text, section) => h('div', { class: 'card' }, h('button', { type: 'button', class: 'link-row',
+    onclick: () => openFull(state.slug ? `&p=${encodeURIComponent(state.slug)}&s=${section}` : '') },
+  h('span', { class: 'grow' }, h('strong', { text }), h('span', { class: 'muted small', text: 'S’ouvre dans l’interface complète' })), icon('next')));
+
+  // Options
+  function optionsView() {
+    const d = state.draft;
+    const set = (key, value) => { d[key] = value; changed(); };
+    const check = (key, title, text, fallback = false) => h('label', { class: 'opt' }, h('span', {}, h('strong', { text: title }), h('small', { text })),
+      h('input', { type: 'checkbox', checked: d[key] === undefined ? fallback : Boolean(d[key]), onchange: (e) => set(key, e.target.checked) }));
+    const pick = (key, title, text, options, fallback) => h('label', { class: 'opt' }, h('span', {}, h('strong', { text: title }), h('small', { text })),
+      h('select', { onchange: (e) => set(key, e.target.value) }, options.map(([value, label]) => h('option', { value, text: label, selected: (d[key] || fallback) === value }))));
+    const partners = mixPartners();
+    return h('div', { class: 'stack' }, h('div', { class: 'card list' },
+      check('clean_names', 'Noms courts', 'Affiche « TF1 » au lieu de « FR: TF1 FHD ».'),
+      check('dedupe', 'Une seule fois chaque chaîne', 'Garde la meilleure version et cache les doublons.'),
+      check('failover', 'Changer de version si une chaîne coupe', 'Passe tout seul à une autre version de la même chaîne.'),
+      multi() && partners.length ? h('label', { class: 'opt' }, h('span', {}, h('strong', { text: 'Compléter avec mes autres abonnements' }), h('small', { text: `Ajoute les chaînes de ${partners.map((p) => p.name).join(', ')}.` })),
+        h('input', { type: 'checkbox', checked: isMixed(d), onchange: (e) => { d.provider = state.profile; set('mix', e.target.checked); } })) : null,
+      check('hide_adult', 'Cacher les chaînes pour adultes', 'Les retire de la playlist, même si leur catégorie est cochée.'),
+      check('hide_separators', 'Cacher les fausses chaînes', 'Retire les lignes du genre « ##### SPORT ##### ».'),
+      pick('uhd', 'Versions 4K', 'Certaines TV les lisent mal.', [['backup', 'Seulement en secours'], ['normal', 'Comme les autres'], ['never', 'Jamais']], 'backup')),
+    advanced('Règles automatiques, format, replay et guide TV', 'options'));
+  }
+
+  async function playlistMenu() {
+    const saved = state.slug !== null;
+    const answer = await openDialog(state.draft.name, h('div', { class: 'stack' },
+      btn('Renommer', () => closeDialog('rename'), 'full'),
+      saved ? btn('Dupliquer', () => closeDialog('copy'), 'full') : null,
+      saved ? btn('Copier le lien', () => closeDialog('link'), 'full') : null,
+      saved ? btn('Supprimer', () => closeDialog('delete'), 'full bad') : null));
+    if (answer === 'rename') {
+      const name = await askText('Renommer la playlist', 'Nom', state.draft.name, 'Renommer');
+      if (name) { state.draft.name = name; $('pl-name').textContent = name; changed(); }
+    }
+    if (answer === 'link') copyPlaylist({ slug: state.slug });
+    if (answer === 'copy') {
+      const name = await askText('Dupliquer la playlist', 'Nom de la copie', `${state.draft.name} (copie)`, 'Dupliquer');
+      if (!name) return;
+      const data = { ...payload(), name, slug: slugFor(name) };
+      if (!(await mayLeave())) return;
+      if (await attempt(async () => { await request('/api/playlists', 'POST', data); state.playlists = await request('/api/playlists'); }, `« ${name} » est créée`)) location.hash = `#playlist/${data.slug}`;
+    }
+    if (answer === 'delete') {
+      const slug = state.slug, users = state.devices.filter((d) => d.playlist === slug).map((d) => d.name);
+      const text = users.length ? `${users.join(', ')} ${users.length > 1 ? 'l’utilisent' : 'l’utilise'} et n’aura plus de chaînes.` : 'Son lien ne fonctionnera plus.';
+      if (!(await confirmBox(`Supprimer « ${state.draft.name} » ?`, text, 'Supprimer', true))) return;
+      if (await attempt(async () => { await request(`/api/playlists/${encodeURIComponent(slug)}`, 'DELETE'); state.playlists = await request('/api/playlists'); }, 'Playlist supprimée')) {
+        setDraft(null);
+        location.hash = '#playlists';
+      }
+    }
+  }
+
+  async function showTv() {
+    const box = h('div', {}, h('p', { class: 'muted', text: 'Calcul du résultat…' }));
+    openDialog('Comme sur la TV', box);
+    let data;
+    try { data = await request('/api/playlists/preview', 'POST', payload()); } catch (error) { box.replaceChildren(h('p', { class: 'note bad', text: error.message })); return; }
+    if (!data.groups.length) { box.replaceChildren(h('p', { class: 'muted', text: 'La playlist est vide.' })); return; }
+    box.replaceChildren(h('p', { class: 'muted', text: `${totals(data.counts)} dans ${plural(data.groups.length, 'groupe', 'groupes')}` }),
+      ...data.groups.map((g, i) => h('details', { class: 'tv', open: i === 0 }, h('summary', {}, h('span', { text: g.name }), h('span', { class: 'muted small', text: nf(g.total) })),
+        h('ul', {}, g.items.map((it) => h('li', {}, h('span', { class: 'num', text: it.num ? String(it.num) : '' }), h('span', { text: it.name }))),
+          g.total > g.items.length ? h('li', { class: 'muted', text: `et ${nf(g.total - g.items.length)} de plus` }) : null))));
+  }
+
+  // Appareils
+  function deviceRow(d, withPlaylist = false) {
+    const p = state.playlists.find((x) => x.slug === d.playlist);
+    const list = p ? `Playlist ${p.name}` : d.playlist ? 'Playlist supprimée' : 'Tout le catalogue';
+    return h('div', { class: 'item' }, icon('tv'),
+      h('div', { class: 'grow' }, h('strong', { text: d.name }), h('span', { class: 'muted small' }, withPlaylist ? `${list}. ` : '', h('span', { id: `dev-state-${d.id}`, text: deviceState(d) }))),
+      h('div', { class: 'row' },
+        d.paused ? btn('Reprendre', () => pauseDevice(d, false), '', { 'aria-label': `Reprendre ${d.name}` })
+          : withPlaylist && state.connect === d.id ? btn('Fermer', () => { state.connect = ''; render(); }, 'text')
+            : btn('Connecter', () => { state.connect = d.id; if (route().view === 'appareils') render(); else location.hash = '#appareils'; }, '', { 'aria-label': `Connecter ${d.name}` }),
+        iconBtn('dots', `Réglages de ${d.name}`, () => deviceMenu(d))));
+  }
+  function renderDevices() {
+    const devices = spaceDevices();
+    page(true, h('div', { class: 'head' }, h('h1', { text: 'Appareils' }), btn('Ajouter un appareil', addDevice, 'main')),
+      h('div', { class: 'card list' }, devices.length ? devices.map((d) => h('div', {}, deviceRow(d, true), state.connect === d.id ? connectPanel(d) : null))
+        : h('p', { class: 'empty', text: 'Aucun appareil. Ajoute ta TV ou ton téléphone pour obtenir ses codes.' })));
+  }
+  async function pauseDevice(d, paused) {
+    await attempt(() => request(`/api/devices/${d.id}`, 'PUT', { paused }), paused ? `${d.name} est en pause` : `${d.name} peut de nouveau regarder`);
+    reloadDevices();
+  }
+  const APPS = {
+    tivimate: { name: 'TiviMate', text: 'Dans TiviMate : Ajouter une playlist, puis « Xtream Codes ».', mode: 'xtream' },
+    smarters: { name: 'IPTV Smarters', text: 'Dans IPTV Smarters : « Se connecter avec Xtream Codes ».', mode: 'xtream' },
+    vlc: { name: 'VLC', text: 'Dans VLC : « Ouvrir un flux réseau », puis colle cette adresse.', mode: 'm3u' },
+    plex: { name: 'Plex ou Jellyfin', text: 'Ajoute un tuner HDHomeRun avec cette adresse. Pour Plex, l’adresse IP du serveur Plex doit aussi être indiquée dans l’interface complète.', mode: 'hdhr' },
+    other: { name: 'Autre', text: 'Ton application demande soit une adresse M3U, soit trois codes Xtream.', mode: 'all' },
+  };
+  function connectPanel(d) {
+    const base = deviceBase(d), qs = new URLSearchParams({ username: d.username, password: d.password });
+    const m3u = d.playlist ? `${base}/p/${d.playlist}.m3u?token=${encodeURIComponent(d.password)}` : `${base}/get.php?${qs}&type=m3u_plus&output=ts`;
+    const epg = d.playlist ? `${base}/p/${d.playlist}.xml?token=${encodeURIComponent(d.password)}` : `${base}/xmltv.php?${qs}`;
+    const hdhr = `${base}/hdhr/${d.username}/${d.password}`;
+    const cred = (label, value, secret = false) => {
+      const code = h('code', { text: secret ? '••••••••' : value });
+      return h('div', { class: 'cred' }, h('span', { text: label }), code,
+        secret ? btn('Voir', (e) => { const hidden = code.textContent !== value; code.textContent = hidden ? value : '••••••••'; e.target.textContent = hidden ? 'Cacher' : 'Voir'; }, 'text') : null,
+        btn('Copier', () => copy(value), 'text', { 'aria-label': `Copier : ${label}` }));
+    };
+    const xtream = [cred('Serveur', base), cred('Identifiant', d.username), cred('Mot de passe', d.password, true)];
+    const app = APPS[state.app] || APPS.tivimate;
+    const rows = { xtream, m3u: [cred('Adresse', m3u)], hdhr: [cred('Tuner', hdhr), cred('Guide', `${hdhr}/guide.xml`)], all: [cred('Playlist M3U', m3u), cred('Guide', epg), ...xtream] }[app.mode];
+    const qr = h('div', { class: 'qr small', text: 'QR code…' });
+    if (app.mode !== 'hdhr') {
+      request(`/api/devices/${encodeURIComponent(d.id)}/qr?mode=${app.mode === 'xtream' ? 'xtream' : 'm3u'}`).then((data) => {
+        const svg = new DOMParser().parseFromString(data.qr_svg || '', 'image/svg+xml').documentElement;
+        if (svg && svg.nodeName.toLowerCase() === 'svg') qr.replaceChildren(document.importNode(svg, true));
+        else qr.textContent = 'QR code indisponible';
+      }).catch(() => { qr.textContent = 'QR code indisponible'; });
+    }
+    return h('div', { class: 'connect' },
+      h('div', { class: 'sec' }, h('h3', { text: 'Quelle application utilises-tu ?' }),
+        h('div', { class: 'chips' }, Object.entries(APPS).map(([id, a]) => h('button', { type: 'button', class: 'btn', 'aria-pressed': String(APPS[state.app] === a), text: a.name, onclick: () => { state.app = id; storage('xtream-m3u-app', id); render(); } })))),
+      isExternal(d) && !publicBases().length ? h('p', { class: 'note', text: 'Cet appareil est réglé pour l’extérieur, mais le serveur n’a pas d’adresse publique : ces codes ne marchent qu’à la maison.' }) : null,
+      h('div', { class: 'connect-in' }, h('div', { class: 'creds' }, h('p', { text: app.text }), rows), app.mode === 'hdhr' ? null : qr));
+  }
+  const playlistOptions = (value) => [
+    ...(state.profiles.length < 2 || !value ? [h('option', { value: '', text: state.profiles.length < 2 ? 'Tout le catalogue' : 'Tout le catalogue de cet espace', selected: !value })] : []),
+    ...spacePlaylists().map((p) => h('option', { value: p.slug, text: p.name, selected: p.slug === value })),
+    ...(value && !spacePlaylists().some((p) => p.slug === value) ? [h('option', { value, text: `${(state.playlists.find((p) => p.slug === value) || {}).name || `${value} (supprimée)`}`, selected: true })] : [])];
+  const choices = (list, value) => list.map(([v, text]) => h('option', { value: v, text, selected: String(v) === String(value) }));
+  async function addDevice() {
+    if (!spacePlaylists().length && state.profiles.length > 1) { toast('Crée d’abord une playlist dans cet espace', true); return; }
+    const first = spacePlaylists()[0];
+    const name = h('input', { type: 'text', maxlength: '60', placeholder: 'TV Salon' });
+    const playlist = h('select', {}, playlistOptions(first ? first.slug : ''));
+    let created = null;
+    const ok = await openDialog('Ajouter un appareil', h('div', { class: 'fields' }, h('label', { class: 'field' }, 'Nom', name), h('label', { class: 'field' }, 'Playlist à regarder', playlist)), [
+      { text: 'Annuler', value: null },
+      { text: 'Ajouter', kind: 'main', run: async () => {
+        if (!name.value.trim()) { toast('Donne un nom à l’appareil', true); name.focus(); return false; }
+        return attempt(async () => { created = await request('/api/devices', 'POST', { name: name.value.trim(), playlist: playlist.value, profile: multi() ? state.profile : '' }); });
+      } }]);
+    if (!ok || !created) return;
+    state.connect = created.id;
+    await reloadDevices();
+    location.hash = '#appareils';
+  }
+  async function deviceMenu(d) {
+    const f = {
+      name: h('input', { type: 'text', value: d.name, maxlength: '60' }),
+      playlist: h('select', {}, playlistOptions(d.playlist || '')),
+      max_connections: h('select', {}, choices([[0, 'Selon l’abonnement'], [1, '1 écran'], [2, '2 écrans'], [3, '3 écrans'], [4, '4 écrans'], ...(Number(d.max_connections) > 4 ? [[d.max_connections, `${d.max_connections} écrans`]] : [])], d.max_connections || 0)),
+      priority: h('select', {}, choices([['high', 'Haute : jamais coupée'], ['normal', 'Normale'], ['low', 'Basse : laisse sa place']], d.priority || 'normal')),
+      quality_profile: h('select', {}, choices([['', 'Automatique'], ['fhd', 'Pas de 4K'], ['hd', 'Économique']], d.quality_profile || '')),
+      links: h('select', {}, choices([['lan', 'À la maison'], ...(publicBases().length ? publicBases().map((u) => [u, `Dehors : ${u.replace('https://', '')}`]) : [['external', 'Dehors']])], d.links === 'external' ? publicBases()[0] || 'external' : d.links || 'lan')),
+      schedule_start: h('input', { type: 'time', value: d.schedule_start || '' }),
+      schedule_end: h('input', { type: 'time', value: d.schedule_end || '' }),
+    };
+    const field = (label, key) => h('label', { class: 'field' }, label, f[key]);
+    const answer = await openDialog(d.name, h('div', { class: 'stack' },
+      h('div', { class: 'row' }, btn(d.paused ? 'Reprendre' : 'Mettre en pause', () => closeDialog('pause')), btn('Changer le mot de passe', () => closeDialog('code'))),
+      h('div', { class: 'fields' }, field('Nom', 'name'), field('Playlist', 'playlist'), field('Écrans en même temps', 'max_connections'), field('Priorité', 'priority'),
+        field('Qualité', 'quality_profile'), field('Utilisé', 'links'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
+      h('p', { class: 'muted small', text: 'Laisse les deux heures vides pour autoriser toute la journée.' })), [
+      { text: 'Supprimer', kind: 'bad', left: true, value: 'delete' }, { text: 'Annuler', value: null },
+      { text: 'Enregistrer', kind: 'main', run: async () => {
+        const body = {};
+        for (const [key, input] of Object.entries(f)) {
+          const value = key === 'max_connections' ? Number(input.value) : input.value.trim();
+          if (String(value) !== String(d[key] ?? (key === 'max_connections' ? 0 : ''))) body[key] = value;
+        }
+        if (!Object.keys(body).length) return 'same';
+        return (await attempt(() => request(`/api/devices/${d.id}`, 'PUT', body), 'Appareil enregistré')) ? 'saved' : false;
+      } }]);
+    if (answer === 'saved') reloadDevices();
+    if (answer === 'pause') pauseDevice(d, !d.paused);
+    if (answer === 'code' && await confirmBox('Changer le mot de passe ?', `L’ancien ne marchera plus : il faudra saisir le nouveau sur ${d.name}.`, 'Changer')) {
+      if (await attempt(() => request(`/api/devices/${d.id}`, 'PUT', { regenerate: true }), 'Nouveau mot de passe créé')) { state.connect = d.id; reloadDevices(); }
+    }
+    if (answer === 'delete' && await confirmBox(`Supprimer ${d.name} ?`, 'Cet appareil perdra tout de suite l’accès aux chaînes.', 'Supprimer', true)) {
+      await attempt(() => request(`/api/devices/${d.id}`, 'DELETE'), 'Appareil supprimé');
+      reloadDevices();
+    }
+  }
+
+  // Programme TV
+  let guideTicket = 0;
+  function renderGuide(slug) {
+    const lists = spacePlaylists();
+    const chosen = (lists.find((p) => p.slug === slug) || lists.find((p) => p.slug === storage('xtream-m3u-guide')) || lists[0] || {}).slug;
+    if (!chosen) { page(true, h('h1', { text: 'À la télé en ce moment' }), h('p', { class: 'muted', text: 'Crée d’abord une playlist.' })); return; }
+    const box = h('div', { class: 'card list' }, h('p', { class: 'empty', text: 'Chargement du programme…' }));
+    const search = h('input', { type: 'search', placeholder: 'Chercher une émission (7 jours)', 'aria-label': 'Chercher une émission' });
+    const load = async () => {
+      const ticket = ++guideTicket, q = search.value.trim();
+      const params = new URLSearchParams({ slug: select.value });
+      if (q) params.set('q', q);
+      storage('xtream-m3u-guide', select.value);
+      let rows;
+      try {
+        const data = await request(`/api/now?${params}`);
+        const line = (c, p) => h('div', { class: 'prog' }, h('strong', { text: c.name }), h('div', {}, p ? [`${hhmm(p.start)} `, h('strong', { text: p.title })] : h('span', { class: 'muted', text: 'Pas de programme connu' }),
+          q ? h('div', { class: 'muted small', text: new Date(c.start * 1000).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }) }) : null,
+          !q && p ? h('progress', { max: '100', value: String(Math.round(100 * Math.min(1, Math.max(0, (data.at - p.start) / Math.max(1, p.stop - p.start))))), 'aria-hidden': 'true' }) : null,
+          !q && c.next ? h('div', { class: 'muted small', text: `Ensuite à ${hhmm(c.next.start)} : ${c.next.title}` }) : null));
+        rows = q ? data.results.map((r) => line(r, r)) : data.channels.map((c) => line(c, c.now));
+        if (!rows.length) rows = [h('p', { class: 'empty', text: q ? 'Aucune émission trouvée.' : 'Aucune chaîne dans cette playlist.' })];
+        if (!q && data.total > data.channels.length) rows.push(h('p', { class: 'empty', text: `Les ${data.channels.length} premières chaînes sur ${nf(data.total)}.` }));
+      } catch (error) { rows = [h('p', { class: 'empty', text: error.message })]; }
+      if (ticket === guideTicket) box.replaceChildren(...rows);
+    };
+    const select = h('select', { 'aria-label': 'Playlist', onchange: load }, lists.map((p) => h('option', { value: p.slug, text: p.name, selected: p.slug === chosen })));
+    search.addEventListener('input', debounce(load, 350));
+    page(true, h('div', { class: 'head' }, h('h1', { text: 'À la télé en ce moment' }), select), h('div', { class: 'search' }, icon('search'), search), box);
+    load();
+  }
+
+  // Réglages
+  function renderSettings() {
+    const theme = storage('xtream-m3u-theme');
+    const link = (title, text, query) => h('a', { class: 'link-row', href: fullLink(query) }, h('span', { class: 'grow' }, h('strong', { text: title }), h('span', { class: 'muted small', text })), icon('next'));
+    const accounts = state.accounts;
+    page(true, h('h1', { text: 'Réglages' }),
+      h('section', { class: 'sec' }, h('h2', { text: 'Abonnements' }), h('div', { class: 'card list', id: 'accounts' },
+        accounts === null ? h('p', { class: 'empty', text: 'Vérification…' }) : accounts.length ? accounts.map((p) => {
+          const a = p.account;
+          const text = !a ? 'Le fournisseur n’a pas répondu' : [a.status === 'Active' || !a.status ? 'Actif' : `État : ${a.status}`, a.exp_date ? `jusqu’au ${longDate(a.exp_date)}` : '', Number(a.max_connections) ? plural(Number(a.max_connections), 'connexion', 'connexions') : ''].filter(Boolean).join(', ');
+          return h('div', { class: 'item' }, h('div', { class: 'grow' }, h('strong', { text: p.name }), h('span', { class: 'muted small', text })));
+        }) : h('p', { class: 'empty', text: 'Abonnements indisponibles pour le moment.' })),
+      h('div', { class: 'row' }, btn('Mettre à jour la liste des chaînes', async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = 'Mise à jour…';
+        await attempt(() => loadCatalog('live', scopeOf(null), true), 'Liste des chaînes à jour');
+        render();
+      }))),
+      h('section', { class: 'sec' }, h('h2', { text: 'Affichage' }), h('div', { class: 'card list' },
+        h('label', { class: 'opt' }, h('span', {}, h('strong', { text: 'Couleurs' })), h('select', { onchange: (e) => { storage('xtream-m3u-theme', e.target.value); applyTheme(); } }, choices([['', 'Comme l’appareil'], ['light', 'Clair'], ['dark', 'Sombre']], theme))),
+        h('div', { class: 'item' }, h('div', { class: 'grow' }, h('strong', { text: 'Ancienne interface' }), h('span', { class: 'muted small', text: 'Tes playlists et tes appareils restent les mêmes.' })), btn('Revenir à l’ancienne interface', leaveNew)))),
+      h('section', { class: 'sec' }, h('h2', { text: 'Réglages avancés' }), h('p', { class: 'muted', text: 'Ils s’ouvrent dans l’interface complète. Un bouton en haut te ramène ici.' }), h('div', { class: 'card list' },
+        link('Gérer les abonnements', 'Ajouter, modifier, connexions réservées', '&t=providers#systeme'),
+        link('Alertes Telegram', 'Expiration, pannes, résumé de la semaine', '&t=alerts#systeme'),
+        link('Accès à distance et guides TV', 'Tunnel Cloudflare, code obligatoire, sources du guide', '&t=network#systeme'),
+        link('Sauvegardes', 'Copie, restauration, exports', '&t=backup#systeme'),
+        link('Diagnostic', 'Vérifier le serveur et les chaînes', '&t=overview#systeme'),
+        link('Historique des lectures', 'Chaînes les plus regardées ou instables', '#tableau-de-bord'))),
+      h('p', { class: 'muted small', text: state.status ? `Version ${state.status.version}` : '' }));
+  }
+  function leaveNew() {
+    document.cookie = 'xtream-m3u-ui=; path=/; max-age=0; samesite=strict';
+    history.replaceState(null, '', '/#systeme');
+    location.reload();  // changer seulement « #… » ne rechargerait pas la page
+  }
+
+  function applyTheme() {
+    const mode = storage('xtream-m3u-theme');
+    if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode;
+    else delete document.documentElement.dataset.theme;
+  }
+
+  // ----------------------------------------------------------- démarrage
+  $('dialog-x').addEventListener('click', () => closeDialog(null));
+  $('dialog').addEventListener('close', () => { if (!$('dialog').open) closeDialog(null); });  // Échap ; pas si une autre fenêtre a suivi
+  $('dialog-form').addEventListener('submit', (event) => event.preventDefault());
+  $('save-ok').addEventListener('click', saveDraft);
+  $('save-cancel').addEventListener('click', async () => {
+    if (state.slug === null) {
+      if (!(await confirmBox('Abandonner cette playlist ?', 'Elle n’a pas encore été enregistrée.', 'Abandonner', true))) return;
+      setDraft(null);
+      location.hash = '#playlists';
+      return;
+    }
+    if (!(await confirmBox('Annuler les modifications ?', 'La playlist revient à sa dernière version enregistrée.', 'Tout annuler', true))) return;
+    setDraft(JSON.parse(state.original));
+    render();
+  });
+  $('space-select').addEventListener('change', async (event) => {
+    const id = event.target.value;
+    if (!(await mayLeave())) { event.target.value = state.profile; return; }
+    storage('xtream-m3u-profile', id);
+    setDraft(null);
+    location.hash = '#accueil';
+    location.reload();
+  });
+  window.addEventListener('hashchange', onRoute);
+  window.addEventListener('beforeunload', (event) => { if (isDirty()) event.preventDefault(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollStreams(); });
+
+  applyTheme();
+  state.app = APPS[storage('xtream-m3u-app')] ? storage('xtream-m3u-app') : 'tivimate';
+  loadBase().then(() => {
+    if (route().view === 'playlist' && route().arg === 'nouvelle') history.replaceState(null, '', '#playlists');
+    current = location.hash;
+    render();
+    pollStreams();
+    // Les chaînes sont chargées d'avance : l'écran de choix s'ouvre sans attendre.
+    if (!state.offline) loadCatalog('live', scopeOf(state.draft)).catch(() => {});
+    loadAccounts().then(() => { if (['accueil', 'reglages'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') renderHomeStatus(); else render(); } });
+  });
+})();

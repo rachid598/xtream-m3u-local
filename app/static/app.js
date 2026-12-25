@@ -17,7 +17,7 @@
       prefix: 'series:', fields: ['series_category_ids', 'included_series_ids', 'excluded_series_ids'], actions: 'get_series_categories et get_series', categoriesAction: 'get_series_categories' },
   };
   const emptyCatalog = () => ({ categories: [], categoryNames: new Map(), channels: [], channelById: new Map(),
-    channelsByCat: new Map(), catalogLoaded: false, categoriesError: null, loading: null, raw: null });
+    channelsByCat: new Map(), catalogLoaded: false, categoriesError: null, loading: null, raw: null, scope: null });
   const emptySelection = () => ({ selected: new Set(), included: new Set(), excluded: new Set() });
 
   // ------------------------------------------------------------------ état
@@ -139,7 +139,8 @@
       if (!dbPromise) {
         dbPromise = new Promise((resolve) => {
           try {
-            const req = indexedDB.open('xtream-m3u-catalog-v1', 1);
+            indexedDB.deleteDatabase('xtream-m3u-catalog-v1');  // ancien format : tous les abonnements d'un bloc
+            const req = indexedDB.open('xtream-m3u-catalog-v2', 1);
             req.onupgradeneeded = () => {
               if (!req.result.objectStoreNames.contains('catalogs')) req.result.createObjectStore('catalogs');
             };
@@ -239,7 +240,28 @@
 
   /** Catalogues filtrés sur l'abonnement de la playlist ouverte (tous si « mélange »). */
   function reapplyCatalogs() {
-    for (const kind of KINDS) if (state.cat[kind].raw) applyCatalog(state.cat[kind].raw);
+    for (const kind of KINDS) {
+      const target = state.cat[kind];
+      if (!target.raw) continue;
+      applyCatalog(target.raw);
+      if (!scopeLoaded(kind)) {  // passage en « mélange » : il manque les autres abonnements
+        target.catalogLoaded = false;
+        ensureCatalog(kind);
+      }
+    }
+  }
+
+  /** Abonnements à demander au serveur (« 1,3 ») ; vide = tout le catalogue. */
+  function catalogScope() {
+    const wanted = catalogProviders();
+    return wanted ? [...wanted].sort().join(',') : '';
+  }
+  /** Le catalogue en mémoire contient-il tous les abonnements visibles dans l'éditeur ? */
+  function scopeLoaded(kind) {
+    const have = state.cat[kind].scope;
+    if (!have) return have === '';
+    const wanted = catalogScope();
+    return Boolean(wanted) && wanted.split(',').every((id) => have.split(',').includes(id));
   }
 
   async function switchProfile(id) {
@@ -4246,12 +4268,14 @@
 
   async function loadCatalog(force = false, kind = state.kind) {
     try {
-      const cached = !force ? await catalogCache.get(kind) : null;
+      const scope = catalogScope();
+      const cacheKey = scope ? `${kind}|${scope}` : kind;
+      const cached = !force ? await catalogCache.get(cacheKey) : null;
       const headers = { Accept: 'application/json', 'X-Requested-With': 'XtreamM3ULocal' };
       if (!force && cached && cached.etag && cached.catalog) headers['If-None-Match'] = cached.etag;
       let response;
       try {
-        response = await fetch(`/api/catalog?kind=${kind}${force ? '&refresh=1' : ''}`, {
+        response = await fetch(`/api/catalog?kind=${kind}${scope ? `&providers=${scope}` : ''}${force ? '&refresh=1' : ''}`, {
           method: 'GET', headers, credentials: 'same-origin',
         });
       } catch (_) {
@@ -4264,9 +4288,11 @@
         try { data = await response.json(); } catch (_) { /* réponse non JSON */ }
         if (!response.ok) throw new Error((data && data.error) || `Erreur HTTP ${response.status}`);
         const etag = response.headers && response.headers.get ? (response.headers.get('ETag') || '') : '';
-        if (etag && data) catalogCache.put(kind, etag, data);
+        if (etag && data) catalogCache.put(cacheKey, etag, data);
       }
+      state.cat[kind].scope = scope;
       applyCatalog(data);
+      if (!scopeLoaded(kind)) return loadCatalog(force, kind);  // « mélange » choisi pendant le chargement
       if (force) toast(`Catalogue ${KIND[kind].label.toLowerCase()} actualisé`);
       return true;
     } catch (error) {
@@ -4570,16 +4596,32 @@
     }
     if (playlists.status === 'fulfilled') state.playlists = playlists.value;
     else showError(playlists.reason.message);
+    const query = new URLSearchParams(location.search);  // ?p=salon&s=organize ou ?t=alerts : lien de la nouvelle interface
+    const asked = state.playlists.find((p) => p.slug === query.get('p') && inProfile(p));
     const fromHash = Object.keys(VIEWS).find((v) => VIEWS[v] === location.hash);
-    const initialView = fromHash || (state.playlists.length > 0 ? 'dashboard' : 'playlists');
+    const initialView = asked ? 'playlists' : fromHash || (state.playlists.length > 0 ? 'dashboard' : 'playlists');
     state.view = '';
     const firstInProfile = [...state.playlists].sort((a, b) => collator.compare(a.name, b.name));
-    load(firstInProfile.find((p) => hasMultipleSources() && playlistProfile(p) === state.profile) || firstInProfile.find(inProfile) || null);
+    load(asked || firstInProfile.find((p) => hasMultipleSources() && playlistProfile(p) === state.profile) || firstInProfile.find(inProfile) || null);
     switchView(initialView);
+    if (asked && SECTIONS.includes(query.get('s'))) selectSection(query.get('s'));
+    if (SYS_TABS.includes(query.get('t'))) selectSysTab(query.get('t'));
     loadStreams();
     loadSummary();
     loadAccount();
   }
+
+  // ------------------------------------------------- choix de l'interface
+  /** Ancienne ou nouvelle interface : choix gardé dans ce navigateur (cookie lu par le serveur pour « / »). */
+  async function openNewInterface() {
+    if (!(await confirmLeave())) return;
+    $('dirty').hidden = true;
+    document.cookie = 'xtream-m3u-ui=2; path=/; max-age=31536000; samesite=strict';
+    location.href = '/';
+  }
+  $('ui-new').addEventListener('click', openNewInterface);
+  $('ui-back').addEventListener('click', openNewInterface);
+  $('ui-bar').hidden = !/(?:^|;\s*)xtream-m3u-ui=2(?:;|$)/.test(document.cookie);
 
   // ---------------------------------------------------------- événements
   $('theme-toggle').addEventListener('click', toggleTheme);

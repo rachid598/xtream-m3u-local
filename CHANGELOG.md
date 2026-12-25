@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.44.0] — 2026-12-25
+
+### Nouveauté
+- **Nouvelle interface au choix** : **Réglages (Système) → « Nouvelle interface » → Essayer**. Elle est plus simple : quatre écrans (Accueil, Playlists, Appareils, Réglages), catégories rangées par pays, panneau « Dans ta playlist », codes et QR par application (TiviMate, IPTV Smarters, VLC, Plex / Jellyfin), thèmes clair et sombre. **L'interface actuelle reste celle par défaut**, et « Revenir à l'ancienne interface » y ramène à tout moment. Le choix est gardé dans chaque navigateur ; les playlists, les appareils et les liens sont les mêmes. Les fonctions avancées (abonnements, alertes, tunnel, sauvegardes, groupes personnels, règles, guide) s'ouvrent dans l'interface complète.
+
+### Performances
+- **Ouverture plus rapide avec un gros catalogue** : l'interface ne demande plus que les chaînes de l'espace ouvert (et des abonnements mélangés à ses playlists), le serveur prépare la liste d'avance dès que le catalogue est chargé, et sa construction est environ trois fois plus rapide. Aucune requête supplémentaire vers le fournisseur.
+
 ## [3.43.2] — 2026-12-25
 
 ### Corrections

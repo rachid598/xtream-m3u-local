@@ -3282,7 +3282,7 @@ def main() -> None:
     prepare_data_dir(config.data_dir)
     from .restoration import recover
     recover(config.data_dir)
-    from .web import make_web_server
+    from .web import make_web_server, start_catalog_preparation
     providers = provider_store.ProviderStore(config.data_dir)
     provider_store.install(providers)
     settings.install(settings.Settings(config.data_dir, default_epg_sources=tuple(DEFAULT_EPG_GUIDES)))
@@ -3322,6 +3322,7 @@ def main() -> None:
         )
     # Préchargement du catalogue pour que la première ouverture soit rapide.
     threading.Thread(target=_warmup, args=(api,), daemon=True).start()
+    start_catalog_preparation(api, config, store)
     try:
         web.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

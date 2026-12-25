@@ -1008,3 +1008,7 @@ dialog.qr-dialog { width: min(400px, calc(100vw - 24px)); }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* Interface complète ouverte depuis la nouvelle interface */
+.ui-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 14px; padding: 8px 16px; background: var(--bg-elev); border-bottom: 1px solid var(--border); font-size: .9rem; }
+.ui-bar[hidden] { display: none; }

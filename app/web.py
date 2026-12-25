@@ -7,7 +7,7 @@ import hmac
 import json
 import logging
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -35,6 +35,9 @@ STATIC_FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    # Nouvelle interface (Réglages → « Essayer la nouvelle interface »), servie sur « / » à la place de index.html.
+    "/static/nouvelle.css": ("nouvelle.css", "text/css; charset=utf-8"),
+    "/static/nouvelle.js": ("nouvelle.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
     # Lecteur HLS pour l'aperçu dans le navigateur (hls.js 1.5.20, licence Apache 2.0, embarqué : aucun CDN).
     "/static/vendor/hls.light.min.js": ("vendor/hls.light.min.js", "text/javascript; charset=utf-8"),
@@ -116,9 +119,12 @@ class WebHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def send_cached(self, raw: bytes, packed: bytes | None, etag: str, content_type: str, *,
+    def send_cached(self, raw: bytes | None, packed: bytes | None, etag: str, content_type: str, *,
                     allow_304: bool = True) -> None:
-        """Réponse déjà sérialisée/compressée en mémoire : validation ``ETag``/``304`` sans recalcul."""
+        """Réponse déjà sérialisée/compressée en mémoire : validation ``ETag``/``304`` sans recalcul.
+
+        ``raw`` vaut ``None`` quand seule la version compressée est gardée en mémoire.
+        """
         if allow_304 and etag_matches(self.headers, etag):
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -128,8 +134,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self._security_headers()
             self.end_headers()
             return
-        use_gzip = packed is not None and len(raw) >= MIN_GZIP_SIZE and accepts_gzip(self.headers)
-        body = packed if use_gzip else raw
+        use_gzip = packed is not None and accepts_gzip(self.headers)
+        body = packed if use_gzip else (raw if raw is not None else gzip.decompress(packed or b""))
         self.send_response(200)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
@@ -226,6 +232,8 @@ class WebHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parts.query)
         if path in STATIC_FILES:
             name, ctype = STATIC_FILES[path]
+            if name == "index.html" and self.wants_new_ui(qs.get("ui", [""])[0]):
+                name = "nouvelle.html"
             try:
                 return self.output(200, (STATIC_DIR / name).read_bytes(), ctype, cacheable=True)
             except OSError:
@@ -258,7 +266,8 @@ class WebHandler(BaseHTTPRequestHandler):
                 items, categories = self.api.catalog(refresh=refresh, kind=kind)
             except UpstreamError as exc:
                 return self.json(502, {"error": str(exc)})
-            raw, packed, etag = _cached_catalog_response(items, categories, self.api, kind)
+            wanted = catalog_providers(self.api, qs.get("providers", [""])[0])
+            raw, packed, etag = _cached_catalog_response(items, categories, self.api, kind, wanted)
             return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", allow_304=not refresh)
         if path == "/api/streams":
             return self.json(200, self.streams_status(profile))
@@ -319,6 +328,12 @@ class WebHandler(BaseHTTPRequestHandler):
                 return self.json(502, {"error": "Épisodes indisponibles (get_series_info)"})
             return self.json(200, {"series_id": series_match.group(1), "episodes": episodes})
         return self.json(404, {"error": "Route introuvable"})
+
+    def wants_new_ui(self, forced: str) -> bool:
+        """Nouvelle interface : choisie dans les Réglages (cookie du navigateur) ; ``?ui=1`` / ``?ui=2`` l'emportent."""
+        if forced in ("1", "2"):
+            return forced == "2"
+        return bool(re.search(r"(?:^|;\s*)xtream-m3u-ui=2(?:;|$)", self.headers.get("Cookie") or ""))
 
     # ------------------------------------------------------------ réglages
     def settings_status(self) -> dict:
@@ -1799,33 +1814,37 @@ def profiles(api, config, store: PlaylistStore | None = None) -> list[dict]:
     return [s for s in all_sources if s["id"] == "1" or not s["aux"] or s["id"] in used]
 
 
+def catalog_providers(api, raw: str) -> tuple[str, ...] | None:
+    """Abonnements demandés par ``?providers=1,3`` ; ``None`` = catalogue complet (rien à filtrer)."""
+    known = [str(i) for i in getattr(api, "indices", None) or ()]
+    if len(known) < 2:
+        return None
+    asked = set(raw.split(","))
+    wanted = tuple(i for i in known if i in asked)
+    return wanted if wanted and len(wanted) < len(known) else None
+
+
 def catalog_payload(channels: list[dict], categories: dict[str, str], api: XtreamAPI | None = None,
-                    kind: str = "live") -> dict:
+                    kind: str = "live", providers: tuple[str, ...] | None = None, *, gentle: bool = False) -> dict:
     """Catalogue pour le navigateur : aucun identifiant fournisseur, toutes les catégories avec compteurs.
 
-    Même structure pour le direct, les films et les séries (clé ``channels`` = éléments).
+    Même structure pour le direct, les films et les séries (clé ``channels`` = éléments). ``providers`` limite
+    la réponse à ces abonnements ; ``gentle`` cède régulièrement la main (préparation en arrière-plan).
     """
     st = api.kind_state(kind) if api else None
     multi = len(getattr(api, "apis", ())) > 1
+    keep = set(providers) if providers and multi else None
     counts: Counter[str] = Counter()
-    for channel in channels:
-        for cid in channel["category_ids"]:
-            counts[cid] += 1
-    meta = st.category_meta if st else {}
-    category_list = []
-    for position, (cid, name) in enumerate(categories.items()):
-        info = meta.get(cid, {})
-        entry = {"category_id": cid, "name": name, "count": counts.get(cid, 0),
-                 "parent_id": info.get("parent_id", ""), "position": position,
-                 "source": info.get("source", "provider")}
-        if info.get("provider"):
-            entry["provider"] = info["provider"]
-        if multi:
-            entry["profile"] = api.provider_of(cid) if cid != "none" else "1"
-        category_list.append(entry)
     channel_list = []
     library = logos.current() if kind == "live" else None
-    for c in channels:
+    names: dict[tuple[str, str], tuple] = {}  # le même nom revient souvent d'un abonnement à l'autre
+    for position, c in enumerate(channels):
+        if gentle and position % 500 == 0:
+            time.sleep(0.001)  # laisse passer les flux en cours de lecture
+        profile = api.provider_of(c["stream_id"]) if multi else ""
+        if keep is not None and profile not in keep:
+            continue
+        counts.update(c["category_ids"])
         entry = {
             "stream_id": c["stream_id"],
             "name": c["name"],
@@ -1836,18 +1855,36 @@ def catalog_payload(channels: list[dict], categories: dict[str, str], api: Xtrea
             "num": c["num"],
         }
         if multi:
-            entry["profile"] = api.provider_of(c["stream_id"])
+            entry["profile"] = profile
         if kind == "live":
-            regional = regional_group_key(c["name"], categories.get(c["category_id"], ""))
+            label = (c["name"], categories.get(c["category_id"], ""))
+            found = names.get(label)
+            if found is None:
+                found = names[label] = (regional_group_key(*label), library.match(*label) if library else None)
+            regional, hq = found
             if regional[0]:
                 entry["regional"] = regional
-        hq = library.match(c["name"], categories.get(c["category_id"], "")) if library else None
-        if hq:
-            entry["logo_hq"] = f"/logo/{hq}.png"
+            if hq:
+                entry["logo_hq"] = f"/logo/{hq}.png"
         for extra in ("ext", "year", "rating", "archive", "adult"):
             if c.get(extra):
                 entry[extra] = c[extra]
         channel_list.append(entry)
+    meta = st.category_meta if st else {}
+    category_list = []
+    for position, (cid, name) in enumerate(categories.items()):
+        profile = (api.provider_of(cid) if cid != "none" else "1") if multi else ""
+        if keep is not None and profile not in keep and not (cid == "none" and counts.get(cid)):
+            continue
+        info = meta.get(cid, {})
+        entry = {"category_id": cid, "name": name, "count": counts.get(cid, 0),
+                 "parent_id": info.get("parent_id", ""), "position": position,
+                 "source": info.get("source", "provider")}
+        if info.get("provider"):
+            entry["provider"] = info["provider"]
+        if multi:
+            entry["profile"] = profile
+        category_list.append(entry)
     return {
         "kind": kind,
         "categories": category_list,
@@ -1857,9 +1894,11 @@ def catalog_payload(channels: list[dict], categories: dict[str, str], api: Xtrea
     }
 
 
-# Cache mémoire par type (« live », « vod », « series ») : évite de reconstruire et recompresser
-# des dizaines de milliers d'entrées à chaque ouverture / F5 de l'interface.
-_CATALOG_CACHE: dict[str, tuple[tuple, bytes, bytes | None, str]] = {}
+# Cache mémoire par type et par abonnements demandés : évite de reconstruire et recompresser des dizaines
+# de milliers d'entrées à chaque ouverture / F5 de l'interface. Seule la version compressée est gardée.
+_CatalogKey = tuple[str, tuple[str, ...] | None]
+_CATALOG_CACHE: OrderedDict[_CatalogKey, tuple[tuple, bytes | None, bytes | None, str]] = OrderedDict()
+_CATALOG_CACHE_MAX = 24
 _CATALOG_LOCKS: dict[str, threading.Lock] = {k: threading.Lock() for k in KINDS}
 
 
@@ -1889,24 +1928,81 @@ def _catalog_cache_signature(channels: list[dict], categories: dict[str, str],
     )
 
 
-def _cached_catalog_response(channels: list[dict], categories: dict[str, str],
-                             api: XtreamAPI | None, kind: str) -> tuple[bytes, bytes | None, str]:
-    """Retourne ``(json_utf8, json_gzip_ou_None, etag)`` mis en cache tant que le catalogue ne change pas."""
+def _cached_catalog_response(channels: list[dict], categories: dict[str, str], api: XtreamAPI | None, kind: str,
+                             providers: tuple[str, ...] | None = None, *,
+                             gentle: bool = False) -> tuple[bytes | None, bytes | None, str]:
+    """``(json_utf8, json_gzip, etag)`` mis en cache tant que le catalogue ne change pas (l'un des deux corps suffit)."""
+    key = (kind, providers)
     sig = _catalog_cache_signature(channels, categories, api, kind)
-    cached = _CATALOG_CACHE.get(kind)
+    cached = _CATALOG_CACHE.get(key)
     if cached is not None and cached[0] == sig:
-        return cached[1], cached[2], cached[3]
+        return cached[1:]
     lock = _CATALOG_LOCKS.setdefault(kind, threading.Lock())
     with lock:
-        cached = _CATALOG_CACHE.get(kind)
+        cached = _CATALOG_CACHE.get(key)
         if cached is not None and cached[0] == sig:
-            return cached[1], cached[2], cached[3]
-        raw = json.dumps(catalog_payload(channels, categories, api, kind),
+            return cached[1:]
+        raw = json.dumps(catalog_payload(channels, categories, api, kind, providers, gentle=gentle),
                          ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         packed = gzip.compress(raw, compresslevel=6) if len(raw) >= MIN_GZIP_SIZE else None
         etag = etag_of(raw)
-        _CATALOG_CACHE[kind] = (sig, raw, packed, etag)
+        for old in [k for k, v in _CATALOG_CACHE.items() if k[0] == kind and v[0] != sig]:
+            _CATALOG_CACHE.pop(old, None)  # catalogue remplacé : les anciennes réponses ne serviront plus
+        _CATALOG_CACHE[key] = (sig, None if packed else raw, packed, etag)
+        while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX:
+            _CATALOG_CACHE.popitem(last=False)
         return raw, packed, etag
+
+
+def catalog_sets(api, config, store: PlaylistStore | None = None) -> list[tuple[str, ...] | None]:
+    """Abonnements que l'interface demande ensemble : chaque espace seul, puis ses playlists « mélange »."""
+    all_sources = sources(api, config)
+    if len(all_sources) < 2:
+        return [None]
+    sets = [[p["id"]] for p in profiles(api, config, store)]
+    mixable = [s["id"] for s in all_sources if s["mixable"]]
+    try:
+        playlists = store.list() if store is not None else []
+    except RuntimeError:
+        playlists = []
+    sets += [[p.get("provider") or "1", *mixable] for p in playlists if p.get("mix") or not p.get("provider")]
+    return list(dict.fromkeys(catalog_providers(api, ",".join(ids)) for ids in sets))
+
+
+def prepare_catalogs(api, config, store: PlaylistStore | None = None) -> int:
+    """Prépare d'avance le catalogue du direct demandé par l'interface ; retourne le nombre de réponses en mémoire.
+
+    Ne sollicite jamais le fournisseur : seul un catalogue déjà chargé est préparé.
+    """
+    st = api.kind_state("live")
+    if st.items is None:
+        return 0
+    wanted = catalog_sets(api, config, store)
+    for providers in wanted:
+        _cached_catalog_response(st.items, st.categories, api, "live", providers, gentle=True)
+    return len(wanted)
+
+
+def start_catalog_preparation(api, config, store: PlaylistStore, *, interval: float = 5.0,
+                              stop: threading.Event | None = None) -> threading.Thread:
+    """Garde le catalogue prêt : la première ouverture après un démarrage ou une mise à jour n'attend plus."""
+    stop = stop or threading.Event()
+
+    def loop() -> None:
+        seen = None
+        while not stop.wait(interval):
+            try:
+                st = api.kind_state("live")
+                state = (id(st.items), st.updated_at) if st.items is not None else None
+                if state is not None and state == seen:  # stable depuis un tour : les autres abonnements ont fini
+                    prepare_catalogs(api, config, store)
+                seen = state
+            except Exception:  # préparation facultative : la page construira la réponse elle-même
+                LOG.debug("Préparation du catalogue impossible", exc_info=True)
+
+    worker = threading.Thread(target=loop, name="catalog-prepare", daemon=True)
+    worker.start()
+    return worker
 
 
 def _history_device_key(entry: dict) -> str:
