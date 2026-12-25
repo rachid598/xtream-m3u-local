@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [3.47.1] — 2026-12-25
+
+### Correction
+- **Son décalé, puis plus de son** : quand la TV lisait un peu moins vite que le fournisseur n'envoyait (Wi-Fi, tampon du lecteur plein), le serveur jetait des morceaux du flux, son compris. Plus rien n'est jeté : le serveur ralentit au rythme de la TV. Sur une chaîne partagée entre plusieurs écrans, un écran trop en retard (16 Mo) est déconnecté et se reconnecte, sans gêner les autres.
+- **Coupure du fournisseur sur une chaîne sans version de secours** : le serveur recollait un nouveau flux à la suite de l'ancien, avec une autre horloge, ce qui pouvait décaler ou couper le son. Il ferme maintenant la connexion et le lecteur se reconnecte, comme pour les chaînes avec secours. `FAILOVER_MODE=splice` garde l'ancien comportement, pour un lecteur qui ne se reconnecte pas seul (VLC).
+- Une TV lente ne fait plus passer une chaîne pour lente ou figée.
+
 ## [3.47.0] — 2026-12-25
 
 ### Changement

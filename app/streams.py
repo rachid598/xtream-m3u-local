@@ -1379,6 +1379,35 @@ class TsFreezeDetector:
         return ""
 
 
+class ViewerQueue(queue.Queue):
+    """File d'attente d'un écran, limitée en octets et non en nombre de blocs (un bloc réseau fait 1 à 64 Kio).
+
+    Aucun bloc n'est jamais jeté : un trou dans le flux décale le son ou le fait disparaître sur la TV.
+    """
+
+    def _init(self, maxsize: int) -> None:
+        super()._init(maxsize)
+        self._bytes = 0
+
+    def _qsize(self) -> int:
+        return self._bytes
+
+    def _put(self, item: bytes | None) -> None:
+        super()._put(item)
+        self._bytes += len(item) if item else 1
+
+    def _get(self) -> bytes | None:
+        item = super()._get()
+        self._bytes -= len(item) if item else 1
+        return item
+
+    def end(self) -> None:
+        """Marque la fin du flux, même si la file est pleine."""
+        with self.mutex:
+            self._put(None)
+            self.not_empty.notify()
+
+
 class LiveChannelPump:
     """Pompe partagée pour un flux direct MPEG-TS : une seule connexion fournisseur sert plusieurs écrans.
 
@@ -1387,6 +1416,8 @@ class LiveChannelPump:
     """
 
     JOIN_BURST_BYTES = 256 * 1024  # pré-remplissage envoyé à un nouvel écran (démarrage rapide)
+    VIEWER_BUFFER_BYTES = 4 * 1024 * 1024         # écran seul : au-delà, on lit le fournisseur au rythme de la TV
+    SHARED_BUFFER_BYTES = 16 * 1024 * 1024        # chaîne partagée : au-delà, l'écran en retard est déconnecté
 
     def __init__(self, sid: str, upstream, session: StreamSession, streams: StreamManager, hub: "LiveHub", *,
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
@@ -1543,7 +1574,7 @@ class LiveChannelPump:
             self._cancel_grace_timer_locked()
             vid = self.session.add_viewer(client=client, device=device, priority=priority,
                                           device_id=device_id, consumer_profile=consumer_profile)
-            q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+            q = ViewerQueue(maxsize=self.SHARED_BUFFER_BYTES)
             if not primary:
                 for chunk in self._seed_chunks_locked():
                     try:
@@ -1574,7 +1605,7 @@ class LiveChannelPump:
         self.hub._remove(self)
         _shutdown_upstream(self.upstream)
         for q in queues:
-            _put_sentinel(q)
+            q.end()
         if release_now:
             self.streams.release(self.session)
 
@@ -1592,7 +1623,7 @@ class LiveChannelPump:
         self.hub._remove(self)
         _shutdown_upstream(self.upstream)
         for q in queues:
-            _put_sentinel(q)
+            q.end()
         if release_now:
             self.streams.release(self.session)
 
@@ -1639,6 +1670,35 @@ class LiveChannelPump:
             self.streams.release(self.session)
         return transferred
 
+    def _deliver(self, chunk: bytes, aligned: bytes) -> tuple[bool, bool]:
+        """Donne un bloc à chaque écran, sans en perdre un seul. Retourne ``(encore_un_écran, on_a_attendu)``.
+
+        Un écran seul qui lit lentement ralentit la lecture chez le fournisseur, comme une connexion directe.
+        À plusieurs, il ne doit pas gêner les autres : trop en retard, il est déconnecté et le lecteur se reconnecte.
+        """
+        waited = False
+        with self._lock:
+            viewers = list(self._viewers.values())
+        while len(viewers) == 1 and viewers[0]["q"].qsize() >= self.VIEWER_BUFFER_BYTES:
+            if self.session.cancelled.is_set() or not self._accepting or viewers[0]["stop"].is_set():
+                return True, True        # la boucle de lecture voit la fin elle-même
+            waited = True
+            time.sleep(0.02)
+            with self._lock:
+                viewers = list(self._viewers.values())
+        with self._lock:
+            if aligned:
+                self._push_ring_locked(aligned)   # avec l'envoi : un écran qui rejoint ne reçoit pas le bloc deux fois
+            viewers = list(self._viewers.values())
+            for viewer in viewers:
+                try:
+                    viewer["q"].put_nowait(chunk)
+                except queue.Full:
+                    LOG.info("Écran trop en retard sur le flux partagé %s : déconnecté", self.sid)
+                    viewer["stop"].set()
+                    threading.Thread(target=_abort_viewer, args=(viewer,), daemon=True).start()
+        return bool(viewers), waited
+
     def _run(self) -> None:
         if self._stall is not None:
             try:
@@ -1646,11 +1706,11 @@ class LiveChannelPump:
             except AttributeError:
                 pass
         reader = getattr(self.upstream, "read1", self.upstream.read)
-        freeze_det = (
-            TsFreezeDetector(freeze_seconds=self._freeze_seconds,
-                             low_bitrate_seconds=max(self._freeze_seconds, self._freeze_seconds + 2.0))
-            if self._freeze_seconds > 0 else None
-        )
+        def new_freeze_detector() -> TsFreezeDetector | None:
+            return (TsFreezeDetector(freeze_seconds=self._freeze_seconds, low_bitrate_seconds=self._freeze_seconds + 2.0)
+                    if self._freeze_seconds > 0 else None)
+
+        freeze_det = new_freeze_detector()
         window, window_start, slow_windows = 0, time.monotonic(), 0
         rates: list[float] = []
         started = window_start
@@ -1679,22 +1739,16 @@ class LiveChannelPump:
                 if not chunk:
                     continue
                 with self._lock:
-                    if aligned:
-                        self._push_ring_locked(aligned)
-                    queues = [v["q"] for v in self._viewers.values()]
-                    in_grace = not queues and self._idle_since > 0 and (time.monotonic() - self._idle_since) < self._grace
-                if not queues and not in_grace:
+                    in_grace = (not self._viewers and self._idle_since > 0
+                                and (time.monotonic() - self._idle_since) < self._grace)
+                served, waited = self._deliver(chunk, aligned)
+                if not served and not in_grace:
                     outcome = "client"
                     break
-                for q in queues:
-                    try:
-                        q.put_nowait(chunk)
-                    except queue.Full:
-                        try:
-                            q.get_nowait()
-                            q.put_nowait(chunk)
-                        except queue.Empty:
-                            pass
+                if waited:
+                    # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
+                    freeze_det = new_freeze_detector()
+                    window, window_start = 0, time.monotonic()
                 self.session.touch(len(chunk))
                 window += len(chunk)
                 now = time.monotonic()
@@ -1772,17 +1826,6 @@ def _abort_viewer(entry: dict) -> None:
             pass
 
 
-def _put_sentinel(q: queue.Queue) -> None:
-    try:
-        q.put_nowait(None)
-    except queue.Full:
-        try:
-            q.get_nowait()
-            q.put_nowait(None)
-        except queue.Empty:
-            pass
-
-
 class LiveHub:
     """Registre des flux directs MPEG-TS actifs : partage automatique entre écrans locaux."""
 
@@ -1832,7 +1875,7 @@ class LiveHub:
                 continue
             for entry in matched:
                 entry["stop"].set()
-                _put_sentinel(entry["q"])
+                entry["q"].end()
                 targets.append((pump, entry, others_left == 0))
         for pump in idle_pumps:
             pump.session.closed.wait(1.5)
