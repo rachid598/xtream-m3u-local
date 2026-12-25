@@ -35,7 +35,8 @@ from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_qual
 from .providers import UnknownProvider
 from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
                   rewrite_manifest, segment_ext)
-from .streams import EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector, _ts_align
+from .streams import (EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector,
+                      _shutdown_upstream, _ts_align)
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
 from .epg import (DEFAULT_EPG_GUIDES, EPG_MODES, GENERIC_EPG_CHANNELS, EpgCache, EpgUnavailable,
                   normalize_listings, xml_channel_id)
@@ -310,14 +311,14 @@ class Config:
     stream_takeover: bool = True
     share_streams: bool = True       # SHARE_STREAMS : 1 connexion fournisseur partagée si 2 TV regardent la même chaîne
     failover_stall_seconds: float = 6.0   # bascule automatique : flux muet pendant N s → version suivante
-    failover_freeze_seconds: float = 12.0 # garde-fou MPEG-TS : flux figé (PTS/paquets nuls/sans vidéo/bas débit) → bascule
+    failover_freeze_seconds: float = 20.0 # garde-fou MPEG-TS : flux figé (PTS/paquets nuls/sans vidéo/bas débit) → bascule
     failover_connect_seconds: float = 8.0 # timeout d'ouverture rapide quand une version de secours existe
     failover_slow_ratio: float = 0.35     # … ou débit < 35 % du meilleur débit observé (2 fenêtres de suite) ; 0 = jamais
     failover_return_minutes: int = 10     # sur une version de secours : retenter la meilleure après N min (0 = jamais)
     failover_mode: str = "reconnect"      # reconnect : couper la connexion, le lecteur se reconnecte sur la bonne version ;
                                           # splice : enchaîner les versions dans le même flux (lecteurs sans reconnexion)
     live_buffer_kb: int = 2048            # LIVE_BUFFER_KB : tampon circulaire MPEG-TS en RAM par flux partagé (Kio)
-    live_grace_seconds: float = 3.0       # LIVE_GRACE_SECONDS : maintien bref (s) d'une pompe LiveHub (sonde -> lecture)
+    live_grace_seconds: float = 0.0       # LIVE_GRACE_SECONDS : maintien bref (s) d'une pompe LiveHub (0 = libération immédiate au zapping)
     provider_timezone: str = ""      # vide = fuseau annoncé par le fournisseur (server_info.timezone)
     provider_name: str = ""          # XTREAM_NAME : nom affiché du fournisseur principal
     extra_providers: tuple = ()      # ((nom, url, utilisateur, mot de passe), …) : XTREAM_URL_2 … _9
@@ -404,13 +405,13 @@ class Config:
             stream_takeover=_env_bool("STREAM_TAKEOVER", True),
             share_streams=_env_bool("SHARE_STREAMS", True),
             failover_stall_seconds=float(min(60, max(2, _env_int("FAILOVER_STALL_SECONDS", 6)))),
-            failover_freeze_seconds=float(min(60, max(0, _env_int("FAILOVER_FREEZE_SECONDS", 12)))),
+            failover_freeze_seconds=float(min(60, max(0, _env_int("FAILOVER_FREEZE_SECONDS", 20)))),
             failover_connect_seconds=float(min(45, max(3, _env_int("FAILOVER_CONNECT_SECONDS", 8)))),
             failover_slow_ratio=min(90, max(0, _env_int("FAILOVER_SLOW_PERCENT", 35))) / 100,
             failover_return_minutes=min(240, max(0, _env_int("FAILOVER_RETURN_MINUTES", 10))),
             failover_mode=_failover_mode(),
             live_buffer_kb=min(16384, max(0, _env_int("LIVE_BUFFER_KB", 2048))),
-            live_grace_seconds=float(min(15, max(0, _env_int("LIVE_GRACE_SECONDS", 3)))),
+            live_grace_seconds=float(min(15, max(0, _env_int("LIVE_GRACE_SECONDS", 0)))),
             provider_timezone=_timezone_env(),
             provider_name=os.environ.get("XTREAM_NAME", "").strip()[:40],
             extra_providers=_extra_providers(),
@@ -1647,7 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
                     except AttributeError:
                         pass
                     if session is not None:
-                        session.attach(upstream.close)
+                        session.attach(lambda u=upstream: _shutdown_upstream(u))
                     was_streaming = headers_sent
                     if not headers_sent:
                         self.send_response(upstream.status)
@@ -1997,7 +1998,7 @@ class Handler(BaseHTTPRequestHandler):
             return outcome
 
         with upstream:
-            session.attach(upstream.close)
+            session.attach(lambda u=upstream: _shutdown_upstream(u))
             try:
                 upstream.fp.raw._sock.settimeout(stall)
             except AttributeError:

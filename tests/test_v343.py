@@ -241,13 +241,157 @@ class EndToEndDeviceQuotaWebAndXtreamTests(unittest.TestCase):
         self.assertFalse(s2.cancelled.is_set())
 
     def test_version_js_syntax_and_strict_csp(self):
-        self.assertGreaterEqual(tuple(map(int, __version__.split("."))), (3, 43, 0))
+        self.assertGreaterEqual(tuple(map(int, __version__.split("."))), (3, 43, 1))
         root = Path(__file__).resolve().parents[1]
         res = subprocess.run(["node", "--check", str(root / "app" / "static" / "app.js")],
                              capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         html = (root / "app" / "static" / "index.html").read_text(encoding="utf-8")
         self.assertNotRegex(html, re.compile(r'\s(?:style|on[a-z]+)\s*=', re.I))
+
+
+class ZappingAndBlackScreenFixTests(unittest.TestCase):
+    def test_livehub_ts_reassembly_keeps_exact_188_byte_packet_alignment(self):
+        import io
+        from app.streams import LiveHub
+        from tests.test_v341 import _pat_pkt, _pmt_pkt, _ts_pkt, _video_pes_pkt
+
+        # Construit un flux MPEG-TS valide découpé en morceaux NON multiples de 188 (ex. 65536 et 1448 octets)
+        raw_stream = bytearray()
+        for i in range(600):
+            if i % 50 == 0:
+                raw_stream.extend(_pat_pkt())
+                raw_stream.extend(_pmt_pkt())
+            raw_stream.extend(_video_pes_pkt(pts=90_000 + i * 3600))
+            raw_stream.extend(_ts_pkt(0x0100, bytes([i & 0xFF]) * 184))
+
+        chunks = []
+        pos = 0
+        sizes = (1448, 65536, 8192, 16384, 1448, 4096)
+        si = 0
+        while pos < len(raw_stream):
+            sz = sizes[si % len(sizes)]
+            chunks.append(bytes(raw_stream[pos:pos + sz]))
+            pos += sz
+            si += 1
+
+        class ChunkedUpstream:
+            status = 200
+            headers = {"Content-Type": "video/mp2t"}
+
+            def __init__(self, parts):
+                self._it = iter(parts)
+                self.closed = False
+
+            def read1(self, _n):
+                if self.closed:
+                    return b""
+                return next(self._it, b"")
+
+            def close(self):
+                self.closed = True
+
+        sm = StreamManager(lambda _p: 1)
+        hub = LiveHub(sm, buffer_bytes=512 * 1024, grace_seconds=0.0)
+        sess = sm.acquire(kind="live", item_id="10", client="1.1.1.1", label="TF1")
+        pump, entry1 = hub.register("10", ChunkedUpstream(chunks), sess, client="1.1.1.1")
+
+        # Alimenter manuellement _consume_ts + _push_ring_locked pour vérifier le 2e écran (seed + live)
+        collected_primary = bytearray()
+        for c in chunks[:4]:
+            out, aligned = pump._consume_ts(c)
+            self.assertEqual(len(out) % 188, 0)
+            self.assertEqual(len(aligned) % 188, 0)
+            if aligned:
+                with pump._lock:
+                    pump._push_ring_locked(aligned)
+            collected_primary.extend(out)
+
+        # Un 2e écran rejoint : _seed_chunks_locked() + flux suivant doivent rester 100 % alignés sur 188 octets !
+        with pump._lock:
+            seeded = b"".join(pump._seed_chunks_locked())
+        self.assertGreater(len(seeded), 0)
+        self.assertEqual(len(seeded) % 188, 0)
+        for off in range(0, len(seeded), 188):
+            self.assertEqual(seeded[off], 0x47, f"Perte synchro MPEG-TS à l'octet {off} du burst")
+        # Et le bloc suivant envoyé après le burst reste aussi exactement aligné
+        out_next, _ = pump._consume_ts(chunks[4])
+        combined = seeded + out_next
+        self.assertEqual(len(combined) % 188, 0)
+        for off in range(0, len(combined), 188):
+            self.assertEqual(combined[off], 0x47, f"Désalignement MPEG-TS après le burst à l'octet {off}")
+        pump.force_close()
+
+    def test_shutdown_upstream_unblocks_stalled_socket_immediately(self):
+        import io
+        import time
+        from app.streams import LiveHub
+
+        release_srv = threading.Event()
+
+        class StallingServer(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.end_headers()
+                self.wfile.write(b"\x47" * 376)
+                self.wfile.flush()
+                release_srv.wait(10.0)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StallingServer)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            sm = StreamManager(lambda _p: 1)
+            hub = LiveHub(sm, grace_seconds=0.0)
+            sess = sm.acquire(kind="live", item_id="10", client="1.1.1.1", label="TF1")
+            up = urlopen(f"http://127.0.0.1:{srv.server_address[1]}/live.ts", timeout=10)
+            pump, entry = hub.register("10", up, sess, client="1.1.1.1", stall_timeout=10.0)
+            buf = io.BytesIO()
+            t_stream = threading.Thread(target=pump.stream_to, args=(buf, entry), daemon=True)
+            t_stream.start()
+            time.sleep(0.15)  # laisse _run() lire les premiers 376 octets puis se bloquer sur read1()
+            t0 = time.monotonic()
+            pump.force_close()
+            t_stream.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(t_stream.is_alive())
+            self.assertLess(elapsed, 0.8, "SHUT_RDWR doit débloquer read() en quelques ms (pas attendre 10 s)")
+        finally:
+            release_srv.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ts_freeze_detector_ignores_zero_pts_and_large_iframe_chunks(self):
+        from app.streams import TsFreezeDetector
+        from tests.test_v341 import _pat_pkt, _pmt_pkt, _ts_pkt, _video_pes_pkt
+
+        # 1) Remuxeur IPTV sans vrai PTS (PTS == 0 sur chaque image) : ne doit JAMAIS couper une chaîne lisible
+        det = TsFreezeDetector(freeze_seconds=2.0, low_bitrate_seconds=3.0, sample_interval=0.0)
+        t = 100.0
+        for _ in range(15):
+            chunk = _pat_pkt() + _pmt_pkt() + _video_pes_pkt(pts=0) + _ts_pkt(0x0100) * 120
+            self.assertEqual(det.feed(chunk, now=t), "")
+            t += 0.4
+        self.assertFalse(det.has_seen_pts)
+
+        # 2) Grosse I-frame 4K/FHD où le PES vidéo est après le paquet #220 (> MAX_SCAN_PACKETS=192)
+        det2 = TsFreezeDetector(freeze_seconds=3.0, low_bitrate_seconds=4.0, sample_interval=0.35)
+        t = 200.0
+        # Init avec un premier PTS
+        self.assertEqual(det2.feed(_pat_pkt() + _pmt_pkt() + _video_pes_pkt(pts=90_000) + _ts_pkt(0x0100) * 210, now=t), "")
+        for i in range(1, 20):
+            t += 0.5
+            # 240 paquets de payload I-frame AVANT le paquet PES vidéo suivant !
+            big_chunk = _ts_pkt(0x0100) * 240 + _video_pes_pkt(pts=90_000 + i * 45_000) + _ts_pkt(0x0100) * 20
+            self.assertEqual(det2.feed(big_chunk, now=t), "")
+
+    def test_safe_defaults_grace_zero_and_freeze_20(self):
+        cfg = Config(xtream_url="http://127.0.0.1:8080", username="u", password="p")
+        self.assertEqual(cfg.live_grace_seconds, 0.0)
+        self.assertEqual(cfg.failover_freeze_seconds, 20.0)
 
 
 if __name__ == "__main__":
