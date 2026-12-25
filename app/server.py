@@ -5,6 +5,7 @@ Bibliothèque standard Python uniquement, y compris pour le relais des flux TS.
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import os
 import re
 import signal
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -29,7 +31,8 @@ from urllib.request import Request, urlopen
 
 from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
 from .httputil import (CancellableOpen, ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
-                       gzip_stream, runtime_metrics, tune_stream_socket)
+                       gzip_stream, loads_gently, runtime_metrics, settle_memory,
+                       tune_stream_socket)
 from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, quality as channel_quality, select_items
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
@@ -177,6 +180,7 @@ BUSY_CODES = (429, 458, 509)
 # Zapping : le fournisseur met parfois quelques secondes à libérer la connexion que l'on vient de fermer.
 # Pendant ce délai, un refus « abonnement occupé » est réessayé au lieu de bloquer tout l'abonnement.
 ZAP_RETRY_SECONDS = 8.0
+OWN_BUSY_PAUSE = 3              # refus dû à notre propre connexion à peine fermée : réessayer presque aussitôt
 ZAP_RETRY_MULTI_SECONDS = 3.0   # un autre abonnement peut prendre le relais : on insiste moins
 BUSY_PAUSE = 30     # secondes sans redemander le fournisseur après un refus (réessais rapides des lecteurs)
 
@@ -321,7 +325,7 @@ class Config:
     failover_return_minutes: int = 10     # sur une version de secours : retenter la meilleure après N min (0 = jamais)
     failover_mode: str = "reconnect"      # reconnect : couper la connexion, le lecteur se reconnecte sur la bonne version ;
                                           # splice : enchaîner les versions dans le même flux (lecteurs sans reconnexion)
-    live_buffer_kb: int = 2048            # LIVE_BUFFER_KB : tampon circulaire MPEG-TS en RAM par flux partagé (Kio)
+    live_buffer_kb: int = 6144            # LIVE_BUFFER_KB : tampon circulaire MPEG-TS en RAM par flux partagé (Kio)
     live_grace_seconds: float = 0.0       # LIVE_GRACE_SECONDS : maintien bref (s) d'une pompe LiveHub (0 = libération immédiate au zapping)
     provider_timezone: str = ""      # vide = fuseau annoncé par le fournisseur (server_info.timezone)
     provider_name: str = ""          # XTREAM_NAME : nom affiché du fournisseur principal
@@ -414,7 +418,7 @@ class Config:
             failover_slow_ratio=min(90, max(0, _env_int("FAILOVER_SLOW_PERCENT", 35))) / 100,
             failover_return_minutes=min(240, max(0, _env_int("FAILOVER_RETURN_MINUTES", 10))),
             failover_mode=_failover_mode(),
-            live_buffer_kb=min(16384, max(0, _env_int("LIVE_BUFFER_KB", 2048))),
+            live_buffer_kb=min(16384, max(0, _env_int("LIVE_BUFFER_KB", 6144))),
             live_grace_seconds=float(min(15, max(0, _env_int("LIVE_GRACE_SECONDS", 0)))),
             provider_timezone=_timezone_env(),
             provider_name=os.environ.get("XTREAM_NAME", "").strip()[:40],
@@ -629,7 +633,7 @@ class XtreamAPI:
                     raise UpstreamError(f"Le fournisseur refuse l'accès (HTTP {status}) : vérifie les identifiants") from None
                 raise UpstreamError(f"API Xtream indisponible ({status or 'réseau'})") from None
         try:
-            return json.loads(raw)
+            return loads_gently(raw)
         except (ValueError, UnicodeDecodeError):
             raise UpstreamError("L'API Xtream ne renvoie pas du JSON valide") from None
 
@@ -787,6 +791,7 @@ class XtreamAPI:
             st.last_error = None
             st.loaded_at = time.monotonic()
             st.load_seq += 1
+        settle_memory()
         LOG.info("Catalogue %s chargé : %d %s, %d catégories", kind, len(items), label, len(categories))
 
     # ------------------------------------------------------- copie sur disque
@@ -799,7 +804,7 @@ class XtreamAPI:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
             data = {"saved_at": time.time(), "provider": self.provider_key, "streams": redact_raw(streams),
                     "categories": categories_raw, "categories_error": categories_error}
-            tmp = self._cache_file(kind).with_suffix(".tmp")
+            tmp = self._cache_file(kind).with_suffix(f".{threading.get_ident()}.tmp")   # deux copies à la fois : chacune la sienne
             with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as f:
                 json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             os.chmod(tmp, 0o600)
@@ -872,6 +877,11 @@ class XtreamAPI:
 
     def accounts(self) -> list[dict]:
         return [{"index": 1, "name": self.config.provider_name or "Fournisseur", "account": self.account()}]
+
+    def catalog_key(self, kind: str) -> tuple:
+        """Change dès que le catalogue est rechargé."""
+        st = self._kinds[kind]
+        return (id(self), (id(st.items), st.load_seq))
 
     def lookup(self, kind: str, item_id: str) -> dict | None:
         """Élément déjà en cache (sans appel réseau) : nom d'une chaîne ou d'un film pour l'affichage."""
@@ -1456,6 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
             pause = BUSY_PAUSE
         pause = min(120, max(10, pause))
         provider = self.api.provider_of(item_id)
+        if not (exc.headers or {}).get("Retry-After") and self.streams.freed_ago(provider) < 30:
+            pause = OWN_BUSY_PAUSE       # le fournisseur n'a pas encore libéré notre connexion précédente
         self.provider_busy[provider] = max(self.provider_busy.get(provider, 0), time.monotonic() + pause)
         LOG.warning("Abonnement occupé : le fournisseur refuse une connexion de plus (HTTP %s), pause de %d s",
                     exc.code, pause)
@@ -1483,6 +1495,7 @@ class Handler(BaseHTTPRequestHandler):
                 if pause > left:
                     raise
                 exc.close()
+            session.refused += 1
             LOG.info("Connexion précédente pas encore libérée par le fournisseur : nouvel essai dans %.1f s", pause)
             if session.cancelled.wait(pause):
                 raise ConnectionAbortedError("lecture remplacée")
@@ -1499,7 +1512,9 @@ class Handler(BaseHTTPRequestHandler):
             session.slot_provider = str(provider)
             session.attach(scope.cancel)
             try:
-                return scope.open(request, timeout=timeout)
+                # Une copie par essai : ``urllib`` compte les redirections dans la requête et, au 4e essai vers la même
+                # adresse vidéo, criait à la boucle (« 302 ») : une chaîne saine passait alors pour morte.
+                return scope.open(copy.copy(request), timeout=timeout)
             except HTTPError as exc:
                 if exc.code in BUSY_CODES:
                     session.slot_provider = ""           # refusé : aucune connexion occupée
@@ -1554,6 +1569,7 @@ class Handler(BaseHTTPRequestHandler):
     def open_session(self, kind: str, item_id: str, label: str, *, virtual: bool = False,
                      provider: str | None = None, silent: bool = False, consumer_profile: str = ""):
         """Réserve une connexion fournisseur. Retourne la session, ou ``None`` (après 409/503 sauf ``silent``)."""
+        asked = time.monotonic()
         provider = provider or self.api.provider_of(item_id)
         wait = self.busy_wait(provider)
         if wait:
@@ -1569,11 +1585,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.hub is not None:
             self.hub.evict_idle(provider, except_sid=item_id if kind == "live" else "")
         try:
-            return self.streams.acquire(kind=kind, item_id=item_id, client=client,
-                                        label=label, virtual=virtual, provider=provider,
-                                        device=device.get("name", ""), priority=device.get("priority", "normal"),
-                                        device_id=device.get("id", ""), consumer_profile=caller,
-                                        max_connections=int(device.get("max_connections") or 0))
+            session = self.streams.acquire(kind=kind, item_id=item_id, client=client,
+                                           label=label, virtual=virtual, provider=provider,
+                                           device=device.get("name", ""), priority=device.get("priority", "normal"),
+                                           device_id=device.get("id", ""), consumer_profile=caller,
+                                           max_connections=int(device.get("max_connections") or 0))
+            if not virtual and not session.asked_at:
+                session.asked_at = asked
+            return session
         except EvictedRecently:
             if not silent:
                 self._error(409, "Lecture arrêtée : la connexion au fournisseur a été donnée à un autre appareil "
@@ -1617,6 +1636,48 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(503, "Lecture remplacée par une autre chaîne", head_only=False)
             except (OSError, ValueError):
                 pass
+
+    def _reopener(self, session, ids: list[str], *, current=lambda: 0, chosen=None):
+        """Réouverture d'un direct coupé, pour ``LiveChannelPump`` : ``(cause, essai) -> (version, connexion, à appeler si réussi)``.
+
+        La même version d'abord si le fournisseur a seulement coupé, les autres ensuite. Appelée hors du thread de la TV.
+        """
+        if self.config.failover_mode != "reconnect":
+            return None
+        plan: list[int] = []
+
+        def reopen(outcome: str, attempt: int):
+            if attempt == 0:
+                now = current()
+                others = [(now + step) % len(ids) for step in range(1, len(ids))]
+                again = [now] if outcome in ("ended", "failed", "stalled") or not others else []
+                plan[:] = [*again, *others, *again, *again]
+            tried = False
+            while plan and not session.cancelled.is_set():
+                index = plan.pop(0)
+                sid = ids[index]
+                provider = self.api.provider_of(sid)
+                if provider != session.provider and (self.busy_wait(provider) or not self.streams.move(session, provider)):
+                    continue
+                if (tried or attempt) and session.cancelled.wait(0.5):
+                    break
+                tried = True
+                url = self.api.direct_stream(sid)
+                request = Request(url, headers={"User-Agent": self.user_agent_for(url), "Accept": "*/*"})
+                try:
+                    upstream = self.open_upstream(request, session, provider=provider,
+                                                  timeout=self.config.failover_connect_seconds)
+                except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+                    LOG.warning("Réouverture de %s impossible (%s)", sid, getattr(exc, "code", type(exc).__name__))
+                    continue
+                try:
+                    tune_stream_socket(upstream.fp.raw._sock)
+                except AttributeError:
+                    pass
+                return sid, upstream, lambda cause, i=index: chosen(i, cause) if chosen is not None else None
+            return None
+
+        return reopen
 
     def relay(self, upstream_url: str, *, head_only: bool, default_type: str = "video/mp2t",
               track: tuple[str, str] | None = None, touch=None) -> None:
@@ -1676,6 +1737,7 @@ class Handler(BaseHTTPRequestHandler):
                         track[1], upstream, session, client=client, device=device.get("name", ""),
                         priority=device.get("priority", "normal"), device_id=device.get("id", ""),
                         consumer_profile=caller, stall_timeout=live_stall,
+                        recover=self._reopener(session, [track[1]]),
                     )
 
                     def send_initial_headers(p) -> None:
@@ -1939,6 +2001,23 @@ class Handler(BaseHTTPRequestHandler):
         base_wait = self.config.failover_return_minutes * 60
         wait_best = remembered["wait"] if remembered else base_wait
         outcome = ""
+
+        def chosen(new: int, cause: str) -> None:
+            """Le flux continue sur la version ``new`` sans que la TV soit déconnectée."""
+            nonlocal index
+            if new == index:
+                return
+            if health is not None:
+                health.record_failure(ids[index], immediate=(cause == "frozen"))
+            LOG.info("Bascule automatique sans coupure (%s) : %s → %s", cause, ids[index], ids[new])
+            index = new
+            session.active_sid = ids[new]
+            session.label = names[ids[0]] + (f" → secours {new}/{len(ids) - 1} ({names[ids[new]]})" if new else "")
+            session.switches += 1
+            memory[ids[0]] = {"sid": ids[new], "until": time.monotonic() + ((wait_best or 6 * 3600) if new else 6 * 3600),
+                              "wait": wait_best, "trial": None}
+
+        state["reopen"] = self._reopener(session, ids, current=lambda: index, chosen=chosen)
         try:
             while not session.cancelled.is_set():
                 sid = ids[index]
@@ -1949,7 +2028,10 @@ class Handler(BaseHTTPRequestHandler):
                 if provider != session.provider and (self.busy_wait(provider) or not self.streams.move(session, provider)):
                     outcome = "full"
                 else:
-                    outcome = self._pump_live(sid, session, state, return_after=wait_best if index else 0,
+                    # Mode « reconnect » : couper la TV pour revenir à la meilleure version se verrait à l'écran ;
+                    # elle est reprise à la prochaine ouverture de la chaîne.
+                    outcome = self._pump_live(sid, session, state,
+                                              return_after=wait_best if index and not reconnect else 0,
                                               multi_provider=multi_provider,
                                               has_backup=(len(ids) > 1 and tried < max_switches))
                 if state.get("transferred") and outcome == "best" and not reconnect:
@@ -1963,7 +2045,7 @@ class Handler(BaseHTTPRequestHandler):
                         session.has_backups = len(ids) > 1
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
                     if outcome in ("client", "cancelled") and health is not None and time.monotonic() - started >= 60:
-                        health.record_success(sid)
+                        health.record_success(ids[index])
                     break
                 if outcome == "best":
                     LOG.info("Retour à la meilleure version de %s après %d min", ids[0], int((time.monotonic() - started) / 60))
@@ -1974,7 +2056,8 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     index, switches = 0, 0
                     continue
-                if health is not None and outcome != "full":
+                sid, follow = ids[index], state.pop("next", "")
+                if health is not None and outcome != "full" and follow != sid:
                     health.record_failure(sid, immediate=(outcome == "frozen"))
                 trial = memory.get(ids[0], {}).get("trial") if reconnect else (started if index == 0 and switches == 0 else None)
                 if index == 0 and trial and time.monotonic() - trial < 60 and wait_best:
@@ -1991,7 +2074,7 @@ class Handler(BaseHTTPRequestHandler):
                 if tried > max_switches:
                     LOG.warning("Bascule automatique : aucune version de la chaîne %s ne fonctionne", ids[0])
                     break
-                index = (index + 1) % len(ids)
+                index = ids.index(follow) if follow in ids else (index + 1) % len(ids)
                 LOG.info("Bascule automatique (%s) : %s → %s", outcome, sid, ids[index])
                 if reconnect:
                     hold = wait_best if wait_best else 6 * 3600
@@ -2060,7 +2143,7 @@ class Handler(BaseHTTPRequestHandler):
                 priority=device.get("priority", "normal"), device_id=device.get("id", ""),
                 stall_timeout=stall, slow_ratio=self.config.failover_slow_ratio,
                 warmup=SLOW_WARMUP, slow_windows_limit=SLOW_WINDOWS,
-                freeze_seconds=freeze_sec,
+                freeze_seconds=freeze_sec, recover=state.get("reopen"),
             )
 
             def send_headers_once(_pump) -> None:
@@ -2075,6 +2158,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   return_after=return_after)
             if transferred:
                 state["transferred"] = True
+            state["next"] = pump.next_sid
             return outcome
 
         with upstream:
@@ -3286,6 +3370,7 @@ def main() -> None:
     except ValueError as exc:
         LOG.error("Configuration invalide : %s", exc)
         raise SystemExit(2) from None
+    sys.setswitchinterval(0.001)     # la vidéo attend 1 ms au plus son tour pendant un gros calcul (5 par défaut)
     prepare_data_dir(config.data_dir)
     from .restoration import recover
     recover(config.data_dir)
@@ -3331,7 +3416,8 @@ def main() -> None:
         )
     # Préchargement du catalogue pour que la première ouverture soit rapide.
     threading.Thread(target=_warmup, args=(api,), daemon=True).start()
-    start_catalog_preparation(api, config, store)
+    start_catalog_preparation(api, config, store,
+                              after=lambda: server.RequestHandlerClass.emulator.prepare(devices.list()))
     try:
         web.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

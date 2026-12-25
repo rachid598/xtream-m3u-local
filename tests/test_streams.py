@@ -303,19 +303,18 @@ class ReturnToBestTests(StackTestCase):
 
 
 class ReconnectReturnTests(StackTestCase):
-    def test_backup_closes_after_delay_then_best_is_retried(self):
+    def test_backup_is_never_cut_and_best_is_retried_at_next_opening(self):
         stack = self.make_stack(failover_stall_seconds=1.0, failover_return_minutes=0.04)  # ≈ 2,4 s
         memory = stack.proxy.RequestHandlerClass.failover_memory
         url = stack.proxy_base + "/stream/60.ts?alt=50"
         self.assertEqual(self.get(url)[1], b"A" * 4096)       # 60 se tait → fermé, 50 mémorisée
         self.assertEqual(memory["60"]["sid"], "50")
         start = time.monotonic()
-        status, body, _ = self.get(url)                        # 50 servie, puis fermée au bout de ~2,4 s
-        self.assertEqual(status, 200)
-        self.assertTrue(body and set(body) == {0x47}, body[:10])
-        self.assertLess(time.monotonic() - start, 10)
-        self.assertEqual((memory["60"]["sid"], bool(memory["60"]["trial"])), ("60", True))  # essai de la meilleure
-        self.assertTrue(self.get(url)[1].startswith(b"A"))    # reconnexion : la meilleure version est retentée
+        with urlopen(url, timeout=5) as r:                     # 50 servie, sans coupure passé le délai (~2,4 s)
+            while time.monotonic() - start < 3.5:
+                self.assertEqual(set(r.read(1024)), {0x47})
+        self.assertEqual(memory["60"]["sid"], "50")
+        self.assertTrue(self.get(url)[1].startswith(b"A"))    # nouvelle ouverture : la meilleure version est retentée
         # Elle flanche aussitôt : retour sur 50 avec une attente doublée.
         self.assertEqual(memory["60"]["sid"], "50")
         self.assertAlmostEqual(memory["60"]["wait"], 0.04 * 60 * 2, places=3)

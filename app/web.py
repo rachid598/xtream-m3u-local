@@ -2267,7 +2267,7 @@ def prepare_catalogs(api, config, store: PlaylistStore | None = None) -> int:
 
 
 def start_catalog_preparation(api, config, store: PlaylistStore, *, interval: float = 5.0,
-                              stop: threading.Event | None = None) -> threading.Thread:
+                              stop: threading.Event | None = None, after=None) -> threading.Thread:
     """Garde le catalogue prêt : la première ouverture après un démarrage ou une mise à jour n'attend plus."""
     stop = stop or threading.Event()
 
@@ -2279,6 +2279,8 @@ def start_catalog_preparation(api, config, store: PlaylistStore, *, interval: fl
                 state = (id(st.items), st.updated_at) if st.items is not None else None
                 if state is not None and state == seen:  # stable depuis un tour : les autres abonnements ont fini
                     prepare_catalogs(api, config, store)
+                    if after is not None:
+                        after()
                 seen = state
             except Exception:  # préparation facultative : la page construira la réponse elle-même
                 LOG.debug("Préparation du catalogue impossible", exc_info=True)

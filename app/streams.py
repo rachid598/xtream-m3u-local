@@ -24,8 +24,11 @@ import tempfile
 import threading
 import time
 from collections import deque
+from http.client import HTTPException
 from pathlib import Path
 from typing import Callable
+
+from .raccord import Incompatible, LiveClock, Raccord, Tables, Tail, is_key, read_formats
 
 LOG = logging.getLogger("xtream-m3u-local.streams")
 COOLDOWN_SECONDS = 30
@@ -101,6 +104,10 @@ class StreamSession:
         self.channel = label            # nom de la chaîne demandée (``label`` peut indiquer la version lue)
         self.active_sid = str(item_id)  # identifiant exact de la version actuellement lue
         self.slot_provider = ""         # abonnement dont une connexion est (ou vient d'être) occupée par cette lecture
+        self.resumes = 0                # coupures du fournisseur rattrapées sans que la TV soit déconnectée
+        self.refused = 0                # refus « abonnement occupé » avant d'obtenir la chaîne
+        self.asked_at = 0.0             # demande de la TV, pour mesurer le zapping
+        self.open_ms = 0                # temps entre la demande de la TV et les premières images
         self.has_backups = False        # vrai si d'autres versions de secours existent pour cette chaîne
         self.started = time.time()
         self._started_mono = time.monotonic()
@@ -242,6 +249,7 @@ class StreamSession:
             "bitrate_bps": self.bitrate_bps(),
             "device": self.device, "priority": self.priority, "switches": self.switches,
             "device_id": self.device_id, "channel": self.channel,
+            "resumes": self.resumes, "refused": self.refused, "open_ms": self.open_ms,
             "active_sid": self.active_sid, "has_backups": bool(self.has_backups),
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
             "idle": int(time.monotonic() - self.last_activity) if self.virtual else 0,
@@ -572,6 +580,7 @@ class StreamManager:
                  "kind": session.kind, "item_id": session.item_id, "label": session.channel or session.label,
                  "device": session.device, "device_id": str(session.device_id or ""), "client": session.client, "switches": session.switches,
                  "bytes": session.bytes, "provider": str(session.provider),
+                 "resumes": session.resumes, "refused": session.refused, "open_ms": session.open_ms,
                  "profile": str(session.consumer_profile or session.provider)}
         with self._history_lock:
             self._history.append(entry)
@@ -1225,6 +1234,9 @@ class TsFreezeDetector:
         self._last_fresh_pts_at = 0.0
         self._low_rate_since = 0.0
         self._bytes_window: deque[tuple[float, int]] = deque()
+        self._last_feed = 0.0
+        self._active = 0.0                   # temps de réception, sans les silences entre deux paquets
+        self._active_at_audio = 0.0
 
     def _record_bytes(self, nbytes: int, now: float) -> float:
         if nbytes > 0:
@@ -1288,7 +1300,9 @@ class TsFreezeDetector:
             return ""
         now = time.monotonic() if now is None else now
         if self._started_at == 0.0:
-            self._started_at = now
+            self._started_at = self._last_feed = now
+        self._active += min(max(0.0, now - self._last_feed), 1.0)
+        self._last_feed = now
         rate = self._record_bytes(len(chunk), now)
 
         # Échantillonnage léger uniquement quand le flux vidéo vient de prouver qu'il progresse :
@@ -1402,7 +1416,9 @@ class TsFreezeDetector:
         # 4) L'image continue mais le son a disparu, ou son horloge s'est écartée de celle de l'image
         if audio_pkts:
             self._last_audio_pkt_at = now
-        elif self._last_audio_pkt_at and self.video_pids and now - self._last_audio_pkt_at >= self.audio_seconds:
+            self._active_at_audio = self._active
+        elif (self._last_audio_pkt_at and self.video_pids and now - self._last_audio_pkt_at >= self.audio_seconds
+              and self._active - self._active_at_audio >= min(4.0, self.audio_seconds / 2)):
             self.reason = "no-audio"
             return self.reason
         if self._video_pts and self._audio_pts:
@@ -1473,7 +1489,8 @@ class LiveChannelPump:
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
                  warmup: float = 25, slow_windows_limit: int = 3,
                  buffer_bytes: int = 2 * 1024 * 1024, grace_seconds: float = 0.0,
-                 freeze_seconds: float = 0.0):
+                 freeze_seconds: float = 0.0,
+                 recover: Callable[[str, int], tuple[str, object, Callable] | None] | None = None):
         self.sid = sid
         self.upstream = upstream
         self.session = session
@@ -1510,6 +1527,16 @@ class LiveChannelPump:
         self._ts_tail = b""
         self._ring: deque[bytes] = deque()
         self._ring_bytes = 0
+        self._recover = recover           # rouvre le flux : (cause, essai) -> (version, connexion, à appeler si réussi)
+        self._recovering = False
+        self._raccord: Raccord | None = None
+        self._tables: Tables | None = None
+        self._formats: dict[int, bytes | None] = {}
+        self._formats_at, self._formats_tries = 0.0, 0
+        self._tables_at = 0.0
+        self._clock = LiveClock()
+        self._short_resumes = 0
+        self.next_sid = ""                # version qui marche mais que la TV ne peut pas enchaîner sans se reconnecter
         session.attach(self.force_close)
 
     def _consume_ts(self, chunk: bytes) -> tuple[bytes, bytes]:
@@ -1573,6 +1600,15 @@ class LiveChannelPump:
         if not aligned:
             return
         self._last_sync_chunk = aligned
+        self._ring.append(aligned)
+        self._ring_bytes += len(aligned)
+        while self._ring_bytes > self._buffer_bytes and len(self._ring) > 1:
+            dropped = self._ring.popleft()
+            self._ring_bytes -= len(dropped)
+        now = time.monotonic()
+        if self._pat_pkt and self._pmt_pkt and now - self._tables_at < 1:
+            return                        # tables déjà connues : inutile de relire chaque bloc
+        self._tables_at = now
         pat, pmt, pmt_pid = _extract_pat_pmt(aligned)
         if pat:
             self._pat_pkt = pat
@@ -1587,13 +1623,18 @@ class LiveChannelPump:
                 if (((aligned[off + 1] & 0x1F) << 8) | aligned[off + 2]) == self._pmt_pid:
                     self._pmt_pkt = aligned[off:off + 188]
                     break
-        if self._buffer_bytes <= 0:
-            return
-        self._ring.append(aligned)
-        self._ring_bytes += len(aligned)
-        while self._ring_bytes > self._buffer_bytes and len(self._ring) > 1:
-            dropped = self._ring.popleft()
-            self._ring_bytes -= len(dropped)
+        if self._raccord is None and self._pat_pkt and self._pmt_pkt and (
+                self._tables is None or self._tables.pmt[4:] != self._pmt_pkt[4:]):
+            try:
+                self._tables, self._formats = Tables(self._pat_pkt, self._pmt_pkt), {}
+                self._formats_at, self._formats_tries = 0.0, 0
+            except (ValueError, IndexError):
+                self._tables = None
+        if self._tables is not None and self._formats_tries < 12 and (not self._formats or None in self._formats.values()) \
+                and (now := time.monotonic()) - self._formats_at >= 1:
+            self._formats_at, self._formats_tries = now, self._formats_tries + 1    # codec inconnu : ne pas chercher sans fin
+            known = {pid: value for pid, value in self._formats.items() if value is not None}
+            self._formats = {**read_formats(self._tables, b"".join(self._ring)), **known}
 
     def _seed_chunks_locked(self) -> list[bytes]:
         """Prépare les premiers blocs propres (PAT/PMT + fin du tampon circulaire) pour un écran qui rejoint."""
@@ -1601,6 +1642,13 @@ class LiveChannelPump:
         header = self._pat_pkt + self._pmt_pkt
         if header:
             seed.append(header)
+        video = self._tables.of("video") if self._tables is not None else []
+        if video and self._ring:
+            # Depuis la plus ancienne image complète : la TV démarre tout de suite, avec de l'avance.
+            data, (pid, code) = b"".join(self._ring), video[0]
+            for off in range(0, len(data) - 187, 188):
+                if data[off + 1] & 0x40 and ((data[off + 1] & 0x1F) << 8) | data[off + 2] == pid and is_key(data, off, code):
+                    return [*seed, data[off:]]
         if self._ring:
             tail: list[bytes] = []
             total = 0
@@ -1653,6 +1701,8 @@ class LiveChannelPump:
             if release_now:
                 self._released = True
         self.hub._remove(self)
+        if self._recovering:
+            self.session._close_upstream()    # réouverture en cours : l'abandonner aussitôt
         _shutdown_upstream(self.upstream)
         for q in queues:
             q.end()
@@ -1715,6 +1765,8 @@ class LiveChannelPump:
                 self._cancel_grace_timer_locked()
         if close_now:
             self.hub._remove(self)
+            if self._recovering:
+                self.session._close_upstream()
             _shutdown_upstream(self.upstream)
         if release_now:
             self.streams.release(self.session)
@@ -1750,11 +1802,113 @@ class LiveChannelPump:
         return bool(viewers), waited
 
     def _run(self) -> None:
-        if self._stall is not None:
+        outcome = "ended"
+        try:
+            while True:
+                outcome = self._read_upstream()
+                if not self._resume(outcome):
+                    break
+        except Exception:
+            LOG.exception("Flux %s interrompu", self.sid)
+            outcome = "failed"
+        finally:
+            self._finish(outcome)
+
+    # ---------------------------------------------------------- reprise après une coupure
+    def _resume(self, outcome: str) -> bool:
+        """Rouvre le flux et le raccorde à ce que la TV a déjà reçu. ``False`` : la TV devra se reconnecter."""
+        if self._recover is None or self.next_sid or outcome not in ("ended", "failed", "stalled", "frozen", "slow"):
+            return False
+        with self._lock:
+            sent = b"".join(self._ring)
+            if not self._viewers or not self._accepting or self._tables is None or not sent:
+                return False
+        now = time.monotonic()
+        self._short_resumes = self._short_resumes + 1 if now - self._resumed_at < 5 else 0
+        if self._short_resumes >= 3:
+            LOG.warning("Flux %s coupé sans cesse par le fournisseur", self.sid)
+            return False
+        self._recovering = True
+        _shutdown_upstream(self.upstream)
+        try:
+            for attempt in range(self.MAX_RESUME_ATTEMPTS):
+                if not self._accepting or self.session.cancelled.is_set() or time.monotonic() - now > self.RESUME_SECONDS:
+                    return False
+                found = self._recover(outcome, attempt)
+                if found is None:
+                    return False
+                sid, upstream, joined_on = found
+                try:
+                    joined = self._splice(sid, upstream, sent)
+                except Incompatible as exc:
+                    LOG.info("Version %s impossible à enchaîner (%s) : la TV se reconnecte", sid, exc)
+                    _shutdown_upstream(upstream)
+                    self.next_sid = sid
+                    return False
+                if joined:
+                    self.session.resumes += 1
+                    self._resumed_at = time.monotonic()
+                    joined_on(outcome)
+                    LOG.info("Coupure du fournisseur rattrapée en %.1f s sur %s (%s), réserve de la TV %.1f s",
+                             self._resumed_at - now, sid, outcome, self._clock.lead(self._resumed_at))
+                    return True
+                _shutdown_upstream(upstream)
+            return False
+        finally:
+            self._recovering = False
+
+    MAX_RESUME_ATTEMPTS = 8
+    RESUME_SECONDS = 25.0
+    _resumed_at = 0.0
+
+    def _splice(self, sid: str, upstream, sent: bytes) -> bool:
+        """Lit la nouvelle connexion jusqu'au point de reprise. ``False`` si elle ne donne rien."""
+        same = sid == self.sid
+        raccord = Raccord(Tail(self._tables, sent[-(len(sent) // 188 * 188):], dict(self._formats)), same_source=same,
+                          offset=self._raccord.offset if same and self._raccord is not None else 0)
+        reader = getattr(upstream, "read1", upstream.read)
+        self._ts_synced, self._ts_tail = False, b""
+        limit, raw_bytes = time.monotonic() + 12, 0
+        self._set_timeout(upstream, max(6.0, self._stall or 0))
+        while not raccord.joined:
             try:
-                self.upstream.fp.raw._sock.settimeout(self._stall)
-            except AttributeError:
-                pass
+                raw = reader(64 * 1024)
+            except (OSError, ValueError, AttributeError, HTTPException):
+                return False
+            raw_bytes += len(raw)
+            if not raw or time.monotonic() > limit or not self._accepting:
+                if self._ts_synced and not same and self._accepting:
+                    raise Incompatible("aucun point de reprise")    # elle marche : la TV s'y reconnectera
+                return False
+            _, aligned = self._consume_ts(raw)
+            if aligned:
+                chunk = raccord.feed(aligned)
+            elif raw_bytes > 256 * 1024:
+                return False
+        with self._lock:
+            if not self._accepting or self.session.cancelled.is_set():
+                return False
+            self.upstream, self._raccord = upstream, raccord
+        self.session.attach(self.force_close)
+        self._clock.restart()
+        if not same:
+            old, self.sid = self.sid, sid
+            self.hub._rename(self, old)
+        if chunk:
+            self.session.touch(len(chunk))
+            self._clock.feed(chunk, time.monotonic(), 0.0)
+            self._deliver(chunk, chunk)
+        return True
+
+    @staticmethod
+    def _set_timeout(upstream, seconds: float) -> None:
+        try:
+            upstream.fp.raw._sock.settimeout(seconds)
+        except AttributeError:
+            pass
+
+    def _read_upstream(self) -> str:
+        """Relaie la connexion en cours jusqu'à sa fin et en retourne la cause."""
         reader = getattr(self.upstream, "read1", self.upstream.read)
         def new_freeze_detector() -> TsFreezeDetector | None:
             return (TsFreezeDetector(freeze_seconds=self._freeze_seconds, low_bitrate_seconds=self._freeze_seconds + 2.0)
@@ -1764,67 +1918,71 @@ class LiveChannelPump:
         window, window_start, slow_windows = 0, time.monotonic(), 0
         rates: list[float] = []
         started = window_start
-        outcome = "ended"
-        try:
-            while not self.session.cancelled.is_set():
-                with self._lock:
-                    if not self._viewers and self._started:
-                        if self._idle_since > 0 and self._grace > 0 and time.monotonic() - self._idle_since < self._grace:
-                            pass  # période de grâce : on garde le tampon chaud quelques secondes
-                        else:
-                            outcome = "client"
-                            break
+        starved = self._clock.starved
+        while not self.session.cancelled.is_set():
+            with self._lock:
+                if not self._viewers and self._started:
+                    if self._idle_since > 0 and self._grace > 0 and time.monotonic() - self._idle_since < self._grace:
+                        pass  # période de grâce : on garde le tampon chaud quelques secondes
+                    else:
+                        return "client"
+            asked = time.monotonic()
+            if self._stall is not None:
+                stall = min(self._stall, 4.0) if self._stall <= 6 and self._clock.known and self._recover is not None else self._stall
+                self._set_timeout(self.upstream, self._clock.patience(stall, asked))
+            try:
+                raw_chunk = reader(64 * 1024)
+            except (socket.timeout, TimeoutError):
+                return "cancelled" if self.session.cancelled.is_set() else "stalled"
+            except Exception:
+                return "cancelled" if self.session.cancelled.is_set() else "failed"
+            if not raw_chunk:
+                return "ended"
+            chunk, aligned = self._consume_ts(raw_chunk)
+            if self._raccord is not None:
                 try:
-                    raw_chunk = reader(64 * 1024)
-                except (socket.timeout, TimeoutError):
-                    outcome = "cancelled" if self.session.cancelled.is_set() else "stalled"
-                    break
-                except Exception:
-                    outcome = "cancelled" if self.session.cancelled.is_set() else "failed"
-                    break
-                if not raw_chunk:
-                    outcome = "ended"
-                    break
-                chunk, aligned = self._consume_ts(raw_chunk)
-                if not chunk:
-                    continue
-                with self._lock:
-                    in_grace = (not self._viewers and self._idle_since > 0
-                                and (time.monotonic() - self._idle_since) < self._grace)
-                served, waited = self._deliver(chunk, aligned)
-                if not served and not in_grace:
-                    outcome = "client"
-                    break
-                if waited:
-                    # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
-                    freeze_det = new_freeze_detector()
-                    window, window_start = 0, time.monotonic()
-                self.session.touch(len(chunk))
-                window += len(chunk)
-                now = time.monotonic()
-                if freeze_det is not None:
-                    freeze_reason = freeze_det.feed(chunk, now=now)
-                    if freeze_reason:
-                        LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
-                                    self.sid, freeze_reason)
-                        outcome = "frozen"
-                        break
-                if self._slow_ratio and now - window_start >= 10:
-                    rate = window / (now - window_start)
-                    if now - started > self._warmup:
-                        baseline = sorted(rates)[len(rates) // 2] if len(rates) >= 2 else 0.0
-                        slow = bool(baseline and rate < baseline * self._slow_ratio)
-                        slow_windows = slow_windows + 1 if slow else 0
-                        if slow_windows >= self._slow_windows_limit:
-                            outcome = "slow"
-                            break
-                        if not slow:
-                            rates = (rates + [rate])[-6:]
-                    window, window_start = 0, now
-            else:
-                outcome = "cancelled"
-        finally:
-            self._finish(outcome)
+                    chunk = aligned = self._raccord.feed(aligned)
+                except Incompatible as exc:
+                    LOG.info("Flux %s : %s", self.sid, exc)
+                    self.next_sid = self.sid
+                    return "ended"
+            if not chunk:
+                continue
+            arrived = time.monotonic()
+            self._clock.feed(aligned, arrived, arrived - asked)
+            with self._lock:
+                in_grace = (not self._viewers and self._idle_since > 0
+                            and (time.monotonic() - self._idle_since) < self._grace)
+            served, waited = self._deliver(chunk, aligned)
+            if not served and not in_grace:
+                return "client"
+            if waited:
+                # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
+                freeze_det = new_freeze_detector()
+                window, window_start = 0, time.monotonic()
+            self.session.touch(len(chunk))
+            window += len(chunk)
+            now = time.monotonic()
+            if freeze_det is not None:
+                freeze_reason = freeze_det.feed(chunk, now=now)
+                if freeze_reason:
+                    LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
+                                self.sid, freeze_reason)
+                    return "frozen"
+            if self._slow_ratio and now - window_start >= 10:
+                rate = window / (now - window_start)
+                if now - started > self._warmup:
+                    baseline = sorted(rates)[len(rates) // 2] if len(rates) >= 2 else 0.0
+                    slow = bool(baseline and rate < baseline * self._slow_ratio)
+                    if self._clock.known and self._clock.starved - starved < 1:
+                        slow = False      # débit variable, mais la TV n'a manqué de rien
+                    slow_windows = slow_windows + 1 if slow else 0
+                    if slow_windows >= self._slow_windows_limit:
+                        return "slow"
+                    if not slow:
+                        rates = (rates + [rate])[-6:]
+                window, window_start, starved = 0, now, self._clock.starved
+        return "cancelled"
 
     def stream_to(self, wfile, entry: dict, *, on_start: Callable[["LiveChannelPump"], None] | None = None,
                   return_after: float = 0.0) -> tuple[str, bool]:
@@ -1851,6 +2009,8 @@ class LiveChannelPump:
                     break
                 try:
                     wfile.write(chunk)
+                    if not self.session.open_ms and self.session.asked_at:
+                        self.session.open_ms = max(1, int((time.monotonic() - self.session.asked_at) * 1000))
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
                     outcome = "client"
                     break
@@ -1891,6 +2051,13 @@ class LiveHub:
         with self._lock:
             if self._pumps.get(pump.sid) is pump:
                 del self._pumps[pump.sid]
+
+    def _rename(self, pump: LiveChannelPump, old: str) -> None:
+        """Le flux continue sur une autre version de la chaîne."""
+        with self._lock:
+            if self._pumps.get(old) is pump:
+                del self._pumps[old]
+                self._pumps.setdefault(pump.sid, pump)
 
     def evict_idle(self, provider: str | None = None, *, except_sid: str = "") -> int:
         """Ferme immédiatement les pompes en période de grâce (0 écran) avant d'ouvrir une nouvelle lecture."""
@@ -1959,13 +2126,15 @@ class LiveHub:
                  consumer_profile: str = "",
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
                  warmup: float = 25, slow_windows_limit: int = 3,
-                 freeze_seconds: float = 0.0) -> tuple[LiveChannelPump, dict | None]:
+                 freeze_seconds: float = 0.0,
+                 recover: Callable[[str, int], tuple[str, object, Callable] | None] | None = None,
+                 ) -> tuple[LiveChannelPump, dict | None]:
         pump = LiveChannelPump(
             sid, upstream, session, self.streams, self,
             stall_timeout=stall_timeout, slow_ratio=slow_ratio,
             warmup=warmup, slow_windows_limit=slow_windows_limit,
             buffer_bytes=self.buffer_bytes, grace_seconds=self.grace_seconds,
-            freeze_seconds=freeze_seconds,
+            freeze_seconds=freeze_seconds, recover=recover,
         )
         entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
                                primary=True, consumer_profile=consumer_profile or session.consumer_profile)

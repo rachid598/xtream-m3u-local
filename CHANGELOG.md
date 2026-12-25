@@ -2,6 +2,20 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.2.0] — 2026-12-26
+
+### Corrections : son, image et zapping
+- **La TV n'est plus déconnectée quand le fournisseur coupe.** Avant, une coupure ou un changement de version fermait la connexion et la TV devait rouvrir la chaîne. Maintenant le serveur rouvre le flux et reprend exactement là où la TV en était, sans trou d'image ni de son si elle a encore quelque chose à jouer. Vaut aussi pour passer sur une version de secours au même format. Si la définition ou le son sont différents, la TV se reconnecte comme avant.
+- **Des chaînes saines étaient coupées pour rien.** Beaucoup de fournisseurs envoient le direct par paquets de plusieurs secondes. Le silence entre deux paquets passait pour une panne au bout de 6 secondes. Le serveur regarde maintenant ce qu'il reste à jouer à la TV. La surveillance du son ajoutée en 3.47.2 pouvait se tromper de la même façon.
+- **Plus de coupure pour revenir à la meilleure version** : elle est reprise à la prochaine ouverture de la chaîne.
+- **Zapping raté quand le fournisseur libère tard sa connexion.** Au 4e essai vers la même adresse, une chaîne saine était déclarée en panne et remplacée par une autre version. Et un refus dû à notre propre zapping bloquait l'abonnement 30 secondes : c'est 3 maintenant.
+- **Zapping lent et vidéo saccadée pendant la mise à jour des catalogues** : changer de chaîne n'attend plus la fin des calculs, surtout avec plusieurs abonnements, et la lecture d'un gros catalogue ne bloque plus la vidéo.
+- Tampons réseau laissés au système : ils étaient plafonnés trop bas pour un fournisseur éloigné. Un deuxième écran sur la même chaîne démarre sur une image complète.
+- Deux mises à jour simultanées du catalogue pouvaient se gêner (« Copie du catalogue live non enregistrée »).
+
+### Nouveauté
+- **Historique** : chaque lecture dit si l'image a tardé, combien de coupures du fournisseur ont été rattrapées et combien de fois la version a changé.
+
 ## [4.1.0] — 2026-12-25
 
 ### Nouveauté

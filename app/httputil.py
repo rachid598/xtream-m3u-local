@@ -7,10 +7,13 @@
 """
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import http.client
+import json
 import os
+import re
 import socket
 import threading
 import time
@@ -26,14 +29,16 @@ MIN_GZIP_SIZE = 1024
 PROCESS_STARTED_AT = time.time()
 
 
-def tune_stream_socket(sock, *, buf_bytes: int = 256 * 1024, keepalive: bool = True) -> None:
-    """Optimise une socket vidéo (TCP_NODELAY, buffers élargis 4K/HEVC et TCP Keepalive). Tolère tout échec OS."""
+def tune_stream_socket(sock, *, keepalive: bool = True) -> None:
+    """Optimise une socket vidéo (TCP_NODELAY et TCP Keepalive). Tolère tout échec OS.
+
+    Les tampons sont laissés au système : fixer ``SO_RCVBUF``/``SO_SNDBUF`` désactive leur réglage automatique et
+    les plafonnait à environ 200 Kio, trop peu pour remplir vite une TV depuis un fournisseur éloigné.
+    """
     if sock is None:
         return
     opts: list[tuple[int, int, int]] = [
         (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
-        (socket.SOL_SOCKET, socket.SO_SNDBUF, buf_bytes),
-        (socket.SOL_SOCKET, socket.SO_RCVBUF, buf_bytes),
     ]
     if keepalive:
         opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
@@ -46,6 +51,40 @@ def tune_stream_socket(sock, *, buf_bytes: int = 256 * 1024, keepalive: bool = T
             sock.setsockopt(level, opt, val)
         except OSError:
             pass
+
+
+def loads_gently(raw: bytes) -> object:
+    """``json.loads`` sans bloquer les autres threads : une grande liste est lue élément par élément.
+
+    ``json.loads`` garde le verrou de Python jusqu'au bout : un catalogue de 60 Mo figeait la vidéo de toutes les TV
+    et retardait le zapping d'une demi-seconde à plusieurs secondes selon la machine.
+    """
+    if len(raw) < 1024 * 1024 or raw[:64].lstrip()[:1] != b"[":
+        return json.loads(raw)
+    text = raw.decode("utf-8")
+    decode, items = json.JSONDecoder().raw_decode, []
+    pos = _JSON_GAP.match(text, text.index("[") + 1).end()
+    if text[pos:pos + 1] == "]":
+        return items
+    while True:
+        item, pos = decode(text, pos)
+        items.append(item)
+        pos = _JSON_GAP.match(text, pos).end()
+        mark = text[pos:pos + 1]
+        pos = _JSON_GAP.match(text, pos + 1).end()
+        if mark == "]" and pos == len(text):
+            return items
+        if mark != ",":
+            raise ValueError("JSON invalide")
+
+
+_JSON_GAP = re.compile(r"[ \t\r\n]*")
+
+
+def settle_memory() -> None:
+    """Sort les gros catalogues du ramasse-miettes : son passage complet arrêtait tout le programme à chaque fois."""
+    gc.collect(0)
+    gc.freeze()
 
 
 class CancellableOpen:

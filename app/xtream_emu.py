@@ -67,6 +67,8 @@ class XtreamEmulator:
         self.streams = streams
         self._redact = redact or (lambda value: value)
         self._cache: dict[tuple, tuple] = {}
+        self._computing = threading.Lock()
+        self._renewing: set[tuple] = set()
         self._meta_lock = threading.Lock()
         self._vod_cache: OrderedDict[str, tuple[float, object]] = OrderedDict()
         self._epg_cache: OrderedDict[tuple[str, str, str], tuple[float, object]] = OrderedDict()
@@ -92,41 +94,106 @@ class XtreamEmulator:
         """Éléments d'un type pour cet appareil, ordonnés comme dans la playlist."""
         from .server import order_entries  # import local : évite une dépendance circulaire
         saved = self.saved_for(device)
-        state = self.api.kind_state(kind)
+        key, signature = self._cache_key(saved, kind)
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] == self._catalog_key(kind) and cached[1] == signature:
+            return cached[2]
         # Le résultat n'est réutilisé que pour le même catalogue chargé (même objet, pas seulement la même
         # date) et la même playlist : un abonnement ajouté ou modifié dans l'interface peut charger une copie
         # plus ancienne que celle du principal ; la date fusionnée ne change alors pas et une liste vide
         # calculée trop tôt resterait servie à l'appareil.
+        with self._computing:                     # une seule fois, même si plusieurs TV demandent en même temps
+            catalog = self._catalog_key(kind)
+            cached = self._cache.get(key)
+            if cached is not None and cached[0] == catalog and cached[1] == signature:
+                return cached[2]
+            selected, groups = select_items(self.api, saved, kind)
+            ordered = order_entries(selected, groups, saved.get("group_order"))
+            result = (ordered, groups, saved)
+            index: dict[str, dict] = {}
+            for item, _ in ordered:
+                index.setdefault(item["stream_id"], item)
+            if len(self._cache) > 200:
+                self._cache.clear()
+            self._cache[key] = (catalog, signature, result, index)
+            return result
+
+    def _catalog_key(self, kind: str) -> tuple:
+        finder = getattr(self.api, "catalog_key", None)
+        if finder is not None:
+            return finder(kind)
+        return (id(self.api), (id(self.api.kind_state(kind).items), 0))
+
+    @staticmethod
+    def _cache_key(saved: dict, kind: str) -> tuple[tuple, tuple]:
         from . import settings
-        key = (device.get("id"), kind, saved.get("slug"))
         signature = (json.dumps(saved, sort_keys=True, default=str), tuple(sorted(settings.mixable() or ())))
+        return (kind, saved.get("slug") or "", str(saved.get("provider") or "")), signature
+
+    def playable(self, device: dict, kind: str) -> tuple[dict[str, dict], dict]:
+        """``({identifiant: élément}, playlist)`` pour lancer une lecture, sans jamais attendre un recalcul.
+
+        Après une mise à jour du catalogue, la liste précédente sert encore pendant que la nouvelle se prépare :
+        le zapping n'attend plus. Une playlist modifiée ou un abonnement changé sont pris en compte tout de suite.
+        """
+        saved = self.saved_for(device)
+        key, signature = self._cache_key(saved, kind)
         cached = self._cache.get(key)
-        if cached is not None and cached[0] is state.items and cached[1] == signature:
-            return cached[2]
-        selected, groups = select_items(self.api, saved, kind)
-        ordered = order_entries(selected, groups, saved.get("group_order"))
-        result = (ordered, groups, saved)
-        if len(self._cache) > 200:
-            self._cache.clear()
-        self._cache[key] = (state.items, signature, result)
-        return result
+        catalog = self._catalog_key(kind)
+        if cached is None or cached[1] != signature or cached[0][0] != catalog[0]:
+            self.entries(device, kind)
+            return self._cache[key][3], saved
+        if cached[0] != catalog:
+            self._renew(device, kind, key)
+        return cached[3], saved
+
+    def _find(self, device: dict, kind: str, item_id: str) -> tuple[dict | None, dict]:
+        index, saved = self.playable(device, kind)
+        item = index.get(item_id)
+        if item is None:                              # peut-être ajouté par la dernière mise à jour
+            self.entries(device, kind)
+            item = self.playable(device, kind)[0].get(item_id)
+        return item, saved
+
+    def _renew(self, device: dict, kind: str, key: tuple) -> None:
+        with self._meta_lock:
+            if key in self._renewing:
+                return
+            self._renewing.add(key)
+
+        def job() -> None:
+            try:
+                self.entries(device, kind)
+            except Exception:
+                LOG.debug("Liste de l'appareil non recalculée", exc_info=True)
+            finally:
+                with self._meta_lock:
+                    self._renewing.discard(key)
+
+        threading.Thread(target=job, name=f"renew-{kind}", daemon=True).start()
+
+    def prepare(self, devices: list[dict]) -> None:
+        """Calcule d'avance la liste des chaînes de chaque appareil : le premier zapping n'attend pas."""
+        for device in devices:
+            try:
+                self.entries(device, "live")
+            except Exception:
+                LOG.debug("Liste de l'appareil non préparée", exc_info=True)
 
     def allows(self, device: dict, kind: str, item_id: str) -> bool:
         try:
-            entries, _, _ = self.entries(device, kind)
+            return self._find(device, kind, item_id)[0] is not None
         except Exception:
             return False
-        return any(item["stream_id"] == item_id for item, _ in entries)
 
     def allows_episode(self, device: dict, episode_id: str, series_cache) -> bool:
         """Un épisode est permis s'il appartient à une série de la playlist de l'appareil (épisodes connus)."""
         if series_cache is None:
             return False
         try:
-            entries, _, _ = self.entries(device, "series")
+            allowed = self.playable(device, "series")[0].keys()
         except Exception:
             return False
-        allowed = {item["stream_id"] for item, _ in entries}
         if not allowed:
             return False
         if hasattr(series_cache, "owners_of") and (series_cache.owners_of(episode_id) & allowed):
@@ -140,20 +207,19 @@ class XtreamEmulator:
     def alternates(self, device: dict, item_id: str) -> list[str]:
         """Versions de secours d'une chaîne si la playlist de l'appareil a la bascule automatique."""
         try:
-            entries, _, saved = self.entries(device, "live")
+            item, saved = self._find(device, "live", item_id)
         except Exception:
             return []
-        if not saved.get("failover"):
+        if item is None or not saved.get("failover"):
             return []
-        return next((list(item.get("alternates") or []) for item, _ in entries if item["stream_id"] == item_id), [])
+        return list(item.get("alternates") or [])
 
     def stream_plan(self, device: dict, item_id: str) -> tuple[list[str], bool]:
         """Ordre de lecture d'une chaîne (version épinglée en tête + secours) et option adaptive_failover."""
         try:
-            entries, _, saved = self.entries(device, "live")
+            item, saved = self._find(device, "live", item_id)
         except Exception:
             return [item_id], False
-        item = next((it for it, _ in entries if it["stream_id"] == item_id), None)
         if item is None:
             return [item_id], False
         primary = item.get("pinned_stream") or item_id
