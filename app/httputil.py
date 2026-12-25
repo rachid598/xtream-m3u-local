@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import http.client
 import os
 import socket
 import threading
@@ -17,6 +18,7 @@ import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
+from urllib.request import HTTPHandler, HTTPSHandler, build_opener
 
 COMPRESSIBLE = ("text/", "audio/x-mpegurl", "application/json", "application/xml",
                 "application/vnd.apple.mpegurl", "image/svg+xml", "application/javascript")
@@ -44,6 +46,69 @@ def tune_stream_socket(sock, *, buf_bytes: int = 256 * 1024, keepalive: bool = T
             sock.setsockopt(level, opt, val)
         except OSError:
             pass
+
+
+class CancellableOpen:
+    """Ouverture HTTP annulable depuis un autre thread (zapping pendant qu'une chaîne lente répond).
+
+    ``urlopen`` ne donne pas accès à sa socket avant d'avoir reçu les en-têtes : sans cela, une ouverture
+    abandonnée garde la place chez le fournisseur jusqu'à sa réponse.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._socks: list = []
+        self._cancelled = False
+
+    @staticmethod
+    def _shutdown(sock) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+
+    def _track(self, sock) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self._socks.append(sock)
+                return
+        self._shutdown(sock)
+        raise ConnectionAbortedError("ouverture annulée")
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            socks, self._socks = self._socks, []
+        for sock in socks:
+            self._shutdown(sock)
+
+    def open(self, request, *, timeout: float):
+        """Équivalent de ``urlopen`` (redirections et proxys compris)."""
+        scope = self
+
+        class Plain(http.client.HTTPConnection):
+            def connect(self):
+                super().connect()
+                scope._track(self.sock)
+
+        class Secure(http.client.HTTPSConnection):
+            def connect(self):
+                super().connect()
+                scope._track(self.sock)
+
+        class PlainHandler(HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(Plain, req)
+
+        class SecureHandler(HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(Secure, req)
+
+        try:
+            return build_opener(PlainHandler, SecureHandler).open(request, timeout=timeout)
+        finally:
+            with self._lock:
+                self._socks = []
 
 
 def runtime_metrics(data_dir: str | None = None) -> dict:

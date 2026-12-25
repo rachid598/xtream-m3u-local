@@ -74,6 +74,7 @@ class StreamSession:
         self.switches = 0               # bascules automatiques vers une autre version
         self.channel = label            # nom de la chaîne demandée (``label`` peut indiquer la version lue)
         self.active_sid = str(item_id)  # identifiant exact de la version actuellement lue
+        self.slot_provider = ""         # abonnement dont une connexion est (ou vient d'être) occupée par cette lecture
         self.has_backups = False        # vrai si d'autres versions de secours existent pour cette chaîne
         self.started = time.time()
         self._started_mono = time.monotonic()
@@ -518,6 +519,7 @@ class StreamManager:
         self._lock = threading.Lock()
         self._sessions: dict[int, StreamSession] = {}
         self._cooldown: dict[tuple[str, str, str, str], float] = {}
+        self._freed: dict[str, float] = {}   # {abonnement: dernière connexion fermée par nous}
         self._history_path = Path(history_path) if history_path else None
         self._history: deque[dict] = deque(maxlen=HISTORY_SIZE)
         self._history_lock = threading.Lock()
@@ -595,6 +597,16 @@ class StreamManager:
         for key, until in list(self._cooldown.items()):
             if until < now:
                 del self._cooldown[key]
+
+    def note_freed(self, provider: str) -> None:
+        """Une connexion de cet abonnement vient d'être fermée : le fournisseur peut la compter encore un moment."""
+        if provider:
+            self._freed[str(provider)] = time.monotonic()
+
+    def freed_ago(self, provider: str) -> float:
+        """Secondes depuis la dernière connexion fermée par nous sur cet abonnement (infini si aucune)."""
+        freed = self._freed.get(str(provider))
+        return time.monotonic() - freed if freed is not None else float("inf")
 
     def limit(self, provider: str = "1") -> int:
         try:
@@ -758,6 +770,7 @@ class StreamManager:
         # Laisser le temps aux connexions coupées de se fermer avant d'en ouvrir une nouvelle.
         for victim in evicted:
             victim.closed.wait(1.5)
+            self.note_freed(victim.provider if victim.virtual else victim.slot_provider)
         return session
 
     def start_delay(self, window: float = 20) -> float:
@@ -795,6 +808,7 @@ class StreamManager:
         with self._lock:
             if self._sessions.get(session.id) is session:
                 del self._sessions[session.id]
+        self.note_freed(session.slot_provider)
         session.closed.set()
         self._record(session)
 
@@ -1584,6 +1598,11 @@ class LiveChannelPump:
 
     def stream_to(self, wfile, entry: dict, *, on_start: Callable[["LiveChannelPump"], None] | None = None,
                   return_after: float = 0.0) -> tuple[str, bool]:
+        if entry is None:
+            # Lecture remplacée (zapping) entre la réponse du fournisseur et l'inscription de l'écran.
+            self.force_close()
+            return "cancelled", False
+        entry["wfile"] = wfile
         if on_start is not None:
             on_start(self)
         self.start()
@@ -1615,6 +1634,16 @@ class LiveChannelPump:
         finally:
             transferred = self.unsubscribe(entry)
         return outcome, transferred
+
+
+def _abort_viewer(entry: dict) -> None:
+    """Débloque un écran dont le lecteur garde sa connexion ouverte sans plus la lire (écriture bloquée)."""
+    sock = getattr(entry.get("wfile"), "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def _put_sentinel(q: queue.Queue) -> None:
@@ -1682,7 +1711,9 @@ class LiveHub:
         for pump in idle_pumps:
             pump.session.closed.wait(1.5)
         for pump, entry, sole_viewer in targets:
-            entry["done"].wait(1.0)
+            if not entry["done"].wait(0.3):
+                _abort_viewer(entry)
+                entry["done"].wait(1.0)
             if sole_viewer:
                 pump.session.closed.wait(1.5)
 
@@ -1709,7 +1740,7 @@ class LiveHub:
                  consumer_profile: str = "",
                  stall_timeout: float | None = None, slow_ratio: float = 0.0,
                  warmup: float = 25, slow_windows_limit: int = 3,
-                 freeze_seconds: float = 0.0) -> tuple[LiveChannelPump, dict]:
+                 freeze_seconds: float = 0.0) -> tuple[LiveChannelPump, dict | None]:
         pump = LiveChannelPump(
             sid, upstream, session, self.streams, self,
             stall_timeout=stall_timeout, slow_ratio=slow_ratio,
@@ -1719,8 +1750,9 @@ class LiveHub:
         )
         entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
                                primary=True, consumer_profile=consumer_profile or session.consumer_profile)
-        with self._lock:
-            self._pumps[sid] = pump
+        if entry is not None:
+            with self._lock:
+                self._pumps[sid] = pump
         return pump, entry
 
     def close_all(self) -> int:
