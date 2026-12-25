@@ -373,32 +373,57 @@ window.NouvelleReglages = (ui) => {
       try { restore({ backup: JSON.parse(await file.files[0].text()) }, file.files[0].name); } catch (_) { toast('Ce fichier n’est pas une sauvegarde', true); }
       file.value = '';
     } });
+    const origin = (b) => ({ manual: 'Faite par toi', update: `Avant la mise à jour en ${b.version}`, 'pre-restore': 'Avant un retour en arrière' })[b.reason] || 'Automatique';
     box.replaceChildren(
-      section('Copies automatiques', muted('Le serveur garde les 7 dernières.'), card(rows.length ? rows.map((b) => {
+      section('Revenir en arrière', muted('Une copie complète garde tes playlists, tes appareils, tes personnes et tes abonnements. Le serveur en fait une avant tes changements, au plus une par heure, et avant chaque mise à jour.'), card(rows.length ? rows.map((b) => {
         const when = b.created_at ? dateTime(b.created_at) : b.name;
-        return row(when, `${plural(b.playlists, 'playlist', 'playlists')}, ${plural(b.devices, 'appareil', 'appareils')}`,
-          btn('Restaurer', () => restore({ name: b.name }, when, b.devices), '', { 'aria-label': `Restaurer la copie du ${when}` }),
+        return row(when, `${origin(b)}. ${plural(b.playlists, 'playlist', 'playlists')}, ${plural(b.devices, 'appareil', 'appareils')}${b.complete ? '' : '. Copie d’avant la 4.1, sans les personnes ni les abonnements'}`,
+          b.complete ? btn('Revenir à cette copie', () => goBack(b, when), '', { 'aria-label': `Revenir à la copie du ${when}` })
+            : btn('Restaurer', () => restore({ name: b.name }, when, b.devices), '', { 'aria-label': `Restaurer la copie du ${when}` }),
           iconBtn('x', `Supprimer la copie du ${when}`, async () => {
             if (await confirmBox('Supprimer cette copie ?', when, 'Supprimer', true) && await attempt(() => request(`/api/backups/${encodeURIComponent(b.name)}`, 'DELETE'), 'Copie supprimée')) reload();
           }));
       }) : empty('Aucune copie pour le moment.')),
       h('div', { class: 'row' }, btn('Faire une copie maintenant', async () => { if (await attempt(() => request('/api/backups', 'POST'), 'Copie enregistrée')) reload(); }))),
-      section('Fichier sur mon ordinateur', muted('Contient tes playlists et tes appareils, sans les codes de tes abonnements.'),
+      section('Fichier sur mon ordinateur', muted('Contient tes playlists, tes appareils et tes personnes, sans tes abonnements. À garder pour toi : les codes de tes TV sont dedans.'),
         h('div', { class: 'row' }, h('a', { class: 'btn', href: '/api/backup', download: '', text: 'Télécharger une sauvegarde' }), btn('Restaurer un fichier', () => file.click()), h('span', { hidden: true }, file))),
       section('Liste complète des chaînes', muted('Toutes les chaînes de tes abonnements, sans aucun code.'),
         h('div', { class: 'row' }, [['csv', 'Excel (CSV)'], ['json', 'JSON'], ['txt', 'Texte']].map(([format, text]) => h('a', { class: 'btn', href: `/api/catalog/channels-export?format=${format}`, download: '', text })))));
+
+    /** Retour complet : montre ce qui va changer, puis remet tout comme sur la copie. */
+    async function goBack(b, when) {
+      let data;
+      try { data = await request('/api/backups/restore', 'POST', { name: b.name, exact: true, dry_run: true }); } catch (error) { toast(error.message, true); return; }
+      const words = { added: 'revient', updated: 'reprend ses anciens réglages', removed: 'disparaît' };
+      const groups = [['Playlists', data.playlists], ['Appareils', data.devices], ['Personnes', data.people], ['Abonnements', data.providers]]
+        .map(([title, list]) => [title, list.filter((x) => x.action !== 'kept')]).filter(([, list]) => list.length);
+      const answer = await openDialog(`Revenir au ${when} ?`, h('div', { class: 'stack' },
+        data.same ? h('p', { text: 'Rien n’a changé depuis cette copie.' })
+          : groups.length ? h('div', { class: 'cols' }, groups.map(([title, list]) => h('section', { class: 'sec half' }, h('h3', { text: title }),
+            h('ul', { class: 'plain' }, list.map((x) => h('li', {}, x.name, h('span', { class: `muted small${x.action === 'removed' ? ' warn' : ''}`, text: ` ${words[x.action]}` })))))))
+            : h('p', { text: 'Seuls des réglages généraux changent.' }),
+        data.token_changed ? h('p', { class: 'note', text: data.requires_token ? 'Un code sera demandé à toutes les TV.' : 'Le code ne sera plus obligatoire à la maison.' }) : null,
+        data.same ? null : muted('Ce que tu as changé depuis sera perdu. Ton état actuel est d’abord copié : tu pourras y revenir. Telegram et le tunnel Cloudflare ne changent pas.')), [
+        ...(data.same ? [] : [{ text: 'Choisir quoi reprendre', value: 'part', left: true }]),
+        { text: data.same ? 'Fermer' : 'Annuler', value: null },
+        ...(data.same ? [] : [{ text: 'Revenir à cette copie', kind: 'main', run: () => attempt(() => request('/api/backups/restore', 'POST', { name: b.name, exact: true, revision: data.revision }), 'Tout est revenu comme avant') }])]);
+      if (answer === 'part') { restore({ name: b.name }, when, b.devices); return; }
+      if (answer) { await ui.afterProviders(); reload(); }
+    }
 
     /** Simule d'abord (rien n'est modifié), montre le résultat, puis applique la même demande avec sa révision. */
     async function restore(source, label, hasDevices = false) {
       const path = source.name ? '/api/backups/restore' : '/api/restore';
       const mode = h('select', {}, choices([['merge', 'Ajouter à mes playlists actuelles'], ['replace', 'Remplacer mes playlists actuelles']], source.name ? 'replace' : 'merge'));
       const devices = h('select', {}, choices([['keep', 'Garder mes appareils actuels'], ['merge', 'Ajouter ceux de la sauvegarde'], ['replace', 'Remplacer mes appareils et leurs codes']], hasDevices ? 'merge' : 'keep'));
+      const withPeople = Boolean(source.backup && source.backup.sharing);
+      const sharing = h('select', {}, choices([['keep', 'Garder mes personnes actuelles'], ['replace', 'Remplacer par celles de la sauvegarde']], 'keep'));
       let assignments = {}, ready = null, ticket = 0;
       const simulate = async () => {
         const mine = ++ticket;
         ready = null;
         plan.replaceChildren(muted('Calcul du résultat…'));
-        const body = { ...source, mode: mode.value, device_mode: devices.value, assignments };
+        const body = { ...source, mode: mode.value, device_mode: devices.value, sharing_mode: sharing.value, assignments };
         let data;
         try { data = await request(path, 'POST', { ...body, dry_run: true }); } catch (error) {
           if (mine === ticket) plan.replaceChildren(h('p', { class: 'note bad', text: error.message }));
@@ -407,7 +432,7 @@ window.NouvelleReglages = (ui) => {
         if (mine !== ticket) return;
         const label2 = { added: 'ajouté', updated: 'modifié', removed: 'retiré', kept: 'identique' };
         const left = data.playlists.filter((p) => p.action !== 'removed');
-        const lost = [...data.playlists, ...data.devices].filter((x) => x.action === 'removed').length;
+        const lost = [...data.playlists, ...data.devices, ...(data.people || [])].filter((x) => x.action === 'removed').length;
         const notes = [];
         if (lost) notes.push(`${plural(lost, 'élément actuel sera retiré', 'éléments actuels seront retirés')}.`);
         if (data.conflicts.length) notes.push(`Déjà configurés, donc gardés tels quels : ${data.conflicts.join(', ')}.`);
@@ -415,16 +440,16 @@ window.NouvelleReglages = (ui) => {
         if (data.token_changed) notes.push(data.requires_token ? 'Un code sera demandé à toutes les TV.' : 'Le code ne sera plus obligatoire.');
         const orphans = [...new Set([...data.detached, ...Object.keys(assignments).map(Number)])];
         plan.replaceChildren(
-          h('div', { class: 'cols' }, [['Playlists', data.playlists], ['Appareils', data.devices]].map(([title, list]) => h('section', { class: 'sec half' }, h('h3', { text: title }),
+          h('div', { class: 'cols' }, [['Playlists', data.playlists], ['Appareils', data.devices], ...(data.people ? [['Personnes', data.people]] : [])].map(([title, list]) => h('section', { class: 'sec half' }, h('h3', { text: title }),
             h('ul', { class: 'plain' }, list.length ? list.map((x) => h('li', {}, x.name, h('span', { class: `muted small${x.action === 'removed' ? ' warn' : ''}`, text: ` ${label2[x.action]}` }))) : h('li', { class: 'muted', text: 'Aucun' }))))),
           ...notes.map((text) => h('p', { class: 'note', text })),
           ...orphans.map((i) => field(`Playlist pour ${data.devices[i].name}`, h('select', { onchange: (e) => { assignments = { ...assignments }; if (e.target.value) assignments[i] = e.target.value; else delete assignments[i]; simulate(); } },
             choices([['', 'Choisir…'], ...left.map((p) => [p.slug, p.name])], assignments[i] || '')))));
         if (!data.detached.length) ready = { ...body, revision: data.revision };
       };
-      for (const select of [mode, devices]) select.addEventListener('change', () => { assignments = {}; simulate(); });
+      for (const select of [mode, devices, sharing]) select.addEventListener('change', () => { assignments = {}; simulate(); });
       simulate();
-      const done = await openDialog(`Restaurer « ${label} »`, h('div', { class: 'stack' }, h('div', { class: 'fields' }, field('Playlists', mode), field('Appareils', devices)), plan,
+      const done = await openDialog(`Restaurer « ${label} »`, h('div', { class: 'stack' }, h('div', { class: 'fields' }, field('Playlists', mode), field('Appareils', devices), withPeople ? field('Personnes et connexions', sharing) : null), plan,
         muted('Une copie de l’état actuel est faite avant de restaurer.')), [
         { text: 'Annuler', value: null },
         { text: 'Restaurer', kind: 'main', run: async () => {
@@ -503,7 +528,7 @@ window.NouvelleReglages = (ui) => {
     alertes: ['Alertes Telegram', 'Fin d’abonnement, pannes, résumé de la semaine', alerts, 'bell'],
     acces: ['Accès à distance', 'Regarder hors de chez toi, codes, adresses bloquées', access, 'globe'],
     guides: ['Guides TV', 'Ajouter des programmes en plus de ceux du fournisseur', guides, 'guide'],
-    sauvegardes: ['Sauvegardes', 'Copier, restaurer, exporter', backups, 'save'],
+    sauvegardes: ['Sauvegardes', 'Copier, revenir en arrière, exporter', backups, 'save'],
     diagnostic: ['Diagnostic', 'Vérifier que tout marche, mises à jour', diagnostic, 'pulse'],
     historique: ['Historique', 'Ce qui a été regardé depuis 30 jours', history, 'clock'],
   };

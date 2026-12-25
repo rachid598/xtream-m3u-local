@@ -3305,6 +3305,8 @@ def main() -> None:
     series = make_series(config, api)
     streams = make_streams(config, api)
     devices = DeviceStore(config.data_dir)
+    if backups.current().before_update(store, devices) is not None:
+        LOG.info("Nouvelle version : copie complète des réglages faite avant de continuer")
     library = logos.from_env(config.data_dir)
     logos.install(library)
     if library is not None:

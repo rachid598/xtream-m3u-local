@@ -30,6 +30,12 @@ Les sauvegardes JSON et les instantanés des versions précédentes restent util
 
 Pour les intégrations, les requêtes POST existantes vers `/api/restore` et `/api/backups/restore` acceptent `dry_run: true`, `mode` (merge ou replace) et `device_mode` (keep, merge ou replace). Pour appliquer le plan, renvoie les mêmes choix avec `dry_run: false` et la `revision` reçue. Cette révision est obligatoire pour vider la liste des playlists, retirer un appareil ou le réaffecter. Un conflit renvoie HTTP 409. Les anciennes requêtes avec `include_devices` restent reconnues. En mode fusion, elles fusionnent désormais les appareils.
 
+## Revenir en arrière
+
+- **Les réglages** : nouvelle interface → **Réglages → Sauvegardes → Revenir à cette copie**. Le serveur garde ses 7 dernières copies automatiques, les 7 dernières faites avant une mise à jour et tes 7 dernières. Depuis la 4.1, elles contiennent tout : playlists, appareils et codes, personnes, partage des connexions, abonnements ajoutés dans l'interface. L'état actuel est copié juste avant. L'abonnement réglé dans le conteneur Docker, Telegram et le tunnel Cloudflare ne changent pas.
+- **Le programme** : remplace `:latest` par un numéro dans le champ *Repository* d'Unraid, par exemple `ghcr.io/rachid598/xtream-m3u-local:4.1.0`. Les versions ont leur numéro à partir de la 4.1.0. La 4.0.0 est `:sha-a88c46f`.
+- Ces copies contiennent les codes des abonnements : elles restent dans `/data/backups` et ne se téléchargent pas. Pour te protéger d'une panne de disque, copie aussi le dossier `/data`.
+
 ## Démarrage rapide
 
 ```bash

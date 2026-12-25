@@ -208,16 +208,21 @@ await p.goto(B+'/#reglages/guides');
 await p.fill('#settings-box input','https://exemple.fr/guide.xml'); await p.click('text="Ajouter"'); await p.click('[aria-label^="Retirer https"]'); await p.waitForSelector('text=Aucun guide ajouté');
 step('accès et guides');
 // sauvegarde : faite, puis restaurée après une suppression
-await p.goto(B+'/#reglages/sauvegardes'); await p.click('text=Faire une copie maintenant'); await p.waitForSelector('[aria-label^="Restaurer la copie"]');
+await p.goto(B+'/#reglages/sauvegardes'); await p.click('text=Faire une copie maintenant'); await p.waitForSelector('[aria-label^="Revenir à la copie"]');
 const names0=(await api('GET','/api/playlists')).map(x=>x.slug).sort();
 await api('DELETE','/api/playlists/salon');
+await api('POST','/api/people',{name:'Ana'});
 await p.goto(B+'/#reglages'); await p.goto(B+'/#reglages/sauvegardes');
 const copies=(await api('GET','/api/backups')).backups; const full=copies.findIndex(x=>x.playlists===names0.length);
-await p.locator('[aria-label^="Restaurer la copie"]').nth(full).click();
-await p.waitForSelector('dialog >> text=ajouté'); await p.click('dialog >> text="Restaurer"');
-await p.waitForSelector('dialog',{state:'hidden'});
+await p.locator('[aria-label^="Revenir à la copie"]').nth(full).click();
+await p.waitForSelector('dialog >> text=disparaît'); await p.click('dialog >> text=Choisir quoi reprendre');
+await p.waitForSelector('dialog >> text=ajouté'); await p.click('dialog >> text="Annuler"');
+await p.locator('[aria-label^="Revenir à la copie"]').nth(full).click();
+await p.waitForSelector('dialog >> text=revient'); await p.click('dialog >> text="Revenir à cette copie"');
+await p.waitForSelector('dialog',{state:'hidden'}); await p.waitForSelector('text=Avant un retour en arrière');
+assert(!(await api('GET','/api/people')).people.some(x=>x.name==='Ana'));
 assert.deepEqual((await api('GET','/api/playlists')).map(x=>x.slug).sort(),names0);
-step('sauvegarde et restauration');
+step('copie complète et retour en arrière');
 // groupes, chaîne réglée à la main, numéros, règle, programme
 await p.goto(B+'/#accueil'); await p.reload(); await p.waitForSelector('#home-title'); await p.goto(B+'/#playlist/salon');
 await p.click('#tab-order'); await p.click('text=Groupes tout prêts'); await p.click('dialog .link-row:has(strong:text-is("TNT"))');
