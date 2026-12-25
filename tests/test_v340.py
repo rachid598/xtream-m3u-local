@@ -258,6 +258,8 @@ class StackV340Tests(StackTestCase):
         self.assertIn("RAM", diag)
 
     def test_single_channel_live_auto_reconnect_after_drop(self):
+        # Depuis la 3.47.1 : seulement en mode « splice » (en « reconnect », voir tests/test_v347_1.py).
+        self.stack = self.make_stack(failover_mode="splice")
         # Faux flux live qui envoie 300 Kio de paquets TS puis coupe au 1er appel, puis envoie 4 Kio au 2e appel
         calls = 0
         ts_block = (b"\x47" + b"A" * 187) * 1700  # ~319 Kio

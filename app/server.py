@@ -1685,9 +1685,11 @@ class Handler(BaseHTTPRequestHandler):
                             headers_sent = True
 
                     outcome, session_transferred = pump.stream_to(self.wfile, entry, on_start=send_initial_headers)
-                    # Reconnexion transparente sur chaîne unique si le fournisseur coupe/gèle en cours de lecture réelle
+                    # Le fournisseur coupe ou se tait en cours de lecture. En mode « reconnect », la connexion est fermée et
+                    # le lecteur se reconnecte : recoller un flux d'horloge différente décalait ou coupait le son.
                     should_retry = (
-                        not session_transferred
+                        self.config.failover_mode == "splice"
+                        and not session_transferred
                         and not session.cancelled.is_set()
                         and reconnects < 2
                         and (outcome == "stalled" or (outcome in ("failed", "ended") and session.bytes >= 256 * 1024))
@@ -1768,7 +1770,8 @@ class Handler(BaseHTTPRequestHandler):
                         elif touch is not None:
                             touch.touch(len(chunk))
                 should_retry = (
-                    is_live and session is not None and not session.cancelled.is_set()
+                    self.config.failover_mode == "splice"
+                    and is_live and session is not None and not session.cancelled.is_set()
                     and reconnects < 2
                     and (end_reason == "stalled" or (end_reason in ("failed", "ended") and session.bytes >= 256 * 1024))
                     and not self.busy_wait(session.provider)
