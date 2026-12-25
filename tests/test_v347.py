@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -54,8 +55,13 @@ class HomeDataTests(StackTestCase):
         self.assertIn("https://logo.invalid/franceinfo.png", covers["salon"])
         self.assertFalse([url for url in covers["salon"] if not re.match(r"https?://|/logo/", url)])
         self.assertIsInstance(self.read("/api/status?account=1")["seats"], dict)
-        everything = self.read("/api/now?slug=salon")
-        airing = self.read("/api/now?slug=salon&airing=2")
+        # Le guide se complète en arrière-plan : comparer deux réponses entre lesquelles rien n'a changé.
+        for _ in range(50):
+            everything = self.read("/api/now?slug=salon")
+            airing = self.read("/api/now?slug=salon&airing=2")
+            if everything["channels"] == self.read("/api/now?slug=salon")["channels"]:
+                break
+            time.sleep(0.1)
         self.assertEqual(airing["channels"], [c for c in everything["channels"] if c["now"]][:2])
         self.assertEqual(airing["total"], everything["total"])
 
