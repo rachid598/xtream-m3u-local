@@ -40,6 +40,37 @@ def signal(holes=(), losses=(), shift=(), base=90000, frames=320):
 
 
 class ContinuityTests(unittest.TestCase):
+    def test_video_then_sound_in_the_same_burst_does_not_repeat_recovery(self):
+        manager = StreamManager(lambda _: 3)
+        session = manager.acquire(kind="live", item_id="1", client="tv")
+        session.set_versions(["1", "2"])
+        session.confirm_source("1")
+        session.confirm_source("2")
+        session.journal = Mock()
+        detector = TsFreezeDetector()
+
+        def part(data, at):
+            self.assertFalse(detector.feed(data, now=at))
+            session.observe_media(detector)
+
+        part(live(0, 60), 10)
+        self.assertTrue(session.av_verified)
+        for i in range(1, 6):
+            # Aucun paquet perdu. La lecture HTTP s'arrête juste avant le premier son.
+            burst = live(i * 60, (i + 1) * 60)
+            part(burst[:188 * 9], 10 + i * 2.4)
+            self.assertTrue(session.av_verified)
+            part(burst[188 * 9:], 10 + i * 2.4 + .02)
+        reports = [c for c in session.journal.event.call_args_list if c.args[2] == "av-progress"]
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(session.switches, 1)
+        for i in range(6):
+            raw = live(360 + 25 * i, 385 + 25 * i)
+            silent = b"".join(raw[n:n + 188] for n in range(0, len(raw), 188)
+                              if (raw[n + 1] & 31) << 8 | raw[n + 2] != AUDIO)
+            part(silent, 23 + i)
+        self.assertFalse(session.av_verified)
+
     def detect(self, data, size=8192):
         detector = TsFreezeDetector()
         for i in range(0, len(data), size):

@@ -302,10 +302,10 @@ class StreamSession:
         if detector.video.observation and not detector.reason:
             event, gap = detector.video.observation
             self.trace("upstream", event, source=self.served_sid, gap_ms=gap)
-        if detector.reason or not detector.audio_video_progress:
+        if detector.reason or detector.media_stale:
             self.av_verified = False
             return
-        if not self.av_verified:
+        if not self.av_verified and detector.audio_video_progress:
             self.av_verified = True
             self.trace("playback", "av-progress", source=self.served_sid, switches=self.switches)
             if self.resumes or self.switches:
@@ -1413,6 +1413,7 @@ class TsFreezeDetector:
         self._last_feed = 0.0
         self._active = 0.0                   # temps de réception, sans les silences entre deux paquets
         self._active_at_audio = 0.0
+        self._active_at_video = 0.0
         self.audio = AudioContinuity()
         self.video = VideoContinuity()
 
@@ -1477,6 +1478,15 @@ class TsFreezeDetector:
                 return True
             pos += 2 + info[pos + 1]
         return False
+
+    @property
+    def media_stale(self) -> bool:
+        """Retirer une confirmation si une piste manque pendant quatre secondes de réception.
+
+        Sur une rafale répartie entre plusieurs lectures HTTP, les paquets son et image
+        n'arrivent pas dans le même bloc. Le délai entre deux rafales ne suffit pas.
+        """
+        return self._active - min(self._active_at_audio, self._active_at_video) >= 4
 
     @property
     def audio_video_progress(self) -> bool:
@@ -1574,6 +1584,7 @@ class TsFreezeDetector:
                                 if len(self._seen_pts_fifo) > self.MAX_SEEN_PTS:
                                     self._seen_pts_set.discard(self._seen_pts_fifo.popleft())
                                 self._last_fresh_pts_at = now
+                                self._active_at_video = self._active
                             elif self._last_fresh_pts_at == 0.0:
                                 self._last_fresh_pts_at = now
                     elif 0xC0 <= stream_id <= 0xDF or pid in self.audio_pids:
