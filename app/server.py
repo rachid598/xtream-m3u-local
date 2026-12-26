@@ -1793,12 +1793,19 @@ class Handler(BaseHTTPRequestHandler):
 
         return reopen
 
+    def _partial_live(self) -> bool:
+        """Un direct intégral demandé depuis l'octet zéro peut profiter du tampon TS."""
+        span = self.headers.get("Range", "").strip().lower()
+        return bool(self.headers.get("If-Range") or span not in ("", "bytes=0-"))
+
     def relay(self, upstream_url: str, *, head_only: bool, default_type: str = "video/mp2t",
               track: tuple[str, str] | None = None, touch=None) -> None:
         """Relaie un flux fournisseur. ``track=(type, id)`` : lecture comptée dans la limite de connexions."""
         if not head_only:
             tune_stream_socket(getattr(self, "connection", None))
         has_range = bool(self.headers.get("Range") or self.headers.get("If-Range"))
+        if self.hub is not None and track and track[0] == "live" and not head_only:
+            has_range = self._partial_live()
         use_hub = bool(self.hub is not None and track and track[0] == "live" and not head_only and not has_range)
         client, device = ("", {})
         caller = ""
@@ -1829,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
                 session.set_versions([track[1]], {track[1]: session.label})
         headers = {"User-Agent": self.user_agent_for(upstream_url), "Accept": "*/*"}
         for h in ("Range", "If-Range"):
-            if self.headers.get(h):
+            if has_range and self.headers.get(h):
                 headers[h] = self.headers[h]
         request = Request(upstream_url, headers=headers)
         headers_sent = False
@@ -2119,6 +2126,13 @@ class Handler(BaseHTTPRequestHandler):
         switches, tried, max_switches = 0, 0, 2 * len(ids)
         session.channel = names[requested[0]]
         session.set_versions(requested, names)
+        # Rattacher la reprise uniquement à la TV qui vient de perdre ce direct.
+        # La mémoire de choix de source reste commune à la playlist. Elle ne
+        # donne jamais le droit d'ajouter un identifiant à la liste autorisée.
+        if remembered and remembered.get("from_tv") == (device.get("id", ""), client):
+            previous = remembered.pop("from_sid", "")
+            if previous in ids and time.monotonic() - remembered["closed_at"] <= 15:
+                session.reconnect_from = (previous, self.api.provider_of(previous))
         base_wait = self.config.failover_return_minutes * 60
         wait_best = remembered["wait"] if remembered else base_wait
         outcome = ""
@@ -2170,7 +2184,7 @@ class Handler(BaseHTTPRequestHandler):
                         session.set_versions(requested, names)
                 if outcome in ("failed", "busy", "stalled", "ended", "full", "slow"):
                     session.reason = outcome
-                    if not self.hub or outcome in ("full", "busy"):
+                    if not self.hub or self._partial_live() or outcome in ("full", "busy"):
                         session.trace("server" if outcome == "full" else "upstream", outcome, source=sid)
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
                     if outcome in ("client", "cancelled") and health is not None and time.monotonic() - started >= 60:
@@ -2199,13 +2213,17 @@ class Handler(BaseHTTPRequestHandler):
                 LOG.info("Prochaine version à essayer (%s) : %s → %s", outcome, sid, ids[index])
                 if reconnect:
                     hold = wait_best if wait_best else 6 * 3600
-                    memory[mem_key] = {"sid": ids[index], "until": time.monotonic() + (hold if index else 6 * 3600),
-                                      "wait": wait_best, "trial": None}
+                    choice = {"sid": ids[index], "until": time.monotonic() + (hold if index else 6 * 3600),
+                              "wait": wait_best, "trial": None}
                     # Les en-têtes HTTP peuvent précéder le premier octet. Sans donnée envoyée,
                     # le lecteur peut rester connecté pendant l'essai de la version suivante.
                     if state["headers_sent"] and session.served_sid:
                         session.reconnect_needed = True
+                        choice.update(from_sid=session.served_sid, from_tv=(device.get("id", ""), client),
+                                      closed_at=time.monotonic())
+                        memory[mem_key] = choice
                         break
+                    memory[mem_key] = choice
                 if index == 0:
                     time.sleep(1)
             if reconnect and index == 0 and outcome in ("client", "cancelled"):
@@ -2260,7 +2278,7 @@ class Handler(BaseHTTPRequestHandler):
         health = getattr(self.streams, "health", None)
         if health is not None:
             health.record_metrics(sid, ttfb_ms=(time.monotonic() - t0) * 1000.0)
-        if self.hub is not None and not (self.headers.get("Range") or self.headers.get("If-Range")):
+        if self.hub is not None and not self._partial_live():
             client, device = self._viewer_identity()
             pump, entry = self.hub.register(
                 sid, upstream, session, client=client, device=device.get("name", ""),
@@ -2339,7 +2357,8 @@ class Handler(BaseHTTPRequestHandler):
                     session.observe_media(freeze_det)
                     if freeze_reason:
                         session.reason = freeze_reason
-                        session.trace("upstream", freeze_reason, source=sid)
+                        session.trace("upstream", freeze_reason, source=sid,
+                                      gap_ms=freeze_det.audio.gap_ms if freeze_reason == "audio-gaps" else None)
                         LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                     sid, freeze_reason)
                         return "frozen"

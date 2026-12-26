@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.3.2] — 2026-12-26
+
+- En direct MPEG-TS, une demande de flux complet `Range: bytes=0-` bénéficie aussi du tampon et de la reprise du direct lorsque le partage est actif. Les lectures partielles, les films et le HLS conservent leur traitement.
+- Sur les directs surveillés, la continuité des paquets et des dates audio est vérifiée avant l’échantillonnage vidéo. Trois anomalies distinctes en douze secondes sur une piste audio unique déclenchent la recherche d’un secours éligible. Ce contrôle ne mesure pas le volume restitué par le téléviseur.
+- Une reconnexion rapide du même lecteur sur une autre version autorisée indique la source précédente et compte une bascule après réception du flux. L’accueil attend la progression audio et vidéo pour annoncer la reprise.
+- Le bouton « Changer de flux » permet de signaler aussi un son haché. Les listes, les groupes et les droits des appareils restent inchangés.
+
 ## [4.3.1] — 2026-12-26
 
 ### Stabilité et journal de lecture

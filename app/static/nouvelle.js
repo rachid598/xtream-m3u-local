@@ -710,6 +710,7 @@
     if (s.resumes && (history || !s.switches)) details.push(plural(s.resumes, 'reprise du direct', 'reprises du direct'));
     if (p.attempts && (history || !s.switches)) details.push(plural(p.attempts, 'essai de secours', 'essais de secours'));
     const cause = { 'no-audio': 'Son absent', 'audio-shift': 'Son décalé', 'no-video': 'Image absente',
+      'audio-gaps': 'Coupures audio répétées',
       pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
       ended: 'Fin du flux reçu', failed: 'Erreur de lecture', stalled: 'Flux sans réponse',
       busy: 'Abonnement occupé', full: 'Plus de place', manual: 'Changement demandé à la main',
@@ -752,7 +753,7 @@
         h('p', { class: 'small', text: [s.kind === 'hls' ? 'HLS' : s.kind === 'live' ? 'MPEG-TS' : '', `Depuis ${duration(s.seconds)}`].filter(Boolean).join(' · ') }))),
       s.playback ? playbackPanel(s) : null,
       h('div', { class: 'row' },
-        s.kind === 'live' || s.kind === 'hls' ? btn('L’image est figée', streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
+        s.kind === 'live' || s.kind === 'hls' ? btn('Changer de flux', streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
         btn('Arrêter', streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée'), 'main')))),
     ...(gap ? [off(plural(gap, 'connexion non identifiée', 'connexions non identifiées'),
       `Au relevé, ${plural(sample.local, 'lecture locale', 'lectures locales')}. Un écart peut être temporaire.`)] : []), ...idle);

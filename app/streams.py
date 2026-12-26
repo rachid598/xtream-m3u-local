@@ -28,6 +28,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Callable
 
+from .audio import AudioContinuity
 from .raccord import Incompatible, LiveClock, Raccord, Tables, Tail, is_key, read_formats
 
 LOG = logging.getLogger("xtream-m3u-local.streams")
@@ -132,6 +133,7 @@ class StreamSession:
         self.last_change = 0
         self.reason = ""
         self.reconnect_needed = False
+        self.reconnect_from: tuple[str, str] | None = None
         self.started = time.time()
         self._started_mono = time.monotonic()
         self.last_activity = self._started_mono
@@ -296,6 +298,9 @@ class StreamSession:
         self.av_verified = False
 
     def observe_media(self, detector) -> None:
+        if detector.reason:
+            self.av_verified = False
+            return
         if not self.av_verified and detector.audio_video_progress:
             self.av_verified = True
             self.trace("playback", "av-progress", source=self.served_sid, switches=self.switches)
@@ -309,9 +314,14 @@ class StreamSession:
             return
         self.previous_source = self.served_sid
         self.previous_provider = self.served_provider
+        if not self.served_sid and self.reconnect_from:
+            prior, account = self.reconnect_from
+            self.reconnect_from = None
+            if sid != prior and prior in self.versions:
+                self.previous_source, self.previous_provider = prior, account
         self.av_verified = False
         self.resumed_at = 0
-        if self.served_sid or (self.kind == "hls" and self.switch_attempts):
+        if self.previous_source or (self.kind == "hls" and self.switch_attempts):
             self.switches += 1
             self.last_change = int(time.time())
             if self.switches == 5:
@@ -1374,6 +1384,7 @@ class TsFreezeDetector:
         self._last_feed = 0.0
         self._active = 0.0                   # temps de réception, sans les silences entre deux paquets
         self._active_at_audio = 0.0
+        self.audio = AudioContinuity()
 
     def _record_bytes(self, nbytes: int, now: float) -> float:
         if nbytes > 0:
@@ -1447,6 +1458,12 @@ class TsFreezeDetector:
         self._active += min(max(0.0, now - self._last_feed), 1.0)
         self._last_feed = now
         rate = self._record_bytes(len(chunk), now)
+        # Ce contrôle doit précéder le sous-échantillonnage vidéo. Sinon les paquets
+        # ignorés volontairement ressembleraient à des pertes sur le réseau.
+        track = next(iter(self.audio_pids)) if self._pmt_parsed and len(self.audio_pids) == 1 else None
+        if self.audio.feed(chunk, track) and self.video_pids and self.has_seen_pts:
+            self.reason = "audio-gaps"
+            return self.reason
 
         # Échantillonnage léger uniquement quand le flux vidéo vient de prouver qu'il progresse :
         # si aucun PTS frais n'a été vu depuis > 2 s, on scanne tout le bloc (évite de rater un PES après une grosse I-frame 4K/FHD).
@@ -2140,7 +2157,8 @@ class LiveChannelPump:
                     self.session.observe_media(freeze_det)
                 if freeze_reason:
                     self.session.reason = freeze_reason
-                    self.session.trace("upstream", freeze_reason, source=self.sid)
+                    self.session.trace("upstream", freeze_reason, source=self.sid,
+                                       gap_ms=freeze_det.audio.gap_ms if freeze_reason == "audio-gaps" else None)
                     LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                 self.sid, freeze_reason)
                     return "frozen"

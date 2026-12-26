@@ -17,6 +17,7 @@ window.lectureJournal = ({ h, btn, openDialog, request, toast, profile, name }) 
     attempt: 'Essai de source', received: 'Données reçues', 'av-progress': 'Audio et vidéo en progression',
     lag: 'Envoi au lecteur ralenti', stalled: 'Flux sans réponse', ended: 'Fin du flux reçu', failed: 'Échec de lecture',
     busy: 'Refus ou limitation', 'no-video': 'Image absente', 'no-audio': 'Son absent', 'audio-shift': 'Son décalé',
+    'audio-gaps': 'Coupures répétées de la piste audio',
     pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
     manual: 'Bascule demandée', full: 'Secours indisponible', internal: 'Erreur du serveur'
   };
@@ -27,7 +28,7 @@ window.lectureJournal = ({ h, btn, openDialog, request, toast, profile, name }) 
     const format = e.mode === 'hls' ? 'HLS' : e.mode === 'live' ? 'MPEG-TS' : '';
     const details = [layers[e.layer], format, e.session && 'Lecture ' + e.session,
       e.source && (e.previous ? e.previous + ' → ' + e.source : 'Source ' + e.source),
-      e.ms != null && e.ms + ' ms', e.gap_ms && Math.round(e.gap_ms / 1000) + ' s', hint].filter(Boolean);
+      e.ms != null && e.ms + ' ms', e.gap_ms && (e.gap_ms < 1000 ? e.gap_ms + ' ms' : Math.round(e.gap_ms / 1000) + ' s'), hint].filter(Boolean);
     return h('div', { class: 'log-row' }, h('time', { text: stamp(e.at) }),
       h('div', {}, h('strong', { text: (labels[e.kind] || e.kind) + (e.status ? ' · HTTP ' + e.status : '') }),
         h('div', { class: 'muted small', text: details.join(' · ') })));

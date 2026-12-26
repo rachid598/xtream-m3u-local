@@ -233,7 +233,7 @@ window.NouvellePersonnes = (ui) => {
       return h('section', { class: 'card bigtv' }, logo(name, s.logo, 'huge'), h('div', { class: 'grow' }, h('p', { class: 'onair small', text: `Sur ${s.on.name} depuis ${duration(s.seconds)}` }),
         h('h2', { text: name }), now ? h('p', { class: 'muted', text: `${now.title}, jusqu’à ${hhmm(now.stop)}` }) : null, now ? bar(now) : null,
         s.playback ? h('p', { class: 'small playback', text: ui.playbackText(s) }) : null,
-        h('div', { class: 'row' }, ['live', 'hls'].includes(s.kind) ? btn('L’image est figée', ui.streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
+        h('div', { class: 'row' }, ['live', 'hls'].includes(s.kind) ? btn('Changer de flux', ui.streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
           btn('Arrêter', ui.streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée')))));
     });
   }
