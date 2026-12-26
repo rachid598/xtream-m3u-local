@@ -1890,7 +1890,6 @@ class LiveChannelPump:
                 return False
             self.upstream, self._raccord = upstream, raccord
         self.session.attach(self.force_close)
-        self._clock.restart()
         if not same:
             old, self.sid = self.sid, sid
             self.hub._rename(self, old)
@@ -1904,7 +1903,7 @@ class LiveChannelPump:
     def _set_timeout(upstream, seconds: float) -> None:
         try:
             upstream.fp.raw._sock.settimeout(seconds)
-        except AttributeError:
+        except (AttributeError, OSError):      # déjà fermée par le départ de la TV : la lecture suivante le dira
             pass
 
     def _read_upstream(self) -> str:

@@ -90,6 +90,10 @@ def last_pcr(data: bytes) -> int | None:
     return None
 
 
+def first_pcr(data: bytes) -> int | None:
+    return next((value for off in range(0, len(data) - PACKET + 1, PACKET) if (value := pcr(data, off)) is not None), None)
+
+
 def is_key(data: bytes, off: int, stream_type: int) -> bool:
     """Ce paquet commence-t-il une image complète (décodable sans les précédentes) ?"""
     if not data[off + 1] & 0x40:
@@ -226,6 +230,8 @@ def fingerprint(data: bytes, pid: int, code: int) -> bytes | None:
                 return body[at + 4:at + 8]
             if (code == 0x1B and nal & 0x1F == 7) or (code == 0x24 and (nal >> 1) & 0x3F == 33):
                 end = body.find(b"\x00\x00\x01", at + 3)
+                if end < 0 and len(body) <= 700:
+                    break                                   # pas encore reçu en entier : ne pas juger sur un morceau
                 return body[at + 3:end if end > 0 else at + 60].rstrip(b"\x00")
             at += 3
     return None
@@ -256,10 +262,6 @@ class LiveClock:
     def known(self) -> bool:
         return self._media > 0
 
-    def restart(self) -> None:
-        """Nouvelle connexion : l'horloge change, la réserve de la TV reste."""
-        self._pcr = None
-
     def feed(self, aligned: bytes, now: float, waited: float) -> None:
         """``waited`` : temps passé à attendre ce bloc chez le fournisseur."""
         if waited > 1:
@@ -269,6 +271,8 @@ class LiveClock:
             return
         if not self._start:
             self._start = now
+        if self._pcr is None:                    # tout premier bloc : lui aussi contient de la vidéo à jouer
+            self._pcr = first_pcr(aligned)
         if self._pcr is not None:
             step = diff(value, self._pcr)
             if 0 < step < 30 * SECOND:
@@ -292,6 +296,7 @@ class Raccord:
     """Transforme les blocs alignés du nouveau flux pour qu'ils suivent ``tail``. Un exemplaire par reprise."""
 
     MAX_WAIT_BYTES = 24 * 1024 * 1024
+    FORMAT_BYTES = 2 * 1024 * 1024 // PACKET * PACKET
     KEEP_BYTES = 4 * 1024 * 1024 // PACKET * PACKET        # le son peut être rangé jusqu'à ~2 s à côté de l'image
 
     def __init__(self, tail: Tail, *, same_source: bool, offset: int = 0):
@@ -304,6 +309,7 @@ class Raccord:
         self._waiting: dict[int, list] = {}                 # sons pas encore repris : [dernier instant, paquets à passer]
         self._skip: int | None = None                       # même image retrouvée : paquets déjà envoyés à passer
         self._pos = 0
+        self._start: int | None = None                      # point de reprise trouvé, format pas encore vérifié
         self._first: int | None = None
         self._same = False
         self._jump = False
@@ -328,15 +334,19 @@ class Raccord:
         if self._pids.get(new.pcr_pid) != old.pcr_pid:
             raise Incompatible("horloge sur une autre piste")
 
-    def _check_format(self, data: bytes) -> None:
+    def _check_format(self, data: bytes) -> bool:
+        """``False`` s'il faut encore recevoir un peu de vidéo ou de son pour se prononcer."""
         for pid, code in self._new.of("video") + self._new.of("audio"):
             if pid not in self._pids:
                 continue
             before, after = self.tail.formats.get(self._pids[pid]), fingerprint(data, pid, code)
             if None in (before, after) and self.same_source:
                 continue
+            if after is None and before is not None and len(data) < self._start + self.FORMAT_BYTES:
+                return False
             if before is None or before != after:
                 raise Incompatible("image ou son dans un autre format")
+        return True
 
     def _find_start(self) -> int | None:
         """Position de l'image par laquelle reprendre, ou ``None`` s'il faut encore attendre."""
@@ -392,13 +402,17 @@ class Raccord:
                     raise Incompatible("tables introuvables")
                 return b""
             self._match()
-        start = self._find_start()
+        if self._start is None:
+            self._start = self._find_start()
+        start = self._start
         if start is None:
             if self._seen > self.MAX_WAIT_BYTES:
                 raise Incompatible("aucune image complète")
             return b""
-        held, self._held = bytes(self._held), bytearray()
-        self._check_format(held)
+        held = bytes(self._held)
+        if not self._check_format(held):
+            return b""
+        self._held = bytearray()
         self.joined = True
         self._waiting = {pid: [self.tail.last[self._pids[pid]], None] for pid, _ in self._new.of("audio")
                          if self._pids.get(pid) in self.tail.last}

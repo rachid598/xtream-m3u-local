@@ -45,8 +45,9 @@ def live(first: int, last: int, *, base: int = 90_000, size: bytes = b"\x64\x00\
             out += [_pat_pkt(), _pmt_pkt()]
         nal = b"\x00\x00\x01\x67" + size + b"\x00\x00\x01\x65" if n % KEY_EVERY == 0 else b"\x00\x00\x01\x41"
         head = b"\x00\x00\x01\xe0\x00\x00\x80\x80\x05" + _encode_pts(pts) + nal + n.to_bytes(4, "big")
-        out.append(_packet(VIDEO, counters, head, start=True, pcr=(pts - 9000) % (1 << 33)))
-        out += [_packet(VIDEO, counters, bytes([part]) * 184, start=False) for part in range(6)]
+        rest = head[176:] + b"".join(bytes([part]) * 184 for part in range(6))
+        out.append(_packet(VIDEO, counters, head[:176], start=True, pcr=(pts - 9000) % (1 << 33)))
+        out += [_packet(VIDEO, counters, rest[at:at + 184], start=False) for at in range(0, 6 * 184, 184)]
         sound = b"\x00\x00\x01\xc0\x00\x00\x80\x80\x05" + _encode_pts(pts) + b"\xff\xf1\x50\x80" + n.to_bytes(4, "big")
         out.append(_packet(AUDIO, counters, sound, start=True))
     return b"".join(out)
@@ -97,6 +98,20 @@ class RaccordTests(unittest.TestCase):
     def test_backup_with_another_clock(self):
         self.check(self.splice(live(0, 50), live(3, 60, base=7_000_000_000), same=False), 50 + 50)
 
+    def test_backup_is_judged_only_once_fully_received(self):
+        """Paquet par paquet : l'image arrive avant le son, ou coupée au milieu de sa description."""
+        big = b"\x64\x00\x1f\xac" + bytes(range(1, 180)) * 2          # description à cheval sur plusieurs paquets
+        for size in (b"\x64\x00\x1f\xac", big):
+            for block in (188, 188 * 2, 188 * 64):                     # le secours commence par une image complète
+                self.check(self.splice(live(0, 50, size=size), live(10, 60, base=7_000_000_000, size=size),
+                                       same=False, block=block), 100)
+        sent = live(0, 50, size=big)
+        raccord = Raccord(Tail(Tables.find(sent), sent), same_source=False)
+        other = live(10, 60, size=big[:-1] + b"\x07")
+        with self.assertRaises(Incompatible):
+            for at in range(0, len(other), 188):
+                self.assertEqual(raccord.feed(other[at:at + 188]), b"")
+
     def test_clock_wrap(self):
         base = (1 << 33) - 20 * FRAME
         self.check(self.splice(live(0, 15, base=base), live(5, 60, base=base), same=True), 60)
@@ -113,8 +128,9 @@ class PatienceTests(unittest.TestCase):
     def test_silence_is_judged_by_what_the_tv_can_still_play(self):
         clock = LiveClock()
         self.assertEqual(clock.patience(4, 0), 4)
-        clock.feed(live(0, 250), 100.0, 0.0)               # 10 s de vidéo d'un coup
-        clock.feed(live(250, 500), 100.1, 0.0)
+        clock.feed(live(0, 125), 100.0, 0.0)               # 10 s de vidéo en deux blocs, le premier compte aussi
+        self.assertAlmostEqual(clock.lead(100.0), 5, delta=0.1)
+        clock.feed(live(125, 250), 100.1, 0.0)
         self.assertAlmostEqual(clock.lead(100.1), 10, delta=0.3)
         self.assertGreater(clock.patience(4, 100.1), 8)
         self.assertEqual(clock.patience(4, 109.9), 4)       # réserve épuisée : une vraie panne est vue vite
@@ -171,7 +187,7 @@ class CutProvider(BaseHTTPRequestHandler):
                 age = time.monotonic() - begin
                 if sid in ("1", "6", "9") and age > 1.2:   # le fournisseur raccroche
                     return
-                if sid == "2" and int(age / 1.7) % 2:      # rien pendant 1,7 s sur 3,4, rattrapé d'un coup ensuite
+                if sid == "2" and int(age / 1.5) % 2:      # rien pendant 1,5 s sur 3, rattrapé d'un coup ensuite
                     time.sleep(0.02)
                     continue
                 due = first + int((age + 3) * 25)
