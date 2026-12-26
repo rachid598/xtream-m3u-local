@@ -1,6 +1,8 @@
 # Passation — Xtream M3U Local
 
-> **État au 29 novembre 2026 — version 3.36.4.** Document à transmettre tel quel à l'IA suivante avec le dépôt.
+> **Version publiée : 4.2.0 (26 décembre 2026).** Le plan validé de la prochaine version est dans [`PLAN_5.0.md`](PLAN_5.0.md). Entre la 3.36.4 décrite ci-dessous et la 4.2.0, les changements sont dans [`CHANGELOG.md`](CHANGELOG.md).
+
+> **Description détaillée arrêtée au 29 novembre 2026 — version 3.36.4.** Document à transmettre tel quel à l'IA suivante avec le dépôt.
 > Aucun mot de passe, token ni URL fournisseur réelle ne doit être copié ici ni commité sur GitHub.
 
 ### Nouveautés en 3.36.2 (Remplacement en place des groupes modèles)
