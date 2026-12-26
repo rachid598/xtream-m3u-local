@@ -679,12 +679,15 @@
     const p = s.playback, hls = s.kind === 'hls';
     const recovering = p.pending && (p.version || p.attempts);
     const changed = s.switches || s.resumes;
-    const waiting = !hls && s.idle >= 4;
+    const blocked = !hls && s.delivery_wait >= 4;
+    const waiting = !hls && (s.idle >= 4 || blocked || s.no_backup);
     const verified = !p.pending && p.av_verified && !hls && !waiting;
     const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
       : hls && p.segment_waiting ? 'Liste reçue · fragments vidéo en attente'
       : hls && p.segment_at ? 'Fragments HLS transmis · image et son à vérifier'
       : hls ? 'Liste HLS reçue · lecture non vérifiée'
+      : blocked ? 'Envoi au lecteur en attente depuis ' + s.delivery_wait + ' s · Vérifier la pause ou le réseau de la TV'
+      : s.no_backup ? 'Vidéo répétée · aucun autre secours autorisé disponible'
       : waiting ? 'Aucune donnée transmise depuis ' + s.idle + ' s'
       : verified ? (changed ? 'Direct repris · audio et vidéo reçus' : 'Audio et vidéo reçus')
       : changed ? 'Flux reçu · reprise à vérifier' : 'Flux reçu';
@@ -717,6 +720,7 @@
     const cause = { 'no-audio': 'Son absent', 'audio-shift': 'Son décalé', 'no-video': 'Image absente',
       'audio-gaps': 'Coupures audio répétées',
       'video-gaps': 'Coupures vidéo répétées',
+      'video-loop': 'Séquence vidéo en boucle', 'video-slate': 'Image fixe envoyée en accéléré',
       pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
       ended: 'Fin du flux reçu', failed: 'Erreur de lecture', stalled: 'Flux sans réponse',
       busy: 'Abonnement occupé', full: 'Plus de place', manual: 'Changement demandé à la main',

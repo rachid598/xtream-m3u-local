@@ -84,11 +84,11 @@ window.XtreamFoyer = (ui) => {
     const who = [...new Set(screens.map(owner).filter(Boolean))].join(', ');
     const names = screens.map((d) => d.name).join(', ') || s.device || 'Lecteur local';
     const backup = s.playback?.version > 1;
-    const waiting = s.playback?.pending || (s.kind === 'live' && s.idle >= 4) || s.playback?.segment_waiting;
-    const status = s.playback?.pending ? 'Connexion…' : waiting ? 'En attente' : backup ? 'Secours actif' : 'En direct';
+    const waiting = s.playback?.pending || (s.kind === 'live' && (s.idle >= 4 || s.delivery_wait >= 4)) || s.playback?.segment_waiting;
+    const status = s.playback?.pending ? 'Connexion…' : s.no_backup ? 'Secours épuisés' : waiting ? 'En attente' : backup ? 'Secours actif' : 'En direct';
     const format = s.kind === 'live' ? 'MPEG-TS' : s.kind === 'hls' ? 'HLS' : 'À la demande';
     return card(row(avatar(who || names, n), grow(bold(who || names), sub(who ? names : format)),
-      badge(status, waiting || backup ? 'alt' : 'good')),
+      badge(status, waiting || backup || s.no_backup ? 'alt' : 'good')),
     div('fx-program shade' + n % 3, logo(s.channel || s.label || '', s.logo, 'big'),
       grow(title(s.channel || s.label || s.item_id), h('span', { text: format + ' · ' + ui.duration(s.seconds) }))),
     s.playback ? playbackPanel(s) : sub(pretty(s.provider)),

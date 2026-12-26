@@ -98,6 +98,8 @@ class StreamSession:
         self.segment_at = 0
         self._media_lock = threading.Lock()
         self._progress_at = 0.0
+        self.delivery_since = 0.0
+        self.unusable_until = 0.0
         self.device_id = device_id      # identifiant de l'appareil (fiche « Appareils » : en cours de lecture)
         self.kind = kind
         self.item_id = item_id
@@ -302,7 +304,7 @@ class StreamSession:
         if detector.video.observation and not detector.reason:
             event, gap = detector.video.observation
             self.trace("upstream", event, source=self.served_sid, gap_ms=gap)
-        if detector.reason or detector.media_stale:
+        if detector.reason or detector.media_stale or (self.unusable_until and time.monotonic() < self.unusable_until):
             self.av_verified = False
             return
         if not self.av_verified and detector.audio_video_progress:
@@ -311,12 +313,28 @@ class StreamSession:
             if self.resumes or self.switches:
                 self.resumed_at = int(time.time())
 
+    def no_usable_backup(self, sid, reason, health):
+        """Ne pas provoquer de reconnexions en boucle si toutes les autres versions sont écartées."""
+        if reason not in ("video-loop", "video-slate") or not health:
+            return False
+        if any(other != sid and not health.quarantined_seconds(other) for other in self.versions):
+            return False
+        now = time.monotonic()
+        if self.unusable_until <= now:
+            self.trace("playback", "no-backup", source=sid)
+            if not health.quarantined_seconds(sid):
+                health.record_failure(sid, immediate=True)
+        self.unusable_until = now + 20
+        self.av_verified = False
+        return True
+
     def confirm_source(self, sid: str) -> None:
         """Premières données de cette version. Une ouverture seule ne compte pas."""
         self.pending_sid = self.pending_provider = ""
         if self.served_sid == sid:
             return
         self.previous_source = self.served_sid
+        self.unusable_until = 0.0
         self.previous_provider = self.served_provider
         if not self.served_sid and self.reconnect_from:
             prior, account = self.reconnect_from
@@ -364,6 +382,7 @@ class StreamSession:
                              "reason": self.reason, "reconnect": self.reconnect_needed}}
 
     def as_dict(self) -> dict:
+        waiting = self.delivery_since
         with self._vlock:
             viewers = list(self._viewers.values())
         viewer_count = max(1, len(viewers))
@@ -385,6 +404,8 @@ class StreamSession:
             "active_sid": self.active_sid, "has_backups": bool(self.has_backups),
             **self.playback(),
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
+            "delivery_wait": max(0, int(time.monotonic() - waiting)) if waiting else 0,
+            "no_backup": self.unusable_until > time.monotonic(),
             "idle": int(time.monotonic() - self.last_activity) if self.virtual or self.kind == "live" else 0,
         }
 
@@ -1513,7 +1534,7 @@ class TsFreezeDetector:
             self.reason = "audio-gaps"
             return self.reason
         video = next(iter(self.video_pids)) if self._pmt_parsed and len(self.video_pids) == 1 else None
-        reason = self.video.feed(chunk, video, track)
+        reason = self.video.feed(chunk, video, track, now)
         if reason and self.has_seen_pts:
             self.reason = reason
             return reason
@@ -1921,7 +1942,7 @@ class LiveChannelPump:
             self._accepting = False
             self._idle_since = 0.0
             self._cancel_grace_timer_locked()
-            queues = [v["q"] for v in self._viewers.values()]
+            viewers = list(self._viewers.values())
             release_now = (not self._started) and self._owns_session and not self._released
             if release_now:
                 self._released = True
@@ -1929,8 +1950,12 @@ class LiveChannelPump:
         if self._recovering:
             self.session._close_upstream()    # réouverture en cours : l'abandonner aussitôt
         _shutdown_upstream(self.upstream)
-        for q in queues:
-            q.end()
+        for viewer in viewers:
+            viewer["q"].end()
+            # La fin de file ne débloque pas un sendall déjà en cours. Quand
+            # l'utilisateur réclame une autre source, libérer aussi cette écriture.
+            if len(viewers) == 1 and self.session.cancelled.is_set() and self.session.reason == "manual":
+                _abort_viewer(viewer)
         if release_now:
             self.streams.release(self.session)
 
@@ -2006,13 +2031,19 @@ class LiveChannelPump:
         waited = False
         with self._lock:
             viewers = list(self._viewers.values())
-        while len(viewers) == 1 and viewers[0]["q"].qsize() >= self.VIEWER_BUFFER_BYTES:
-            if self.session.cancelled.is_set() or not self._accepting or viewers[0]["stop"].is_set():
-                return True, True        # la boucle de lecture voit la fin elle-même
-            waited = True
-            time.sleep(0.02)
-            with self._lock:
-                viewers = list(self._viewers.values())
+        try:
+            while len(viewers) == 1 and viewers[0]["q"].qsize() >= self.VIEWER_BUFFER_BYTES:
+                if self.session.cancelled.is_set() or not self._accepting or viewers[0]["stop"].is_set():
+                    return False, True
+                if not waited:
+                    self.session.delivery_since = time.monotonic()
+                    waited = True
+                time.sleep(0.02)
+                with self._lock:
+                    viewers = list(self._viewers.values())
+        finally:
+            if waited:
+                self.session.delivery_since = 0.0
         with self._lock:
             if aligned:
                 self._push_ring_locked(aligned)   # avec l'envoi : un écran qui rejoint ne reçoit pas le bloc deux fois
@@ -2189,6 +2220,10 @@ class LiveChannelPump:
                 in_grace = (not self._viewers and self._idle_since > 0
                             and (time.monotonic() - self._idle_since) < self._grace)
             served, waited = self._deliver(chunk, aligned)
+            if waited:
+                self.session.trace("downstream", "lag", source=self.sid, send_ms=int((time.monotonic() - arrived) * 1000))
+            if self.session.cancelled.is_set():
+                return "cancelled"
             if not served and not in_grace:
                 return "client"
             if served and (self.session.served_sid != self.sid or self.session.pending_sid):
@@ -2198,7 +2233,6 @@ class LiveChannelPump:
                 self.session.trace("upstream", "received", source=self.sid, bytes=self.session.bytes + len(chunk),
                                    ms=int((arrived - asked) * 1000), send_ms=int((time.monotonic() - arrived) * 1000))
             if waited:
-                self.session.trace("downstream", "lag", source=self.sid, send_ms=int((time.monotonic() - arrived) * 1000))
                 # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
                 freeze_det = new_freeze_detector()
                 window, window_start = 0, time.monotonic()
@@ -2213,6 +2247,9 @@ class LiveChannelPump:
                     self.session.reason = freeze_reason
                     self.session.trace("upstream", freeze_reason, source=self.sid,
                                        gap_ms=freeze_det.gap_ms)
+                    if self.session.no_usable_backup(self.sid, freeze_reason, self.streams.health):
+                        freeze_det = new_freeze_detector()
+                        continue
                     LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                 self.sid, freeze_reason)
                     return "frozen"
@@ -2255,12 +2292,15 @@ class LiveChannelPump:
                 if chunk is None:
                     break
                 try:
-                    wfile.write(chunk)
+                    write_live(wfile, chunk, self.session, entry)
                     if not self.session.open_ms and self.session.asked_at:
                         self.session.open_ms = max(1, int((time.monotonic() - self.session.asked_at) * 1000))
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
-                    self.session.trace("downstream", "client-closed", source=self.sid)
-                    outcome = "client"
+                    if self.session.cancelled.is_set():
+                        outcome = "cancelled"
+                    else:
+                        self.session.trace("downstream", "client-closed", source=self.sid)
+                        outcome = "client"
                     break
             if not outcome:
                 if self.session.cancelled.is_set():
@@ -2272,6 +2312,40 @@ class LiveChannelPump:
         finally:
             transferred = self.unsubscribe(entry)
         return outcome, transferred
+
+
+def write_live(wfile, chunk, session, entry=None):
+    """Un lecteur qui ne vide plus sa socket ne doit pas bloquer un changement manuel.
+
+    sendall ne permet pas de reprendre au bon octet après un timeout. Utiliser send
+    sur la socket HTTP non tamponnée et conserver le délai total du serveur.
+    """
+    sock = getattr(wfile, "_sock", None)
+    if type(sock) is not socket.socket:
+        return wfile.write(chunk)
+    timeout = sock.gettimeout()
+    if not timeout or timeout <= 1:
+        return wfile.write(chunk)
+    deadline = time.monotonic() + timeout
+    remaining = memoryview(chunk)
+    sock.settimeout(1)
+    try:
+        while remaining:
+            if session.cancelled.is_set() or (entry and entry["stop"].is_set()):
+                raise ConnectionAbortedError()
+            try:
+                n = sock.send(remaining)
+            except socket.timeout:
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            if not n:
+                raise ConnectionAbortedError()
+            remaining = remaining[n:]
+            if remaining and time.monotonic() >= deadline:
+                raise socket.timeout()
+    finally:
+        sock.settimeout(timeout)
 
 
 def _abort_viewer(entry: dict) -> None:

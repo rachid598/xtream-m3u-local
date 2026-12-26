@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.2] — 2026-12-26
+
+- En MPEG-TS, le serveur repère les courtes séquences vidéo qui se répètent malgré des dates en progression. Il utilise un historique limité d’empreintes de paquets vidéo en mémoire. Un plan fixe en temps réel ne suffit pas à déclencher la détection d’une page d’attente accélérée.
+- Quand toutes les autres versions autorisées sont écartées, l’accueil indique « Secours épuisés ». Le serveur évite de relancer indéfiniment la même boucle et conserve les droits de la playlist.
+- L’accueil distingue une attente vers le lecteur d’une absence de données en entrée. La commande « Changer de flux » peut interrompre une écriture bloquée vers la TV. Le lecteur doit encore se reconnecter.
+- L’arrivée du son et de la vidéo en blocs séparés ne produit plus une succession de confirmations de reprise.
+
 ## [5.0.1] — 2026-12-26
 
 - En direct MPEG-TS, trois ruptures vidéo distinctes en douze secondes (pertes de paquets ou sauts d’horloge d’au moins 600 ms) peuvent déclencher un secours. Une anomalie isolée ne suffit pas. Le serveur ne voit pas les gels produits uniquement par le décodeur de la TV.

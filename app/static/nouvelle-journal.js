@@ -20,6 +20,8 @@ window.lectureJournal = ({ h, btn, openDialog, request, toast, profile, name }) 
     'audio-gaps': 'Coupures répétées de la piste audio',
     'video-gaps': 'Ruptures répétées de la piste vidéo',
     'video-gap': 'Saut d’horloge vidéo', 'video-loss': 'Paquets vidéo manquants',
+    'video-loop': 'Séquence vidéo en boucle', 'video-slate': 'Image fixe envoyée en accéléré',
+    'no-backup': 'Toutes les autres versions autorisées sont écartées',
     pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
     manual: 'Bascule demandée', full: 'Secours indisponible', internal: 'Erreur du serveur'
   };

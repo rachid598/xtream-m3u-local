@@ -40,7 +40,7 @@ from .providers import UnknownProvider
 from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
                   parse_hls_progress, rewrite_manifest, segment_ext)
 from .streams import (EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector,
-                      _shutdown_upstream, _ts_align)
+                      _shutdown_upstream, _ts_align, write_live)
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
 from .epg import (DEFAULT_EPG_GUIDES, EPG_MODES, GENERIC_EPG_CHANNELS, EpgCache, EpgUnavailable,
                   normalize_listings, xml_channel_id)
@@ -2201,7 +2201,7 @@ class Handler(BaseHTTPRequestHandler):
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
                     # Une demande de changement ferme aussi la socket. Ne jamais traiter
                     # cette annulation comme un succès du flux que la TV vient de signaler.
-                    if (outcome == "client" and not session.cancelled.is_set()
+                    if (outcome == "client" and not session.cancelled.is_set() and session.unusable_until <= time.monotonic()
                             and health is not None and time.monotonic() - started >= 60):
                         health.record_success(ids[index])
                     break
@@ -2319,7 +2319,14 @@ class Handler(BaseHTTPRequestHandler):
             return outcome
 
         with upstream:
-            session.attach(lambda u=upstream: _shutdown_upstream(u))
+            def cancel_direct():
+                if session.cancelled.is_set() and session.reason == "manual" and session.delivery_since:
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except (AttributeError, OSError):
+                        pass
+                _shutdown_upstream(upstream)
+            session.attach(cancel_direct)
             try:
                 upstream.fp.raw._sock.settimeout(stall)
             except AttributeError:
@@ -2360,12 +2367,19 @@ class Handler(BaseHTTPRequestHandler):
                         chunk = aligned
                     need_align = False
                 arrived = time.monotonic()
+                session.delivery_since = arrived
                 try:
-                    self.wfile.write(chunk)
+                    write_live(self.wfile, chunk, session)
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
-                    if not session.cancelled.is_set():
-                        session.trace("downstream", "client-closed", source=sid)
+                    blocked_ms = int((time.monotonic() - arrived) * 1000)
+                    if blocked_ms >= 1000:
+                        session.trace("downstream", "lag", source=sid, send_ms=blocked_ms)
+                    if session.cancelled.is_set():
+                        return "cancelled"
+                    session.trace("downstream", "client-closed", source=sid)
                     return "client"
+                finally:
+                    session.delivery_since = 0.0
                 if session.cancelled.is_set():
                     return "cancelled"
                 session.touch(len(chunk))
@@ -2391,6 +2405,9 @@ class Handler(BaseHTTPRequestHandler):
                         session.reason = freeze_reason
                         session.trace("upstream", freeze_reason, source=sid,
                                       gap_ms=freeze_det.gap_ms)
+                        if session.no_usable_backup(sid, freeze_reason, health):
+                            freeze_det = TsFreezeDetector(freeze_seconds=freeze_sec, low_bitrate_seconds=freeze_sec + 2)
+                            continue
                         LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                     sid, freeze_reason)
                         return "frozen"

@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 from app import server
-from app.streams import StreamManager, TsFreezeDetector, VersionHealth
+from app.raccord import payload
+from app.streams import LiveHub, StreamManager, TsFreezeDetector, VersionHealth
+from app.video import VideoRepetition
 from .helpers import StackTestCase
 from .test_v420 import CutProvider, live, VIDEO, AUDIO
 
@@ -39,7 +41,83 @@ def signal(holes=(), losses=(), shift=(), base=90000, frames=320):
     return bytes(result)
 
 
+def looped(period, frames=360):
+    """Dates et compteurs croissants mais répétition des données encodées."""
+    data = bytearray(live(0, frames))
+    n = 0
+    for i in range(0, len(data), 188):
+        if (data[i + 1] & 31) << 8 | data[i + 2] == VIDEO and data[i + 1] & 64:
+            pos = payload(data, i) + 14
+            data[pos:i + 188] = bytes([n % period]) * (i + 188 - pos)
+            n += 1
+    return bytes(data)
+
+
 class ContinuityTests(unittest.TestCase):
+    def test_video_repetition_with_moving_timestamps(self):
+        data = looped(50)
+        for size in (1019, 65536, 188 * 91):
+            self.assertEqual(self.detect(data, size).reason, "video-loop")
+        for data in (looped(50, 100), looped(1), looped(5), live(0, 360)):
+            self.assertFalse(self.detect(data).reason)
+
+    def test_tiny_frames_at_normal_speed_do_not_indicate_a_slate(self):
+        for rate, expected in ((25, ""), (2000, "video-slate")):
+            video = VideoRepetition()
+            for n in range(2600):
+                video.size = 8300 if n % 25 == 0 else 23
+                reason = video.complete(90000 + n * 3600, 10 + n / rate)
+                if reason:
+                    break
+            self.assertEqual(reason, expected)
+
+    def test_loop_exhaustion_never_expands_a_playlist(self):
+        manager = StreamManager(lambda _: 3)
+        session = manager.acquire(kind="live", item_id="1", client="tv")
+        session.set_versions(["1", "3"])
+        session.confirm_source("1")
+        self.assertFalse(session.no_usable_backup("1", "video-loop", manager.health))
+        manager.health.quarantine("3", seconds=7200, manual=True)
+        self.assertTrue(session.no_usable_backup("1", "video-loop", manager.health))
+        self.assertTrue(session.as_dict()["no_backup"])
+        self.assertFalse(session.av_verified)
+        self.assertEqual(session.versions, ["1", "3"])
+        self.assertTrue(manager.health.is_manual("3"))
+        with patch("app.streams.time.monotonic", return_value=time.monotonic() + 21):
+            self.assertFalse(session.as_dict()["no_backup"])
+
+    def test_manual_switch_interrupts_a_blocked_player_only_on_request(self):
+        manager = StreamManager(lambda _: 3)
+        session = manager.acquire(kind="live", item_id="1", client="tv")
+        session.set_versions(["1", "2"])
+        session.confirm_source("1")
+        hub = LiveHub(manager)
+        pump, viewer = hub.register("1", None, session, client="tv")
+        self.addCleanup(pump.force_close)
+        writer = Mock()
+        viewer["wfile"] = writer
+        viewer["q"].put(b"X" * pump.VIEWER_BUFFER_BYTES)
+        waiting = threading.Event()
+        def wait(_):
+            waiting.set()
+            threading.Event().wait(.01)
+        with patch("app.streams.time.sleep", side_effect=wait):
+            delivery = threading.Thread(target=pump._deliver, args=(b"abcd", b""), daemon=True)
+            delivery.start()
+            self.assertTrue(waiting.wait(2))
+            try:
+                writer._sock.shutdown.assert_not_called()
+                self.assertFalse(manager.health.quarantined_seconds("1"))
+                with patch("app.streams.time.monotonic", return_value=time.monotonic() + 8):
+                    self.assertGreaterEqual(session.as_dict()["delivery_wait"], 8)
+                self.assertTrue(manager.force_switch(session.id))
+                writer._sock.shutdown.assert_called_once()
+            finally:
+                session.cancel()
+                delivery.join(2)
+        self.assertFalse(delivery.is_alive())
+        self.assertEqual(session.as_dict()["delivery_wait"], 0)
+
     def test_video_then_sound_in_the_same_burst_does_not_repeat_recovery(self):
         manager = StreamManager(lambda _: 3)
         session = manager.acquire(kind="live", item_id="1", client="tv")
@@ -145,10 +223,11 @@ class ContinuityTests(unittest.TestCase):
 
 class TestSource(CutProvider):
     def do_GET(self):
-        if not self.path.endswith("/77.ts"):
+        if not self.path.endswith(("/77.ts", "/78.ts")):
             return super().do_GET()
-        type(self).opened.append("77")
-        data = signal(holes=(90, 165, 240))
+        sid = self.path.rsplit("/", 1)[-1].split(".")[0]
+        type(self).opened.append(sid)
+        data = signal(holes=(90, 165, 240)) if sid == "77" else looped(50)
         self.send_response(200)
         self.send_header("Content-Type", "video/mp2t")
         self.end_headers()
@@ -193,6 +272,13 @@ class SwitchingTests(StackTestCase):
             self.assertTrue(reader.read())
         self.assertGreater(self.stack.streams.health.quarantined_seconds('77'), 0)
         self.check_reconnect(req, "77", "video-gaps")
+
+    def test_loop_with_advancing_dates_promotes_the_authorized_backup(self):
+        req = Request(self.stack.proxy_base + '/stream/78.ts?alt=4', headers={'Range': 'bytes=188-'})
+        with urlopen(req, timeout=6) as reader:
+            self.assertTrue(reader.read())
+        self.assertGreater(self.stack.streams.health.quarantined_seconds('78'), 0)
+        self.check_reconnect(req, "78", "video-loop")
 
     def test_shared_stream_switches_without_client_reconnect(self):
         stack = self.make_stack(**self.overrides, share_streams=True)
