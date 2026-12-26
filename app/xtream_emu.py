@@ -394,7 +394,8 @@ class XtreamEmulator:
                 "active_cons": str(active),
                 "created_at": str(device.get("created_at") or ""),
                 "max_connections": str(reported_cap),
-                "allowed_output_formats": ["m3u8", "ts"],
+                # L'application de lecture reste libre de demander explicitement .m3u8 ou .ts.
+                "allowed_output_formats": ["ts", "m3u8"] if device.get("preferred_format") == "ts" else ["m3u8", "ts"],
             },
             "server_info": {
                 # Derrière un reverse proxy HTTPS (PUBLIC_BASE_URL=https://…), les lecteurs doivent construire

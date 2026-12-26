@@ -250,6 +250,10 @@ def parse_hls_progress(manifest_text: str) -> tuple[str, float] | None:
             last_uri = line
     if not seq and not last_uri:
         return None
+    # Un jeton de signature peut changer à chaque rechargement du même fragment.
+    # Sans numéro de séquence, la requête peut être le seul identifiant utile.
+    if seq.isdecimal():
+        last_uri = last_uri.partition("?")[0].partition("#")[0]
     return f"{seq}|{last_uri}", target
 
 
@@ -277,6 +281,8 @@ class HlsFreezeTracker:
         if parsed is None or not source_sid:
             return False
         token, target = parsed
+        if hasattr(session, "manifest_progress"):
+            session.manifest_progress(source_sid, target, now=now)
         threshold = min(self.max_freeze_seconds, max(self.min_freeze_seconds, target * 3.5))
         now = time.monotonic() if now is None else now
         key = str(source_sid)
@@ -349,31 +355,31 @@ class HlsRegistry:
                  freeze: HlsFreezeTracker | None = None):
         self.ttl = ttl
         self.max_entries = max_entries
-        self._entries: OrderedDict[str, tuple[str, str, object, float]] = OrderedDict()
-        self._by_key: dict[tuple[str, str, int], str] = {}
+        self._entries: OrderedDict[str, tuple[str, str, object, float, str]] = OrderedDict()
+        self._by_key: dict[tuple[str, str, int, str], str] = {}
         self._lock = threading.Lock()
         self.pool = pool if pool is not None else UpstreamPool()
         self.cache = cache if cache is not None else HlsSegmentCache()
         self.freeze = freeze if freeze is not None else HlsFreezeTracker()
 
-    def register(self, url: str, kind: str, session) -> str:
-        key = (url, kind, id(session))
+    def register(self, url: str, kind: str, session, source: str = "") -> str:
+        key = (url, kind, id(session), source)
         now = time.monotonic()
         with self._lock:
             handle = self._by_key.get(key)
             if handle and handle in self._entries:
-                self._entries[handle] = (url, kind, session, now)
+                self._entries[handle] = (url, kind, session, now, source)
                 self._entries.move_to_end(handle)
                 return handle
             handle = secrets.token_urlsafe(12)
-            self._entries[handle] = (url, kind, session, now)
+            self._entries[handle] = (url, kind, session, now, source)
             self._by_key[key] = handle
             while len(self._entries) > self.max_entries:
-                old, (old_url, old_kind, old_session, _) = self._entries.popitem(last=False)
-                self._by_key.pop((old_url, old_kind, id(old_session)), None)
+                old, (old_url, old_kind, old_session, _, old_source) = self._entries.popitem(last=False)
+                self._by_key.pop((old_url, old_kind, id(old_session), old_source), None)
             return handle
 
-    def resolve(self, handle: str, kind: str):
+    def resolve(self, handle: str, kind: str, *, with_source: bool = False):
         """``(url, session)`` ou ``None`` si le code est inconnu ou expiré."""
         if not HANDLE_RE.fullmatch(handle):
             return None
@@ -382,14 +388,14 @@ class HlsRegistry:
             entry = self._entries.get(handle)
             if entry is None or entry[1] != kind:
                 return None
-            url, _, session, used = entry
+            url, _, session, used, source = entry
             if now - used > self.ttl:
                 del self._entries[handle]
-                self._by_key.pop((url, kind, id(session)), None)
+                self._by_key.pop((url, kind, id(session), source), None)
                 return None
-            self._entries[handle] = (url, kind, session, now)
+            self._entries[handle] = (url, kind, session, now, source)
             self._entries.move_to_end(handle)
-            return url, session
+            return (url, session, source) if with_source else (url, session)
 
     def __len__(self) -> int:
         return len(self._entries)

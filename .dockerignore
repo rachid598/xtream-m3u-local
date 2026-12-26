@@ -13,3 +13,6 @@ unraid-template.xml
 **/__pycache__
 *.zip
 node_modules
+
+lecture.sqlite3*
+lecture-abonnement-*.json

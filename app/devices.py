@@ -378,6 +378,13 @@ class DeviceStore:
                 device["schedule_end"] = self._check_time(payload["schedule_end"])
             if "quality_profile" in payload:
                 device["quality_profile"] = self._check_quality_profile(payload["quality_profile"])
+            if "preferred_format" in payload:
+                if payload["preferred_format"] not in ("", "ts"):
+                    raise InvalidDevice("Format de direct inconnu")
+                if payload["preferred_format"]:
+                    device["preferred_format"] = "ts"
+                else:
+                    device.pop("preferred_format", None)
             if "max_connections" in payload:
                 device["max_connections"] = self._check_max_connections(payload["max_connections"])
             if payload.get("regenerate"):
@@ -459,6 +466,7 @@ class DeviceStore:
                             "schedule_start": s_start if TIME_RE.fullmatch(s_start) else "",
                             "schedule_end": s_end if TIME_RE.fullmatch(s_end) else "",
                             "quality_profile": q_prof if q_prof in QUALITY_PROFILES else "",
+                            **({"preferred_format": "ts"} if raw.get("preferred_format") == "ts" else {}),
                             "max_connections": max_cons,
                             "created_at": created})
         return {"require_token": bool(data.get("require_token")), "devices": devices}

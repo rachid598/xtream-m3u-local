@@ -90,6 +90,12 @@ class StreamSession:
     def __init__(self, *, kind: str, item_id: str, client: str, provider: str, label: str, virtual: bool,
                  device: str = "", priority: str = "normal", device_id: str = "", consumer_profile: str = ""):
         self.id = next(self._ids)
+        self.journal = None
+        self.last_segment = 0.0
+        self.segment_waiting = False
+        self.segment_at = 0
+        self._media_lock = threading.Lock()
+        self._progress_at = 0.0
         self.device_id = device_id      # identifiant de l'appareil (fiche « Appareils » : en cours de lecture)
         self.kind = kind
         self.item_id = item_id
@@ -250,6 +256,33 @@ class StreamSession:
             span = max(1.0, min(10.0, now - max(self._started_mono, cutoff)))
             return int(total / span)
 
+    def trace(self, layer, kind, *, provider=None, source=None, **fields):
+        if self.journal is not None:
+            self.journal.event(provider or self.provider, layer, kind, mode=self.kind, session=self.id,
+                               source=source or self.active_sid, **fields)
+
+    def manifest_progress(self, sid, target, *, now=None):
+        """Le lecteur recharge la liste sans demander de vidéo. Une pause seule ne justifie pas une bascule."""
+        now = time.monotonic() if now is None else now
+        with self._media_lock:
+            if sid != self.served_sid or not self.last_segment:
+                return
+            gap = now - self.last_segment
+            if gap >= max(25, target * 3.5) and not self.segment_waiting:
+                self.segment_waiting = True
+                self.trace("playback", "segment-gap", source=sid, gap_ms=int(gap * 1000))
+
+    def segment_sent(self, sid, *, now=None):
+        now = time.monotonic() if now is None else now
+        with self._media_lock:
+            if sid != self.served_sid:
+                return
+            if self.segment_waiting:
+                self.trace("playback", "segment-return", source=sid, gap_ms=int((now - self.last_segment) * 1000))
+            self.last_segment = now
+            self.segment_at = int(time.time())
+            self.segment_waiting = False
+
     def set_versions(self, ids: list[str], names: dict[str, str] | None = None) -> None:
         self.versions = list(dict.fromkeys(ids))
         self.has_backups = len(self.versions) > 1
@@ -258,12 +291,14 @@ class StreamSession:
 
     def trying(self, sid: str, provider: str) -> None:
         """Conserver la dernière source reçue pendant l'ouverture d'un secours."""
+        self.trace("playback", "attempt", source=sid, provider=provider, previous=self.served_sid)
         self.pending_sid, self.pending_provider = sid, provider
         self.av_verified = False
 
     def observe_media(self, detector) -> None:
         if not self.av_verified and detector.audio_video_progress:
             self.av_verified = True
+            self.trace("playback", "av-progress", source=self.served_sid, switches=self.switches)
             if self.resumes or self.switches:
                 self.resumed_at = int(time.time())
 
@@ -284,8 +319,15 @@ class StreamSession:
                 alerts.notify("unstable", f"unstable:{self.item_id}",
                               f"⚠️ Chaîne instable : « {self.channel} » a changé 5 fois de source "
                               f"(abonnement {self.provider}).", cooldown=6 * 3600)
-        self.served_sid = sid
-        self.served_provider = self.provider
+        with self._media_lock:
+            self.served_sid = sid
+            self.served_provider = self.provider
+            self.last_segment = 0.0
+            self.segment_at = 0
+            self.segment_waiting = False
+        self.trace("playback", "switch" if self.switches else "received", source=sid,
+                   previous=self.previous_source, switches=self.switches,
+                   version=self.versions.index(sid) + 1 if sid in self.versions else 0)
 
     def playback(self) -> dict:
         """Aucune adresse ni code de lecture. Les anciens historiques ne possèdent pas ce champ."""
@@ -302,6 +344,7 @@ class StreamSession:
                              "previous_provider": self.previous_provider,
                              "pending": bool(self.pending_sid), "target": name(self.pending_sid),
                              "target_provider": self.pending_provider,
+                             "segment_at": self.segment_at, "segment_waiting": self.segment_waiting,
                              "av_verified": self.av_verified, "resumed_at": self.resumed_at,
                              "attempts": self.switch_attempts, "changed_at": self.last_change,
                              "reason": self.reason, "reconnect": self.reconnect_needed}}
@@ -629,6 +672,8 @@ class StreamManager:
                  health_path: str | None = None,
                  reservation_for: Callable[[str], tuple[str, int] | None] | None = None,
                  seats_for: Callable[[str], list[dict]] | None = None):
+        self.journal = None
+        self.monitor = None
         self._limit_for = limit_for
         self._seats_for = seats_for
         self._reservation_for = reservation_for
@@ -652,6 +697,8 @@ class StreamManager:
     def _record(self, session: StreamSession) -> None:
         if session.kind == "segment":
             return
+        session.trace("server", "stop", bytes=session.bytes, seconds=int(time.time() - session.started),
+                      switches=session.switches, retries=session.refused, open_ms=session.open_ms)
         entry = {"started_at": int(session.started), "seconds": int(time.time() - session.started),
                  "kind": session.kind, "item_id": session.item_id, "label": session.channel or session.label,
                  "device": session.device, "device_id": str(session.device_id or ""), "client": session.client, "switches": session.switches,
@@ -713,6 +760,7 @@ class StreamManager:
             if s.virtual and now - s.last_activity > HLS_IDLE_SECONDS:
                 s.closed.set()
                 del self._sessions[sid]
+                s.trace("server", "expired", age=int(now - s.last_activity))
                 threading.Thread(target=self._record, args=(s,), daemon=True).start()
         for key, until in list(self._cooldown.items()):
             if until < now:
@@ -976,9 +1024,13 @@ class StreamManager:
                                     label=label, virtual=virtual, device=device, priority=priority,
                                     device_id=device_id, consumer_profile=caller)
             session.playback_scope = playback_scope
+            session.journal = self.journal
+            session.trace("server", "start")
             self._sessions[session.id] = session
         # Laisser le temps aux connexions coupées de se fermer avant d'en ouvrir une nouvelle.
         for victim in evicted:
+            victim.trace("server", "replaced", target=session.item_id, bytes=victim.bytes,
+                         seconds=int(time.monotonic() - victim._started_mono))
             victim.closed.wait(1.5)
             self.note_freed(victim.provider if victim.virtual else victim.slot_provider)
         return session
@@ -1082,6 +1134,7 @@ class StreamManager:
             self._cooldown.pop(session.key, None)
         bad_sid = str(session.active_sid or session.item_id)
         session.reason = "manual"
+        session.trace("server", "manual")
         dur = self.health.quarantine(bad_sid, seconds=duration, manual=True)
         LOG.info("Bascule manuelle demandée : source %s mise en quarantaine (%d min) pour « %s »",
                  bad_sid, dur // 60, session.channel or session.label or session.item_id)
@@ -1897,6 +1950,7 @@ class LiveChannelPump:
                 try:
                     viewer["q"].put_nowait(chunk)
                 except queue.Full:
+                    self.session.trace("downstream", "lag", source=self.sid)
                     LOG.info("Écran trop en retard sur le flux partagé %s : déconnecté", self.sid)
                     viewer["stop"].set()
                     threading.Thread(target=_abort_viewer, args=(viewer,), daemon=True).start()
@@ -1909,9 +1963,11 @@ class LiveChannelPump:
                 outcome = self._read_upstream()
                 if outcome in ("stalled", "ended", "failed", "slow") and self.accepting:
                     self.session.reason = outcome
+                    self.session.trace("upstream", outcome, source=self.sid, bytes=self.session.bytes)
                 if not self._resume(outcome):
                     break
         except Exception:
+            self.session.trace("server", "internal", source=self.sid)
             LOG.exception("Flux %s interrompu", self.sid)
             outcome = "failed"
         finally:
@@ -2066,7 +2122,12 @@ class LiveChannelPump:
                 return "client"
             if served and (self.session.served_sid != self.sid or self.session.pending_sid):
                 self.session.confirm_source(self.sid)
+            if self.session.journal and arrived - self.session._progress_at >= 10:
+                self.session._progress_at = arrived
+                self.session.trace("upstream", "received", source=self.sid, bytes=self.session.bytes + len(chunk),
+                                   ms=int((arrived - asked) * 1000), send_ms=int((time.monotonic() - arrived) * 1000))
             if waited:
+                self.session.trace("downstream", "lag", source=self.sid, send_ms=int((time.monotonic() - arrived) * 1000))
                 # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
                 freeze_det = new_freeze_detector()
                 window, window_start = 0, time.monotonic()
@@ -2079,6 +2140,7 @@ class LiveChannelPump:
                     self.session.observe_media(freeze_det)
                 if freeze_reason:
                     self.session.reason = freeze_reason
+                    self.session.trace("upstream", freeze_reason, source=self.sid)
                     LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                 self.sid, freeze_reason)
                     return "frozen"
@@ -2125,6 +2187,7 @@ class LiveChannelPump:
                     if not self.session.open_ms and self.session.asked_at:
                         self.session.open_ms = max(1, int((time.monotonic() - self.session.asked_at) * 1000))
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                    self.session.trace("downstream", "client-closed", source=self.sid)
                     outcome = "client"
                     break
             if not outcome:

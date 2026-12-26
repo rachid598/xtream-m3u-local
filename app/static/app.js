@@ -3314,6 +3314,7 @@
   function renderStreams(data) {
     const n = data.streams.length;
     state.localStreams = n;
+    state.occupancy = data.occupancy || {};
     renderAccountPill();
     $('streams-pill').hidden = !n;
     const totalViewers = data.streams.reduce((acc, s) => acc + Math.max(1, Number(s.viewers) || 1), 0);
@@ -4548,8 +4549,6 @@
     } catch (_) { /* facultatif */ }
   }
 
-  /** Badge de l'abonnement. Connexions : le compteur du fournisseur n'est lu qu'à l'ouverture de la page
-   *  (et il est souvent en retard) ; on prend le plus grand avec les lectures relayées par ce serveur. */
   function renderAccountPill() {
     const a = hasMultipleSources()
       ? (((state.accounts.find((x) => String(x.index) === state.profile) || {}).account) ?? state.account)
@@ -4559,12 +4558,14 @@
     if (a.status) parts.push(a.status === 'Active' ? 'Abonnement actif' : `Abonnement : ${a.status}`);
     if (a.exp_date) parts.push(`expire le ${new Date(a.exp_date * 1000).toLocaleDateString('fr-FR')}`);
     if (a.max_connections) {
-      const active = Math.max(Number(a.active_connections) || 0, state.localStreams || 0);
-      parts.push(`${active}/${a.max_connections} connexion${a.max_connections === '1' ? '' : 's'}`);
+      const sample = state.occupancy?.[state.profile || '1'];
+      const stale = !sample || sample.stale || sample.used == null || Date.now() / 1000 - sample.checked_at > 100;
+      parts.push(stale ? 'Compteur à vérifier' : `Fournisseur ${sample.used}/${sample.capacity || a.max_connections}`);
+      parts.push(`Serveur · ${state.localStreams || 0}`);
     }
     if (parts.length) {
       $('account').textContent = parts.join(' · ');
-      $('account').title = 'Abonnement (player_api.php) ; connexions = lectures en cours sur ce serveur ou compteur du fournisseur';
+      $('account').title = 'Relevé fournisseur et lectures locales';
       $('account').hidden = false;
     }
   }

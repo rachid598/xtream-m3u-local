@@ -1,5 +1,40 @@
 # Xtream M3U Local
 
+### En cas de coupure avec la version 4.3.1
+
+Dans **Accueil → Journal de lecture**, sélectionne le bon abonnement depuis l’accueil. Les heures
+sont celles du navigateur. Le serveur lit le compteur du fournisseur toutes les 60 secondes,
+même si le navigateur est fermé. Il respecte les délais de limitation et ne lance aucun flux de test.
+Le nombre de lectures locales est actualisé toutes les cinq secondes. L’écart compare les deux valeurs
+au moment du relevé. Les places réservées libres ne sont pas des lectures. Un écart ne permet pas
+d’identifier un autre appareil. Une mesure ancienne ou manquante est signalée.
+
+- Un **HTTP 403** indique un refus d’accès. À lui seul, il ne prouve pas une saturation.
+- Des **fragments en attente** peuvent correspondre à une pause ou à la réserve du lecteur.
+  Un manifeste figé ou des fragments défectueux sont des indices plus forts pour changer de version.
+- En **MPEG-TS**, la progression du son et de la vidéo est vérifiée quand le flux le permet.
+  En HLS, le serveur distingue la réception de la liste de l’envoi de fragments. Seul le lecteur
+  peut confirmer l’affichage à l’écran.
+- Dans **Accueil → Mes appareils → réglages de l’appareil → Direct Xtream**, la préférence
+  **MPEG-TS en priorité** change l’ordre des formats annoncés à la prochaine actualisation du compte.
+  Un lecteur qui choisit explicitement HLS continuera à le recevoir. Pour annuler, sélectionne
+  **Choix du lecteur**. Le format des liens M3U et les autres appareils restent inchangés.
+
+**Exporter le journal** télécharge un JSON par abonnement, sans nom, IP, URL ou code d’accès.
+Conserve-le en privé car les numéros de sources et les horaires peuvent révéler les habitudes de lecture.
+Le journal technique est distinct de l’historique personnel. Il reste sur le serveur dans
+`DATA_DIR/lecture.sqlite3`, hors des sauvegardes de configuration, jusqu’à sept jours avec
+un plafond de 100 000 événements et 100 000 mesures, purgés chaque minute. L’export contient les
+10 000 derniers événements et jusqu’à 10 080 relevés, les plus récents en premier. `truncated` signale
+une sélection partielle et `dropped` les événements perdus depuis le démarrage.
+
+Pour rapprocher les événements, utilise `boot`, `session`, `provider` et `source`. `at` est en millisecondes
+Unix, `checked_at` en secondes Unix. `ms` mesure la durée de l’opération et `send_ms` le temps d’envoi
+ou de mise en file. Les mesures d’occupation contiennent la mémoire résidente, les fils d’exécution,
+les descripteurs ouverts et la charge CPU du processus (100 % par cœur). Ces indices aident à distinguer
+une réponse du fournisseur, un problème de liaison, une décision du serveur et un envoi lent au lecteur.
+Les journaux Docker existants sont distincts et peuvent contenir des informations personnelles.
+
 ### Vérifier les secours depuis la version 4.3
 
 Dans **Playlists → ta liste → Voir comme sur la TV**, choisis **Sans secours**, **Même abonnement**

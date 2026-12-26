@@ -521,7 +521,7 @@ window.NouvelleReglages = (ui) => {
       h('div', { class: 'cols' },
         section('Les plus regardées', card((data.top || []).length ? data.top.map((r) => row(r.label, watched(r))) : empty('Aucune lecture.'))),
         section('Changements signalés', card((data.unstable || []).length ? data.unstable.map((r) => row(r.label, plural(r.switches, 'changement', 'changements'))) : empty('Aucun changement enregistré.')))),
-      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), r.seconds < 60 ? `${r.seconds} s` : duration(r.seconds), r.device_label, r.backup && (!r.playback || r.playback.version) ? 'sur un abonnement de secours' : '', ...hitches(r)].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
+      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), r.kind === 'hls' ? 'HLS' : r.kind === 'live' ? 'MPEG-TS' : '', r.seconds < 60 ? `${r.seconds} s` : duration(r.seconds), r.device_label, r.backup && (!r.playback || r.playback.version) ? 'sur un abonnement de secours' : '', ...hitches(r)].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
       ...(data.total ? [h('div', { class: 'row' }, btn('Effacer cet historique', async () => {
         const some = filter.provider !== 'all' || filter.device;
         if (!(await confirmBox('Effacer l’historique ?', some ? 'Seules les lectures du filtre choisi sont effacées.' : 'Toutes les lectures sont effacées.', 'Effacer', true))) return;

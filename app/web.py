@@ -39,6 +39,7 @@ STATIC_FILES = {
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     # Nouvelle interface, servie sur « / » à la place de index.html sauf si ce navigateur a choisi l'ancienne.
     "/static/nouvelle.css": ("nouvelle.css", "text/css; charset=utf-8"),
+    "/static/nouvelle-journal.js": ("nouvelle-journal.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle.js": ("nouvelle.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-reglages.js": ("nouvelle-reglages.js", "text/javascript; charset=utf-8"),
     "/static/nouvelle-playlist.js": ("nouvelle-playlist.js", "text/javascript; charset=utf-8"),
@@ -283,6 +284,13 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", allow_304=not refresh)
         if path == "/api/streams":
             return self.json(200, self.streams_status(profile))
+        if path == "/api/lecture":
+            journal = getattr(self.streams, "journal", None)
+            if profile not in {str(i) for i in getattr(self.api, "indices", [1])}:
+                return self.json(400, {"error": "Abonnement inconnu"})
+            if not journal:
+                return self.json(200, {"available": False, "samples": [], "events": []})
+            return self.json(200, journal.read(profile, detail=qs.get("detail") == ["1"]))
         if path == "/api/history":
             all_entries = self.streams.history() if self.streams is not None else []
             prov_param = qs.get("provider", [""])[0].strip()
@@ -551,7 +559,7 @@ class WebHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             max_cons = 0
         try:
-            active_cons = int((account or {}).get("active_cons") or 0)
+            active_cons = int((account or {}).get("active_connections") or 0)
         except (TypeError, ValueError):
             active_cons = 0
         return self.json(200, {
@@ -1086,6 +1094,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     break
         return {"limit": self.streams.limit(profile or "1"), "auto": self.config.max_connections < 0,
                 "recent": recent,
+                "occupancy": self.streams.monitor.snapshot() if getattr(self.streams, "monitor", None) else {},
                 "takeover": self.streams.takeover, "streams": streams,
                 "reservation": settings.reservations().get(profile or "1"),
                 "health_quarantined": self.streams.health.snapshot() if hasattr(self.streams, "health") else {}}

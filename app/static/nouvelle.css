@@ -442,3 +442,14 @@ input:disabled { cursor: default; opacity: .55; }
   .item .row:has(.btn.text) { gap: 4px; }
 }
 @media (hover: hover) { .who:hover { box-shadow: var(--lift); } }
+
+.counter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 15px; }
+.counter-row .btn { background: #ffffff19; border-color: #ffffff62; color: white; }
+.counter-row .btn:hover { color: #142a56; background: white; }
+.journal .log-list { max-height: 36vh; overflow-y: auto; margin-block: 10px; }
+.journal .usage { max-height: 21vh; }
+.journal .log-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 14px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.journal .log-row > div { flex: 1 1 215px; overflow-wrap: anywhere; }
+.journal time { color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }
+.journal .difference { color: var(--warn); }
+.journal h3 { margin-bottom: 8px; }

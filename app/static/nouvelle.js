@@ -616,6 +616,15 @@
   }
 
   // Accueil
+  function occupancy() {
+    const sample = state.streams?.occupancy?.[state.profile];
+    const a = accountOf(state.profile);
+    const stale = state.offline || !sample || sample.stale || sample.used == null || !sample.checked_at
+      || Date.now() / 1000 - sample.checked_at > 100;
+    const max = Number(sample?.capacity ?? a?.max_connections) || 0;
+    const local = playing().filter(usesAccount).length;
+    return { sample, stale, max, local, gap: stale ? 0 : sample.gap || 0 };
+  }
   function health() {
     if (state.offline) return ['Le serveur ne répond pas', 'Vérifie que le conteneur est démarré. Nouvel essai toutes les 5 secondes.'];
     const s = state.status || {};
@@ -625,9 +634,8 @@
     const now = Date.now() / 1000;
     if (a.status && a.status !== 'Active') return ['Abonnement inactif', `Le fournisseur indique : ${a.status}.`];
     if (a.exp_date && a.exp_date < now) return ['Ton abonnement a expiré', `Il s’est terminé le ${longDate(a.exp_date)} : les chaînes ne se lanceront plus.`];
-    const used = Math.max(Number(a.active_connections) || 0, playing().filter(usesAccount).length);
-    const parts = [a.exp_date ? `Abonnement valable jusqu’au ${longDate(a.exp_date)}.` : 'Abonnement actif.',
-      Number(a.max_connections) ? `${plural(used, 'connexion utilisée', 'connexions utilisées')} sur ${a.max_connections}.` : ''];
+    const { gap, stale, sample } = occupancy();
+    const parts = [a.exp_date ? `Abonnement valable jusqu’au ${longDate(a.exp_date)}.` : 'Abonnement actif.'];
     if (a.exp_date && a.exp_date - now < 14 * 86400) return ['Ton abonnement expire bientôt', parts.join(' ')];
     if (s.catalog_error && !s.catalog_updated_at) return ['Chaînes indisponibles', s.catalog_error];
     const active = playingHere();
@@ -638,6 +646,9 @@
     if (active.some((r) => r.playback?.av_verified && (r.switches || r.resumes))) return ['Direct repris', parts.join(' ')];
     if (active.some((r) => r.playback?.version > 1 || r.switches)) return ['Sur une autre source', parts.join(' ')];
     if (active.some((r) => r.playback && r.resumes)) return ['Flux reçu', parts.join(' ')];
+    if (active.some((r) => r.playback?.segment_waiting)) return ['Fragments vidéo en attente', parts.join(' ')];
+    if (stale && sample) return ['Compteur à vérifier', parts.join(' ')];
+    if (gap) return ['Écart de connexions', parts.join(' ')];
     if (!active.length && lastIncident()) return ['Dernier incident', parts.join(' ')];
     return ['Tout fonctionne', parts.join(' ')];
   }
@@ -667,6 +678,8 @@
     const changed = s.switches || s.resumes;
     const verified = !p.pending && p.av_verified && !hls;
     const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
+      : hls && p.segment_waiting ? 'Liste reçue · fragments vidéo en attente'
+      : hls && p.segment_at ? 'Fragments HLS transmis · image et son à vérifier'
       : hls ? 'Liste HLS reçue · lecture non vérifiée'
       : verified ? (changed ? 'Direct repris · audio et vidéo reçus' : 'Audio et vidéo reçus')
       : changed ? 'Flux reçu · reprise à vérifier' : 'Flux reçu';
@@ -703,7 +716,7 @@
       'seg-loop': 'Vidéo répétée', 'seg-fail': 'Fragments manquants', 'hls-stuck': 'Liste HLS figée' }[p.reason];
     if (cause) details.push(`Motif · ${cause}`);
     if (p.av_verified && p.resumed_at && !p.pending && !compact) details.push(`Audio et vidéo reçus à ${hhmm(p.resumed_at)}`);
-    if (history && hls && p.version) details.push('Lecture des segments non vérifiée');
+    if (history && hls && p.version) details.push(p.segment_at ? 'Fragments transmis · lecture à vérifier' : 'Lecture des segments non vérifiée');
     if (history && p.pending && p.version && !p.reconnect) details.push('Dernier essai sans reprise confirmée');
     if (p.reconnect) details.push('Reconnexion du lecteur nécessaire');
     return details.join(' · ');
@@ -711,14 +724,17 @@
   let nowKey = '';
   /** Les connexions de l'abonnement, comme de petits écrans : allumés avec leur chaîne, ou éteints et libres. */
   function renderNow(force = false) {
-    const list = playingHere(), a = accountOf(state.profile) || {};
-    const max = Number(a.max_connections) || 0;
-    const localCount = list.filter(usesAccount).length;
-    const elsewhere = Math.max(0, Math.min(max, Number(a.active_connections) || 0) - localCount);
-    const free = Math.max(0, max - elsewhere - localCount);
+    const list = playingHere();
+    const { sample, stale, max, local, gap } = occupancy();
+    const free = stale ? 0 : Math.max(0, max - Math.max(sample.used, local + gap));
+    const clock = sample?.checked_at ? new Date(sample.checked_at * 1000).toLocaleTimeString('fr-FR') : '';
+    const count = stale ? 'Compteur indisponible' : `Fournisseur ${sample.used}/${max || '?'}`;
+    const lines = [state.offline ? 'Serveur hors ligne' : `Serveur · ${plural(local, 'lecture', 'lectures')}`, count,
+      clock ? (stale ? 'Dernier relevé valide à ' : 'Relevé à ') + clock : 'En attente du relevé'];
+    $('home-counter').textContent = lines.join('  ·  ');
     const seats = state.people.filter((p) => p.reserved.includes(state.profile));
     const recent = lastIncident();
-    const key = JSON.stringify([list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches, s.resumes, s.playback]), free, elsewhere, seats, recent]);
+    const key = JSON.stringify([list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches, s.resumes, s.playback]), free, gap, sample?.local, stale, seats, recent]);
     if (!force && key === nowKey) return;
     nowKey = key;
     // Connexion donnée à une personne qui ne regarde rien : on dit à qui elle est gardée.
@@ -733,12 +749,13 @@
       h('div', { class: 'grow' },
         h('p', { class: 'onair small', text: (Array.isArray(s.devices) && s.devices.length ? s.devices.join(', ') : s.device) || `Appareil ${s.client}` }),
         h('h3', { text: s.channel || s.label || s.item_id }),
-        h('p', { class: 'small', text: `Depuis ${duration(s.seconds)}` }))),
+        h('p', { class: 'small', text: [s.kind === 'hls' ? 'HLS' : s.kind === 'live' ? 'MPEG-TS' : '', `Depuis ${duration(s.seconds)}`].filter(Boolean).join(' · ') }))),
       s.playback ? playbackPanel(s) : null,
       h('div', { class: 'row' },
         s.kind === 'live' || s.kind === 'hls' ? btn('L’image est figée', streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
         btn('Arrêter', streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée'), 'main')))),
-    ...(elsewhere ? [off(plural(elsewhere, 'connexion occupée', 'connexions occupées'), 'Par une autre application, ou en train de se fermer')] : []), ...idle);
+    ...(gap ? [off(plural(gap, 'connexion non identifiée', 'connexions non identifiées'),
+      `Au relevé, ${plural(sample.local, 'lecture locale', 'lectures locales')}. Un écart peut être temporaire.`)] : []), ...idle);
     $('home-now').hidden = !$('home-now').children.length;
     const notice = $('home-incident');
     notice.hidden = !recent;
@@ -768,6 +785,8 @@
     const lists = spacePlaylists(), devices = spaceDevices();
     page(false,
       h('section', { class: 'hero', id: 'home-hero' }, h('div', { class: 'hero-top' }, h('div', {}, h('h1', { id: 'home-title' }), h('p', { id: 'home-text' }))),
+        h('div', { class: 'counter-row' }, h('span', { id: 'home-counter' }),
+          btn('Journal de lecture', () => window.lectureJournal({ h, btn, openDialog, request, toast, profile: state.profile, name: accountName(state.profile) }))),
         h('div', { class: 'screens', id: 'home-now', hidden: true }),
         h('div', { class: 'small playback', id: 'home-incident', hidden: true })),
       h('section', { class: 'sec', id: 'home-airing', hidden: true }),
@@ -1178,6 +1197,7 @@
       playlist: h('select', {}, playlistOptions(d.playlist || '')),
       max_connections: h('select', {}, choices([[0, 'Selon l’abonnement'], [1, '1 écran'], [2, '2 écrans'], [3, '3 écrans'], [4, '4 écrans'], ...(Number(d.max_connections) > 4 ? [[d.max_connections, `${d.max_connections} écrans`]] : [])], d.max_connections || 0)),
       priority: h('select', {}, choices([['high', 'Haute : jamais coupée'], ['normal', 'Normale'], ['low', 'Basse : laisse sa place']], d.priority || 'normal')),
+      preferred_format: h('select', {}, choices([['', 'Choix du lecteur'], ['ts', 'MPEG-TS en priorité']], d.preferred_format || '')),
       quality_profile: h('select', {}, choices([['', 'Automatique'], ['fhd', 'Pas de 4K'], ['hd', 'Économique']], d.quality_profile || '')),
       links: h('select', {}, choices([['lan', 'À la maison'], ...(publicBases().length ? publicBases().map((u) => [u, `Dehors : ${u.replace('https://', '')}`]) : [['external', 'Dehors']])], d.links === 'external' ? publicBases()[0] || 'external' : d.links || 'lan')),
       ip: h('input', { type: 'text', value: d.ip || '', maxlength: '45', placeholder: '192.168.1.20', spellcheck: 'false', autocomplete: 'off' }),
@@ -1188,7 +1208,8 @@
     const answer = await openDialog(d.name, h('div', { class: 'stack' },
       h('div', { class: 'row' }, owner ? btn('Donner à quelqu’un d’autre', () => closeDialog('give')) : null, owner ? btn(`N’est plus à ${owner.name}`, () => closeDialog('free')) : null, btn(d.paused ? 'Reprendre' : 'Mettre en pause', () => closeDialog('pause')), btn('Changer le mot de passe', () => closeDialog('code'))),
       h('div', { class: 'fields' }, field('Nom', 'name'), field('Playlist', 'playlist'), field('Écrans en même temps', 'max_connections'), field('Priorité', 'priority'),
-        field('Qualité', 'quality_profile'), field('Utilisé', 'links'), field('Adresse IP (pour Plex)', 'ip'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
+        field('Qualité', 'quality_profile'), field('Direct Xtream', 'preferred_format'), field('Utilisé', 'links'), field('Adresse IP (pour Plex)', 'ip'), field('Autorisé à partir de', 'schedule_start'), field('Jusqu’à', 'schedule_end')),
+      h('p', { class: 'muted small', text: 'La préférence prend effet à la prochaine actualisation du compte Xtream. Si le lecteur impose le HLS, choisis MPEG-TS dans ses réglages. La playlist M3U reste inchangée.' }),
       h('p', { class: 'muted small', text: 'Laisse les deux heures vides pour autoriser toute la journée.' })), [
       { text: 'Supprimer', kind: 'bad', left: true, value: 'delete' }, { text: 'Annuler', value: null },
       { text: 'Enregistrer', kind: 'main', run: async () => {

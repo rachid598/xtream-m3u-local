@@ -38,7 +38,7 @@ from .builder import (FAVORITES_GROUP, GROUP_PREFIX, UHD_QUALITY, add_favorites,
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
 from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
-                  rewrite_manifest, segment_ext)
+                  parse_hls_progress, rewrite_manifest, segment_ext)
 from .streams import (EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector,
                       _shutdown_upstream, _ts_align)
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
@@ -437,6 +437,10 @@ class Config:
 class UpstreamError(Exception):
     """An upstream request failed (message never contains credentials)."""
 
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def _clean_text(value: object, default: str = "") -> str:
     text = str(value if value is not None else "")
@@ -535,6 +539,9 @@ class XtreamAPI:
         self._kinds = {kind: _KindState() for kind in KINDS}
         self._account: dict | None = None
         self._account_expires = 0.0
+        self._account_lock = threading.Lock()
+        self._hint_pending = threading.Event()
+        self.account_sample = {}
         self._gate = threading.BoundedSemaphore(2)   # appels API simultanés vers le fournisseur
         self._catalog_gate = threading.Lock()         # gros catalogues : l'un après l'autre
         self._paused_until = 0.0
@@ -598,12 +605,12 @@ class XtreamAPI:
     def _fetch(self, url: str, label: str):
         wait = self.paused_for()
         if wait:
-            raise UpstreamError(f"Le fournisseur limite les requêtes : pause encore {int(wait) + 1} s")
+            raise UpstreamError(f"Le fournisseur limite les requêtes : pause encore {int(wait) + 1} s", status=429)
         req = Request(url, headers={"User-Agent": self.config.user_agent, "Accept": "application/json"})
         raw = b""
         for attempt in range(2):
             try:
-                with self._gate, urlopen(req, timeout=60) as response:
+                with self._gate, urlopen(req, timeout=8 if label == "user_info" else 60) as response:
                     # Refuser les réponses démesurées (les catalogues VOD peuvent dépasser 50 Mo).
                     raw = response.read(200 * 1024 * 1024 + 1)
                     if len(raw) > 200 * 1024 * 1024:
@@ -616,7 +623,7 @@ class XtreamAPI:
                 is_transient = status in (502, 504) or isinstance(
                     exc, (ConnectionResetError, BrokenPipeError, HTTPException)
                 )
-                if attempt == 0 and is_transient:
+                if attempt == 0 and is_transient and label != "user_info":
                     time.sleep(0.35)
                     continue
                 LOG.warning("API error for %s status=%s", label, status or "réseau")
@@ -629,10 +636,10 @@ class XtreamAPI:
                     self._paused_until = max(self._paused_until, time.monotonic() + pause)
                     self.note_429()
                     LOG.warning("Le fournisseur limite les requêtes (HTTP 429) : pause de %d s", pause)
-                    raise UpstreamError(f"Le fournisseur limite les requêtes (HTTP 429) : nouvel essai dans {pause} s") from None
+                    raise UpstreamError(f"Le fournisseur limite les requêtes (HTTP 429) : nouvel essai dans {pause} s", status=429) from None
                 if status in (401, 403):
-                    raise UpstreamError(f"Le fournisseur refuse l'accès (HTTP {status}) : vérifie les identifiants") from None
-                raise UpstreamError(f"API Xtream indisponible ({status or 'réseau'})") from None
+                    raise UpstreamError(f"Le fournisseur refuse l'accès (HTTP {status}) : vérifie les identifiants", status=status) from None
+                raise UpstreamError(f"API Xtream indisponible ({status or 'réseau'})", status=status) from None
         try:
             return loads_gently(raw)
         except (ValueError, UnicodeDecodeError):
@@ -890,9 +897,16 @@ class XtreamAPI:
 
     def max_connections_hint(self, provider: str = "1") -> int:
         """Nombre de connexions autorisées par l'abonnement (0 si inconnu), sans attendre le réseau."""
-        if self._account is None and time.monotonic() >= self._account_expires:
-            self._account_expires = time.monotonic() + 30
-            threading.Thread(target=self.account, daemon=True).start()
+        if (self._account is None and time.monotonic() >= self._account_expires
+                and not self._hint_pending.is_set() and not self._account_lock.locked()):
+            self._hint_pending.set()
+
+            def load():
+                try:
+                    self.account()
+                finally:
+                    self._hint_pending.clear()
+            threading.Thread(target=load, daemon=True).start()
         try:
             return int((self._account or {}).get("max_connections") or 0)
         except ValueError:
@@ -900,18 +914,34 @@ class XtreamAPI:
 
     def account(self) -> dict | None:
         """Résumé de l'abonnement (sans identifiants) ; ``None`` si indisponible."""
-        now = time.monotonic()
-        if self._account is not None and now < self._account_expires:
+        if time.monotonic() < self._account_expires:
             return self._account
+        with self._account_lock:
+            if time.monotonic() >= self._account_expires:
+                self._refresh_account()
+        return self._account
+
+    def _refresh_account(self):
+        started = time.monotonic()
+        status = None
         try:
             data = self._fetch(self.api_url(), "user_info")
-        except UpstreamError:
-            self._account_expires = now + 120
-            return self._account
-        info = data.get("user_info") if isinstance(data, dict) else None
-        if not isinstance(info, dict):
-            self._account_expires = now + 120
-            return self._account
+            info = data.get("user_info") if isinstance(data, dict) else None
+        except UpstreamError as exc:
+            status = exc.status
+            info = None
+        valid = isinstance(info, dict) and bool(info)
+        counted = valid and str(info.get("active_cons", "")).strip().isascii() and str(info.get("active_cons", "")).strip().isdigit()
+        checked = int(time.time())
+        self.account_sample = {
+            "attempt": checked, "checked_at": checked if counted else self.account_sample.get("checked_at", 0),
+            "ms": int((time.monotonic() - started) * 1000), "status": 200 if valid else status,
+            "stale": int(not counted),
+        }
+        if not valid:
+            self._account_expires = max(started + 60, time.monotonic() + self.paused_for())
+            return
+
         def text(key: str) -> str:
             return _clean_text(info.get(key))[:40]
         server = data.get("server_info") if isinstance(data.get("server_info"), dict) else {}
@@ -925,8 +955,7 @@ class XtreamAPI:
             "is_trial": text("is_trial") in ("1", "true"),
             "timezone": tz,
         }
-        self._account_expires = now + 600
-        return self._account
+        self._account_expires = started + 60
 
 
 def order_entries(entries: list[tuple[dict, str]], categories: dict[str, str],
@@ -1539,8 +1568,15 @@ class Handler(BaseHTTPRequestHandler):
         delay = 0.3
         while True:
             try:
-                return opener()
+                started = time.monotonic()
+                result = opener()
+                if session.kind != "hls":
+                    session.trace("upstream", "open", provider=provider, source=session.pending_sid or session.active_sid,
+                                  ms=int((time.monotonic() - started) * 1000))
+                return result
             except HTTPError as exc:
+                session.trace("upstream", "refused", provider=provider, source=session.pending_sid or session.active_sid,
+                              status=exc.code, ms=int((time.monotonic() - started) * 1000))
                 if exc.code not in BUSY_CODES or session.cancelled.is_set():
                     raise
                 left = budget - self.streams.freed_ago(provider)
@@ -1552,7 +1588,15 @@ class Handler(BaseHTTPRequestHandler):
                 if pause > left:
                     raise
                 exc.close()
+            except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+                if not session.cancelled.is_set():
+                    session.trace("upstream", "invalid" if isinstance(exc, ValueError) else "network",
+                                  provider=provider, source=session.pending_sid or session.active_sid,
+                                  ms=int((time.monotonic() - started) * 1000))
+                raise
             session.refused += 1
+            session.trace("server", "retry", provider=provider, source=session.pending_sid or session.active_sid,
+                          ms=int(pause * 1000))
             LOG.info("Connexion précédente pas encore libérée par le fournisseur : nouvel essai dans %.1f s", pause)
             if session.cancelled.wait(pause):
                 raise ConnectionAbortedError("lecture remplacée")
@@ -1630,6 +1674,8 @@ class Handler(BaseHTTPRequestHandler):
         provider = provider or self.api.provider_of(item_id)
         wait = self.busy_wait(provider)
         if wait:
+            if self.streams.journal:
+                self.streams.journal.event(provider, "server", "cooldown", mode=kind, source=item_id, seconds=wait)
             if not silent:
                 self.send_busy(wait)
             return None
@@ -1656,6 +1702,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(409, "Lecture arrêtée : la connexion au fournisseur a été donnée à un autre appareil "
                                  "(réessaie dans 30 secondes ou choisis une autre chaîne)", head_only=False)
         except LimitReached as exc:
+            if self.streams.journal:
+                self.streams.journal.event(provider, "server", "limit", mode=kind, source=item_id, capacity=exc.args[0])
             if not silent:
                 holder = exc.holder
                 if exc.device_limit:
@@ -1900,6 +1948,13 @@ class Handler(BaseHTTPRequestHandler):
                                 session.confirm_source(track[1])
                         elif touch is not None:
                             touch.touch(len(chunk))
+                if touch is not None and end_reason == "client":
+                    touch.trace("downstream", "client-closed")
+                if session is not None and end_reason in ("stalled", "failed", "client"):
+                    if end_reason == "client":
+                        session.trace("downstream", "client-closed")
+                    else:
+                        session.trace("upstream", end_reason, bytes=session.bytes)
                 should_retry = (
                     self.config.failover_mode == "splice"
                     and is_live and session is not None and not session.cancelled.is_set()
@@ -1914,6 +1969,8 @@ class Handler(BaseHTTPRequestHandler):
                          track[1], end_reason, reconnects)
                 time.sleep(1.0)
         except HTTPError as exc:
+            if touch is not None:
+                touch.trace("upstream", "refused", status=exc.code)
             LOG.warning("Upstream stream error status=%s", exc.code)
             if session is not None and session.cancelled.is_set():
                 self.send_replaced(headers_sent)
@@ -1932,6 +1989,8 @@ class Handler(BaseHTTPRequestHandler):
             if session is not None and session.cancelled.is_set():
                 self.send_replaced(headers_sent)
                 return
+            if touch is not None:
+                touch.trace("upstream", "network")
             LOG.warning("Upstream stream network failure")
             if not headers_sent:
                 try:
@@ -2111,6 +2170,8 @@ class Handler(BaseHTTPRequestHandler):
                         session.set_versions(requested, names)
                 if outcome in ("failed", "busy", "stalled", "ended", "full", "slow"):
                     session.reason = outcome
+                    if not self.hub or outcome in ("full", "busy"):
+                        session.trace("server" if outcome == "full" else "upstream", outcome, source=sid)
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
                     if outcome in ("client", "cancelled") and health is not None and time.monotonic() - started >= 60:
                         health.record_success(ids[index])
@@ -2278,6 +2339,7 @@ class Handler(BaseHTTPRequestHandler):
                     session.observe_media(freeze_det)
                     if freeze_reason:
                         session.reason = freeze_reason
+                        session.trace("upstream", freeze_reason, source=sid)
                         LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                     sid, freeze_reason)
                         return "frozen"
@@ -2596,33 +2658,55 @@ class Handler(BaseHTTPRequestHandler):
             return raw, upstream.geturl()
 
     def _rewrite_and_send_hls(self, raw: bytes, final_url: str, session, *, head_only: bool,
-                              discontinuity: bool = False) -> bool:
+                              discontinuity: bool = False, source: str = "") -> bool:
         suffix = self.token_suffix()
+        source = source or getattr(session, "_hls_active_sid", "")
 
         def link(url: str, is_playlist: bool) -> str:
             if is_playlist:
-                return f"/hls/v/{self.hls.register(url, 'p', session)}.m3u8{suffix}"
-            return f"/hls/s/{self.hls.register(url, 's', session)}.{segment_ext(url)}{suffix}"
+                return f"/hls/v/{self.hls.register(url, 'p', session, source)}.m3u8{suffix}"
+            return f"/hls/s/{self.hls.register(url, 's', session, source)}.{segment_ext(url)}{suffix}"
 
         body = rewrite_manifest(raw.decode("utf-8", "replace"), final_url, link)
         if discontinuity:
             body = inject_discontinuity(body)
         if session is not None:
             session.touch(len(raw))
+            # Les premières requêtes du lecteur peuvent arriver dès l'envoi des en-têtes.
+            if source:
+                session._hls_active_sid = source
+                session.active_sid = source
+                session.confirm_source(source)
         self.response(200, body.encode("utf-8"), "application/vnd.apple.mpegurl", head_only=head_only)
         return True
 
+    @staticmethod
+    def _manifest_event(session, sid, raw, started, *, variant=False, provider=None):
+        if session is None or session.journal is None:
+            return
+        progress = parse_hls_progress(raw.decode("utf-8-sig", "replace"))
+        token, target = progress or ("", 0)
+        session.trace("upstream", "variant" if variant else "manifest", source=sid, provider=provider,
+                      ms=int((time.monotonic() - started) * 1000), bytes=len(raw),
+                      sequence=token.partition("|")[0], target_ms=int(target * 1000))
+
     def hls_manifest(self, upstream_url: str, session, *, head_only: bool, timeout: float = 20.0) -> None:
         """Télécharge un manifeste HLS chez le fournisseur et le réécrit vers des adresses locales."""
+        started = time.monotonic()
         try:
             raw, final_url = self._fetch_hls_manifest(upstream_url, timeout=timeout)
+            self._manifest_event(session, getattr(session, "active_sid", ""), raw, started, variant=True)
         except HTTPError as exc:
+            if session:
+                session.trace("upstream", "refused", status=exc.code, ms=int((time.monotonic() - started) * 1000))
             LOG.warning("Upstream HLS error status=%s", exc.code)
             if exc.code in BUSY_CODES and session is not None:
-                return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
+                return self.send_busy(self.mark_busy(session.active_sid, exc), exc.code, head_only=head_only)
             hint = " (limite de connexions simultanées atteinte ?)" if exc.code in (403, 429, 458, 503, 509) else ""
             return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}{hint}", head_only=head_only)
         except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+            if session:
+                session.trace("upstream", "network", ms=int((time.monotonic() - started) * 1000))
             LOG.warning("Upstream HLS network failure")
             msg = str(exc) if isinstance(exc, ValueError) and "volumineux" in str(exc) else "Flux HLS du fournisseur inaccessible"
             return self._error(502, msg, head_only=head_only)
@@ -2639,35 +2723,52 @@ class Handler(BaseHTTPRequestHandler):
         if head_only or has_range or pool is None:
             return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
         tune_stream_socket(getattr(self, "connection", None))
-        cache_key = "s:" + upstream_url
-        if cache is not None:
-            hit = cache.get(cache_key)
-            if hit is not None:
-                status, _, hdrs, body = hit
-                ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
-                if session is not None:
-                    session.touch(len(body))
+        started = time.monotonic()
+        active_sid = getattr(session, "_hls_active_sid", "") if session is not None else ""
+        is_media_seg = default_type in ("video/mp2t", "video/iso.segment", "video/mp4")
+
+        def deliver(status, hdrs, body, cached):
+            arrived = time.monotonic()
+            ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
+            if session is not None:
+                session.touch(len(body))
+            try:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                try:
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
-                    self.close_connection = True
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                self.close_connection = True
+                if session:
+                    session.trace("downstream", "client-closed", source=active_sid)
                 return
+            if session and is_media_seg:
+                session.trace("server" if cached else "upstream", "segment-cache" if cached else "segment",
+                              source=active_sid, ms=int((arrived - started) * 1000), bytes=len(body), status=status,
+                              send_ms=int((time.monotonic() - arrived) * 1000))
+                if len(body) >= 188 and 200 <= status < 300:
+                    session.segment_sent(active_sid)
+
+        cache_key = "s:" + upstream_url
+        if cache is not None:
+            hit = cache.get(cache_key)
+            if hit is not None:
+                status, _, hdrs, body = hit
+                return deliver(status, hdrs, body, True)
         freeze = getattr(self.hls, "freeze", None)
-        active_sid = getattr(session, "_hls_active_sid", "") if session is not None else ""
         has_hls_backups = bool(session is not None and len(getattr(session, "_hls_fallback_ids", ()) or ()) > 1)
-        is_media_seg = default_type in ("video/mp2t", "video/iso.segment", "video/mp4")
 
         def _note_seg(body_bytes: bytes = b"", *, ok: bool = True) -> None:
-            if not (freeze is not None and active_sid and has_hls_backups and is_media_seg):
+            if not (freeze is not None and active_sid and is_media_seg and session._hls_active_sid == active_sid):
                 return
             reason = freeze.record_segment(active_sid, upstream_url, body_bytes, ok=ok)
-            if reason:
+            if reason and session._hls_active_sid == active_sid:
+                session.trace("upstream", reason, source=active_sid)
                 session.reason = reason
+                if not has_hls_backups:
+                    return
                 LOG.warning("Segment HLS défectueux/figé sur %s (%s) : bascule au prochain manifeste",
                             active_sid, reason)
                 session._hls_force_switch = active_sid
@@ -2682,33 +2783,27 @@ class Handler(BaseHTTPRequestHandler):
                 timeout=20.0,
             )
         except HTTPError as exc:
+            if session:
+                session.trace("upstream", "refused", source=active_sid, status=exc.code,
+                              ms=int((time.monotonic() - started) * 1000))
             LOG.warning("Upstream HLS segment error status=%s", exc.code)
             if exc.code in BUSY_CODES and session is not None:
-                return self.send_busy(self.mark_busy(session.item_id, exc), exc.code, head_only=head_only)
+                return self.send_busy(self.mark_busy(session.active_sid, exc), exc.code, head_only=head_only)
             _note_seg(ok=False)
             return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}", head_only=head_only)
         except ValueError:
             # Segment très gros (> 8 Mo) : relais en flux classique sans mise en cache RAM.
             return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
         except (URLError, TimeoutError, OSError, HTTPException):
+            if session:
+                session.trace("upstream", "network", source=active_sid, ms=int((time.monotonic() - started) * 1000))
             LOG.warning("Upstream HLS segment network failure")
             _note_seg(ok=False)
             return self._error(502, "Segment HLS fournisseur inaccessible", head_only=head_only)
         _note_seg(body, ok=True)
         if cache is not None:
             cache.put(cache_key, status, final_url, hdrs, body)
-        ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
-        if session is not None:
-            session.touch(len(body))
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
-            self.close_connection = True
+        return deliver(status, hdrs, body, False)
 
     def _hls_live_failover(self, ids: list[str], *, head_only: bool, adaptive: bool = True) -> None:
         """Direct HLS avec partage multi-écrans, profil qualité, débordement multi-abos et bascule automatique."""
@@ -2778,7 +2873,8 @@ class Handler(BaseHTTPRequestHandler):
         last_err = "Flux HLS du fournisseur inaccessible"
         for idx, sid in enumerate(ids):
             has_next = idx + 1 < len(ids)
-            if idx and not self._still_allowed(session, sid):
+            if (idx or sid != primary_id) and not self._still_allowed(session, sid):
+                session.trace("server", "denied", source=sid)
                 continue
             if forced_bad and sid == forced_bad and has_next:
                 session._hls_force_switch = ""
@@ -2787,7 +2883,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             provider = self.api.provider_of(sid)
             if provider != session.provider:
-                if self.busy_wait(provider) or not self.streams.move(session, provider):
+                if self.busy_wait(provider) or not self.streams.move(session, provider, check_only=True):
+                    session.trace("server", "full", source=sid, provider=provider)
                     continue
             if sid != prev_sid and (prev_sid or idx):
                 session.switch_attempts += 1
@@ -2801,11 +2898,15 @@ class Handler(BaseHTTPRequestHandler):
                     session, provider,
                     lambda u=url, t=timeout, c=(idx == 0): self._fetch_hls_manifest(u, timeout=t, use_cache=c),
                     budget=ZAP_RETRY_MULTI_SECONDS if multi_provider else ZAP_RETRY_SECONDS)
+                self._manifest_event(session, sid, raw, t0)
                 manifest_text = raw.decode("utf-8", "replace")
                 if not manifest_text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
                     raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")
                 freeze = getattr(self.hls, "freeze", None)
-                if has_next and freeze is not None and freeze.check(session, sid, manifest_text):
+                frozen = freeze is not None and freeze.check(session, sid, manifest_text)
+                if frozen:
+                    session.trace("upstream", "hls-stuck", source=sid)
+                if frozen and has_next:
                     session.reason = "hls-stuck"
                     LOG.warning("Flux HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule sur secours", sid)
                     freeze.reset(session, sid)
@@ -2830,6 +2931,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             except (URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
                 session.reason = "failed"
+                if isinstance(exc, ValueError):
+                    session.trace("upstream", "invalid", source=sid)
                 LOG.warning("Upstream HLS network failure")
                 if health is not None and len(ids) > 1:
                     health.record_failure(sid)
@@ -2837,21 +2940,27 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if health is not None:
                 health.record_metrics(sid, ttfb_ms=(time.monotonic() - t0) * 1000.0)
+            # Le compte et les droits peuvent avoir changé pendant l'attente de la réponse.
+            if session.cancelled.is_set() or session.closed.is_set():
+                return self._error(409, "Lecture remplacée", head_only=head_only)
+            if (idx or sid != primary_id) and not self._still_allowed(session, sid):
+                session.trace("server", "denied", source=sid, provider=provider)
+                continue
+            if provider != session.provider and not self.streams.move(session, provider):
+                session.trace("server", "full", source=sid, provider=provider)
+                continue
             try:
                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
-                                           discontinuity=bool(prev_sid and prev_sid != sid))
+                                           discontinuity=bool(prev_sid and prev_sid != sid), source=sid)
             except ValueError as exc:
                 last_err = str(exc)
                 continue
-            session.confirm_source(sid)
             if idx > 0 or (prev_sid and prev_sid != sid):
                 session.label = f"{names[primary_id]} → secours HLS ({names[sid]})"
                 self.failover_memory[mem_key] = {
                     "sid": sid, "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
                 }
                 LOG.info("Bascule automatique HLS : %s → %s", ids[0], sid)
-            session.active_sid = sid
-            session._hls_active_sid = sid
             session._hls_fallback_ids = ids
             session._hls_primary_id = primary_id
             session._hls_force_switch = ""
@@ -2885,11 +2994,11 @@ class Handler(BaseHTTPRequestHandler):
         seg = HLS_SEG_RE.fullmatch(path)
         if not sub and not seg:
             return False
-        resolved = self.hls.resolve((sub or seg).group(1), "p" if sub else "s")
+        resolved = self.hls.resolve((sub or seg).group(1), "p" if sub else "s", with_source=True)
         if resolved is None:
             self._error(404, "Lien HLS expiré : relance la chaîne", head_only=head_only)
             return True
-        url, session = resolved
+        url, session, origin = resolved
         scope = getattr(session, "playback_scope", None)
         device = self.scoped()
         if device and scope and not device_is_blocked(device):
@@ -2897,6 +3006,23 @@ class Handler(BaseHTTPRequestHandler):
         if (device or scope) and (not scope or self.playback_scope != scope):
             self._error(404, "Lien HLS hors de la playlist de cet appareil", head_only=head_only)
             return True
+        if session is not None and session.closed.is_set() and not session.cancelled.is_set():
+            # Les liens opaques vivent plus longtemps que la session. Une requête tardive
+            # ne doit jamais rouvrir un flux sans repasser par la réservation d'une place.
+            session.trace("server", "expired", source=origin, status=410)
+            self._error(410, "Session HLS expirée, recharge la chaîne", head_only=head_only)
+            return True
+        if origin and session and origin != getattr(session, "_hls_active_sid", ""):
+            if not sub:
+                self._error(409, "Fragment d’une ancienne source", head_only=head_only)
+                return True
+            # Le lecteur peut continuer à recharger l'ancienne variante après une bascule.
+            # Rediriger sa demande côté serveur vers la version en cours, si elle reste permise.
+            current = getattr(session, "_hls_active_sid", "")
+            if not current or not self._still_allowed(session, current):
+                self._error(404, "Version indisponible", head_only=head_only)
+                return True
+            url = self.api.direct_url("live", current, "m3u8")
         if session is not None and session.cancelled.is_set():
             self._error(409, "Lecture arrêtée : la connexion au fournisseur a été donnée à un autre appareil",
                         head_only=head_only)
@@ -2908,23 +3034,29 @@ class Handler(BaseHTTPRequestHandler):
             active_sid = getattr(session, "_hls_active_sid", "")
             if len(fallback_ids) > 1:
                 frozen_flag = False
+                started = time.monotonic()
                 try:
                     if active_sid and getattr(session, "_hls_force_switch", "") == active_sid:
                         session._hls_force_switch = ""
                         frozen_flag = True
                         raise ValueError("Segments HLS figés ou en erreur")
                     raw, final_url = self._fetch_hls_manifest(url, timeout=self.config.failover_connect_seconds)
+                    self._manifest_event(session, active_sid, raw, started, variant=True)
                     manifest_text = raw.decode("utf-8", "replace")
                     freeze = getattr(self.hls, "freeze", None)
                     if freeze is not None and active_sid and freeze.check(session, active_sid, manifest_text):
                         session.reason = "hls-stuck"
+                        session.trace("upstream", "hls-stuck", source=active_sid)
                         LOG.warning("Sous-manifeste HLS figé sur %s (#EXT-X-MEDIA-SEQUENCE immobile) : bascule", active_sid)
                         freeze.reset(session, active_sid)
                         frozen_flag = True
                         raise ValueError("Flux HLS figé en boucle")
                     self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only)
                     return True
-                except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
+                except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
+                    if not frozen_flag:
+                        session.trace("upstream", "refused" if isinstance(exc, HTTPError) else "network",
+                                      source=active_sid, status=getattr(exc, "code", None))
                     # Sous-manifeste HS ou figé en cours de lecture : tenter une source de secours avec EXT-X-DISCONTINUITY.
                     alts = self._backup_order(active_sid, fallback_ids, session.source_names, scope)
                     if alts:
@@ -2940,22 +3072,28 @@ class Handler(BaseHTTPRequestHandler):
                                     or not self.streams.move(session, provider, check_only=True)):
                                 continue
                             session.switch_attempts += 1
+                            session.trace("playback", "attempt", source=alt_sid, provider=provider, previous=active_sid)
                             alt_url = self.api.direct_url("live", alt_sid, "m3u8")
+                            started = time.monotonic()
                             try:
                                 raw, final_url = self._fetch_hls_manifest(
                                     alt_url, timeout=self.config.failover_connect_seconds, use_cache=False,
                                 )
                                 if not raw.decode("utf-8-sig", "replace").lstrip().startswith("#EXTM3U"):
                                     continue
+                                self._manifest_event(session, alt_sid, raw, started, variant=True, provider=provider)
+                                if session.cancelled.is_set() or session.closed.is_set():
+                                    self._error(409, "Lecture remplacée", head_only=head_only)
+                                    return True
+                                if not self._still_allowed(session, alt_sid):
+                                    session.trace("server", "denied", source=alt_sid, provider=provider)
+                                    continue
                                 # Valider la liste avant de déplacer la connexion. Ne jamais servir les
                                 # segments du secours si l'autre abonnement n'a plus de place.
                                 if provider != session.provider and not self.streams.move(session, provider):
                                     continue
                                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
-                                                           discontinuity=True)
-                                session.confirm_source(alt_sid)
-                                session.active_sid = alt_sid
-                                session._hls_active_sid = alt_sid
+                                                           discontinuity=True, source=alt_sid)
                                 session._hls_force_switch = ""
                                 session.label = f"{self.item_label('hls', primary_id)} → secours HLS ({self.item_label('hls', alt_sid)})"
                                 mem_key = ("hls", scope) if scope else f"hls:{primary_id}"
@@ -2965,7 +3103,9 @@ class Handler(BaseHTTPRequestHandler):
                                 }
                                 LOG.info("Bascule automatique HLS (sous-manifeste) : %s → %s", active_sid, alt_sid)
                                 return True
-                            except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
+                            except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as alt_exc:
+                                session.trace("upstream", "refused" if isinstance(alt_exc, HTTPError) else "network",
+                                              source=alt_sid, provider=provider, status=getattr(alt_exc, "code", None))
                                 continue
             self.hls_manifest(url, session, head_only=head_only)
         else:
@@ -3519,6 +3659,11 @@ def main() -> None:
             api, tunnel.current(), streams, devices=devices, store=store, epg=epg,
             guard=access.current_guard(), backup_mgr=backups.current(),
         )
+    from .telemetry import Journal, Monitor
+    streams.journal = Journal(config.data_dir)
+    monitor = Monitor(api, streams, streams.journal)
+    streams.monitor = monitor
+    monitor.thread.start()
     # Préchargement du catalogue pour que la première ouverture soit rapide.
     threading.Thread(target=_warmup, args=(api,), daemon=True).start()
     start_catalog_preparation(api, config, store,
@@ -3537,6 +3682,7 @@ def main() -> None:
             hub_inst.close_all()
         if streams is not None:
             streams.close_all()
+        monitor.close()
         hls_inst = getattr(server.RequestHandlerClass, "hls", None)
         if hls_inst is not None and getattr(hls_inst, "pool", None) is not None:
             hls_inst.pool.close_all()

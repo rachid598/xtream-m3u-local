@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.3.1] — 2026-12-26
+
+### Stabilité et journal de lecture
+- Relevé par abonnement chaque minute, partagé par tous les écrans. L’accueil distingue les lectures du serveur, le compteur fournisseur et l’écart non identifié au moment du relevé. Les erreurs et relevés anciens sont signalés. Le test d’abonnement lit le bon compteur.
+- Journal local exportable par abonnement avec heures, états du serveur, refus HTTP, délais de transfert, changements de source et indices de reprise. Écriture en arrière-plan, taille et durée limitées. Aucune adresse, aucun nom ni code d’accès dans ce nouveau journal.
+- HLS détecte les listes immobiles malgré le renouvellement des signatures. Une pause du lecteur sans nouveau fragment est signalée séparément. Les liens périmés et les anciennes versions ne peuvent plus alimenter une session hors quota. Les secours restent soumis à la playlist, aux exclusions et aux places autorisées.
+- Format réel affiché pour le direct et dans l’historique. Préférence MPEG-TS facultative par appareil Xtream, sans modification des playlists ni des réglages existants.
+
 ## [4.3.0] — 2026-12-26
 
 ### Secours intelligents

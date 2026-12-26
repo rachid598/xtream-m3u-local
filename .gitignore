@@ -13,3 +13,7 @@ node_modules/
 *.zip
 # Exports du catalogue (Réglages → Sauvegarde & Exports) : ne pas publier
 chaines-tous-abonnements-*
+
+# Journal et exports de diagnostic locaux
+lecture.sqlite3*
+lecture-abonnement-*.json
