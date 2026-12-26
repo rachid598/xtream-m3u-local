@@ -75,7 +75,11 @@ main:focus { outline: 0; }
 .nav a svg { width: 20px; height: 20px; }
 .nav a:hover { color: var(--ink); background: var(--card2); }
 .nav a[aria-current] { background: var(--acc-soft); color: var(--acc); }
-.space { display: flex; align-items: center; gap: 8px; color: var(--soft); }
+.space { display: flex; align-items: center; gap: 8px; color: var(--soft); min-width: 0; }
+.space select { min-width: 0; }
+@media (max-width: 440px) {
+  .space > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
 
 main { max-width: 1240px; margin: 0 auto; padding: 28px 32px 120px; display: flex; flex-direction: column; gap: 32px; }
 main.narrow { max-width: 980px; }
@@ -325,7 +329,7 @@ details.tv .num { min-width: 34px; color: var(--soft); }
   .pane { position: static; }
 }
 @media (max-width: 760px) {
-  .top { padding: 8px 16px; justify-content: space-between; }
+  .top { padding: 8px 16px; gap: 12px; justify-content: space-between; }
   .nav { position: fixed; z-index: 7; left: 0; right: 0; bottom: 0; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--card); box-shadow: 0 -1px 0 var(--line), 0 -14px 30px -20px rgba(8, 13, 38, .6); }
   .nav a { flex: 1; flex-direction: column; justify-content: center; gap: 2px; min-height: 54px; padding: 0; font-size: 13px; }
   .nav a svg { width: 24px; height: 24px; }

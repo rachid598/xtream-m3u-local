@@ -35,6 +35,15 @@ try {
   assert.match(await panel.innerText(), /Version 2 sur 2.*1 changement de flux.*Son absent/);
   assert.equal(await page.locator('#home-title').innerText(), 'Direct repris');
   const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+  const space = page.locator('#space-select');
+  await space.evaluate(el => el.add(new Option('Abonnement de secours avec un nom très long', 'test')));
+  for (const width of [320, 390, 600]) {
+    await page.setViewportSize({width, height: 844});
+    assert.ok(await fits());
+    assert.ok(await space.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+  }
+  await space.evaluate(el => el.options[el.options.length - 1].remove());
+  await page.setViewportSize({width: 390, height: 844});
   assert.ok(await fits());
   if (process.argv[3]) await page.screenshot({path: process.argv[3]});
   status.streams = [];

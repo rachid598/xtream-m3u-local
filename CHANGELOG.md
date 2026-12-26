@@ -11,6 +11,7 @@ Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage s
 - Dans « Voir comme sur la TV », ouvrir une chaîne pour lire les sources prévues, y compris les secours du même abonnement.
 
 ### Corrections
+- Adapter le sélecteur d’espace aux abonnements dont le nom dépasse la largeur d’un téléphone.
 - Si le fournisseur répond avec succès mais ne donne aucun octet au démarrage, essayer le secours avant de déconnecter la TV.
 - Conserver les paquets MPEG-TS fragmentés au démarrage et lors d’une reprise. Une réponse de longueur connue ne limite plus le direct récupérable à la première connexion.
 - Plafonner l’attente apprise lors des silences du fournisseur en respectant les délais explicites plus longs.
