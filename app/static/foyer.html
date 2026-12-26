@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Xtream M3U Local</title>
+<link rel="icon" href="/static/marque.svg" type="image/svg+xml">
+<link rel="preload" href="/static/vendor/figtree.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/nouvelle.css">
+<link rel="stylesheet" href="/static/foyer.css">
+</head>
+<body>
+<a class="skip" href="#main">Aller au contenu</a>
+<header class="top">
+  <a class="brand" href="#accueil"><img src="/static/marque.svg" alt="" width="34" height="34"><span>Xtream <b>M3U</b></span></a>
+  <nav class="nav" aria-label="Navigation principale" id="nav">
+    <a href="#accueil" data-nav="accueil"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg><span>Accueil</span></a>
+    <a href="#personnes" data-nav="personnes"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c1-4 4-6 8-6s7 2 8 6"/></svg><span>Personnes</span></a>
+    <a href="#playlists" data-nav="playlists"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Chaînes</span></a>
+    <a href="#abonnements" data-nav="abonnements"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="15" rx="3"/><path d="M2 10h20M6 15h4"/></svg><span>Abonnements</span></a>
+  </nav>
+  <a class="fx-gear" href="#reglages" data-nav="reglages" aria-label="Réglages"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg></a>
+  <label class="space" id="space" hidden><span>Espace</span><select id="space-select"></select></label>
+</header>
+<main id="main" tabindex="-1"><p class="muted loading">Chargement…</p></main>
+<div class="savebar" id="savebar" hidden>
+  <span>Modifications non enregistrées</span>
+  <div class="row"><button type="button" class="btn" id="save-cancel">Annuler</button><button type="button" class="btn main" id="save-ok">Enregistrer</button></div>
+</div>
+<dialog id="dialog" aria-labelledby="dialog-title"><form method="dialog" id="dialog-form">
+  <div class="dlg-head"><h2 id="dialog-title"></h2><button type="button" class="icon" id="dialog-x" aria-label="Fermer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+  <div id="dialog-body"></div>
+  <div class="dlg-foot" id="dialog-foot"></div>
+</form></dialog>
+<div id="toasts" aria-live="polite"></div>
+<noscript><p class="muted">Cette interface a besoin de JavaScript.</p></noscript>
+<script src="/static/nouvelle-playlist.js"></script>
+<script src="/static/nouvelle-reglages.js"></script>
+<script src="/static/nouvelle-personnes.js"></script>
+<script src="/static/nouvelle-journal.js"></script>
+<script src="/static/foyer.js"></script>
+<script src="/static/nouvelle.js"></script>
+</body>
+</html>

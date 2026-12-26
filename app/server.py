@@ -1488,7 +1488,15 @@ class Handler(BaseHTTPRequestHandler):
             saved = self.emulator.saved_for({"playlist": scope[0]})
             if saved.get("uhd") == "normal":
                 last.clear()
-        return secours.prioritize(primary, candidates, secours.provider_hosts(self.api), last=last, cooled=cooled)
+        ordered = secours.prioritize(primary, candidates, secours.provider_hosts(self.api), last=last, cooled=cooled)
+        if scope:
+            from .foyer import route, source
+            preference = route(getattr(self, "request_device", None))
+            if preference:
+                ranks = {p: i for i, p in enumerate(preference)}
+                ordered.sort(key=lambda sid: (sid in cooled, sid in last, source(sid) == source(primary),
+                                              ranks.get(source(sid), len(ranks))))
+        return ordered
 
     def _live_order(self, ids, names, device, adaptive):
         """Même politique en TS et HLS. L'émulateur a déjà traité les épingles et le profil qualité."""

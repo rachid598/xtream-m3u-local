@@ -495,6 +495,7 @@
 
   // ------------------------------------------------------------- données
   async function loadBase() {
+    if (foyer) await foyer.load();
     const [status, playlists, devices, people] = await Promise.allSettled([request('/api/status'), request('/api/playlists'), request('/api/devices'), request('/api/people')]);
     if (status.status === 'fulfilled') {
       // Le nombre de connexions ne vient qu'avec loadAccounts : gardé jusque-là.
@@ -513,7 +514,7 @@
     $('space-select').replaceChildren(...state.profiles.map((p) => h('option', { value: p.id, text: p.name, selected: p.id === state.profile })));
   }
   /** « Personnes » montre tout le monde : le choix de l'espace n'y sert à rien. */
-  function showSpaces() { $('space').hidden = state.profiles.length < 2 || VIEWS[route().view] === 'personnes'; }
+  function showSpaces() { $('space').hidden = Boolean(foyer) || state.profiles.length < 2 || VIEWS[route().view] === 'personnes'; }
   async function loadAccounts() {
     try {
       const status = await request('/api/status?account=1');
@@ -537,7 +538,8 @@
       state.streams = next;
       // Ne pas redessiner sous les doigts : seules les zones « en direct » sont mises à jour.
       if (route().view === 'accueil' && $('home-title')) { renderHomeStatus(); renderNow(); }
-      if (VIEWS[route().view] === 'personnes') people.refresh();
+      if (foyer) foyer.live();
+      else if (VIEWS[route().view] === 'personnes') people.refresh();
       for (const d of state.devices) { const node = $(`dev-state-${d.id}`); if (node) showDeviceState(node, d); }
     }
     streamTimer = setTimeout(pollStreams, 5000);
@@ -588,6 +590,7 @@
       if (a.dataset.nav === VIEWS[view]) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
     showSpaces();
+    if (foyer && foyer.render(view, arg)) return;
     ({ accueil: renderHome, playlists: renderPlaylists, playlist: () => renderEditor(arg), personnes: people.render, personne: () => people.renderOne(arg), programme: () => renderGuide(arg), reglages: () => renderSettings(arg) })[view]();
   }
   /** Petite apparition, seulement en changeant d'écran (jamais quand un écran se met à jour). */
@@ -1192,10 +1195,12 @@
     location.hash = placeOf(created);
   }
   async function deviceMenu(d) {
-    const owner = people.ownerOf(d.id);
+    const owner = !foyer && people.ownerOf(d.id);
     const f = {
       name: h('input', { type: 'text', value: d.name, maxlength: '60' }),
-      playlist: h('select', {}, playlistOptions(d.playlist || '')),
+      playlist: h('select', {}, foyer && d.playlist
+        ? choices(state.playlists.map((p) => [p.slug, p.name]).concat(state.playlists.some((p) => p.slug === d.playlist) ? [] : [[d.playlist, 'Liste retirée']]), d.playlist)
+        : playlistOptions(d.playlist || '')),
       max_connections: h('select', {}, choices([[0, 'Selon l’abonnement'], [1, '1 écran'], [2, '2 écrans'], [3, '3 écrans'], [4, '4 écrans'], ...(Number(d.max_connections) > 4 ? [[d.max_connections, `${d.max_connections} écrans`]] : [])], d.max_connections || 0)),
       priority: h('select', {}, choices([['high', 'Haute : jamais coupée'], ['normal', 'Normale'], ['low', 'Basse : laisse sa place']], d.priority || 'normal')),
       preferred_format: h('select', {}, choices([['', 'Choix du lecteur'], ['ts', 'MPEG-TS en priorité']], d.preferred_format || '')),
@@ -1315,6 +1320,11 @@
   const lists = window.NouvellePlaylist(tools);
   const settings = window.NouvelleReglages(tools);
   const people = window.NouvellePersonnes(tools);
+  const foyer = window.XtreamFoyer ? window.XtreamFoyer({
+    ...tools, settings, playbackPanel, playlistCards, newPlaylist, deviceMenu, deviceState, lastIncident,
+    loadAccounts, storage, applyTheme, selectTab, loadCovers,
+  }) : null;
+  if (foyer) Object.assign(VIEWS, { abonnements: 'abonnements', ajouter: 'personnes', attribution: 'abonnements', connexion: 'abonnements' });
 
   // ----------------------------------------------------------- démarrage
   $('dialog-x').addEventListener('click', () => closeDialog(null));
@@ -1355,6 +1365,9 @@
     loadCovers();
     // Les chaînes sont chargées d'avance : l'écran de choix s'ouvre sans attendre.
     if (!state.offline) loadCatalog('live', scopeOf(state.draft)).catch(() => {});
-    loadAccounts().then(() => { if (['accueil', 'reglages', 'personnes', 'personne'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') { renderHomeStatus(); renderNow(); } else if (!route().arg || route().view === 'personne') render(); } });
+    loadAccounts().then(() => {
+      if (foyer) { foyer.live(); if (route().view === 'abonnements' && !$('dialog').open) render(); return; }
+      if (['accueil', 'reglages', 'personnes', 'personne'].includes(route().view) && !$('dialog').open) { if (route().view === 'accueil') { renderHomeStatus(); renderNow(); } else if (!route().arg || route().view === 'personne') render(); }
+    });
   });
 })();

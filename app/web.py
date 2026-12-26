@@ -32,7 +32,11 @@ from .vod import SeriesCache
 
 LOG = logging.getLogger("xtream-m3u-local.web")
 STATIC_DIR = Path(__file__).with_name("static")
+from . import foyer
+
 STATIC_FILES = {
+    "/static/foyer.css": ("foyer.css", "text/css; charset=utf-8"),
+    "/static/foyer.js": ("foyer.js", "text/javascript; charset=utf-8"),
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -245,14 +249,20 @@ class WebHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parts.query)
         if path in STATIC_FILES:
             name, ctype = STATIC_FILES[path]
-            if name == "index.html" and self.wants_new_ui(qs.get("ui", [""])[0]):
-                name = "nouvelle.html"
+            forced = qs.get("ui", [""])[0]
+            if name == "index.html" and (forced == "5" or self.wants_new_ui(forced)):
+                name = "foyer.html" if forced == "5" or (forced != "2" and foyer.enabled()) else "nouvelle.html"
             try:
                 return self.output(200, (STATIC_DIR / name).read_bytes(), ctype, cacheable=True)
             except OSError:
                 return self.json(500, {"error": "Fichier d'interface manquant"})
         if path.startswith("/logo/") and logos.serve(self, path, head_only=self.command == "HEAD"):
             return
+        if path == "/api/foyer":
+            state = foyer.current()
+            return self.json(200, {"enabled": state.get("enabled", False), "revision": state.get("revision", 0),
+                                   "individual": state.get("individual", []),
+                                   "labels": state.get("labels", {}), "routes": state.get("routes", {})})
         if path == "/api/status":
             return self.json(200, self.status(include_account=qs.get("account", [""])[0] == "1"))
         if path == "/api/playlists":
@@ -653,6 +663,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     settings.set_mixable(index, False)   # numéro réutilisable : pas de réglage hérité
                     settings.set_aux(index, False)
                     settings.clear_reservations_for(index)
+                    foyer.register(index, False)
                 self.reload_providers()
                 self._auto_backup()
                 return self.json(200, {"deleted": True})
@@ -689,6 +700,7 @@ class WebHandler(BaseHTTPRequestHandler):
                                   user_agent=agent)
                 if settings.current() is not None:
                     settings.set_mixable(entry["index"], bool(body.get("mixable")))
+                    foyer.register(entry["index"], body.get("individual") is True and not body.get("mixable"))
                     if "aux" in body:
                         settings.set_aux(entry["index"], bool(body.get("aux")))
                     self._apply_sharing(entry["index"], body, people, probed_max)
@@ -1457,6 +1469,19 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         self._copy_before()
         path = urlsplit(self.path).path
+        if path == "/api/foyer":
+            body = self.read_payload()
+            if body is None:
+                return
+            try:
+                ids = [row["id"] for row in sources(self.api, self.config)]
+                self._backup_mgr().before_change(self.store, self.devices)
+                result = foyer.write(body, self.devices, self.store, self.api, self.config, ids)
+            except (InvalidDevice, ValueError) as exc:
+                return self.json(400, {"error": str(exc)})
+            except Exception:
+                return self.json(500, {"error": "Vérification ou enregistrement impossible. Vérifie le catalogue et les sauvegardes."})
+            return self.json(200, result)
         if path == "/api/epg/refresh":
             return self.refresh_epg()
         if path == "/api/playlists/preview":

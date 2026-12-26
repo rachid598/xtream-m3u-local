@@ -98,6 +98,27 @@ def _seats(value) -> dict[str, list[dict]]:
     return result
 
 
+def _foyer(value):
+    """Copie indépendante, y compris au retour d'une sauvegarde complète."""
+    if not isinstance(value, dict):
+        return {}
+    labels = value.get("labels")
+    routes = value.get("routes")
+    if not isinstance(labels, dict) or not isinstance(routes, dict):
+        return {}
+    return {
+        "enabled": value.get("enabled") is True,
+        "individual": _indices(value.get("individual")),
+        "revision": value["revision"] if type(value.get("revision")) is int else 0,
+        "labels": {k: v[:40] for k, v in labels.items() if isinstance(v, str) and DEVICE_RE.fullmatch(k)},
+        "routes": {k: {"playlist": r["playlist"], "order": list(r["order"])}
+                   for k, r in routes.items() if DEVICE_RE.fullmatch(k) and isinstance(r, dict)
+                   and isinstance(r.get("playlist"), str) and r["playlist"]
+                   and isinstance(r.get("order"), list)
+                   and all(isinstance(s, str) and s in tuple("123456789") for s in r["order"])},
+    }
+
+
 def _people(value, seats: dict[str, list[dict]]) -> list[dict]:
     """Toutes les personnes, avec ou sans connexion réservée : ``[{"name": "Léa", "devices": ["a1b2"]}]``.
 
@@ -166,6 +187,8 @@ class Settings:
             # Réservations de connexions (Option B garantie souple) par abonnement multi-connexions.
             values["reservations"] = _reservations(data.get("reservations"))
             values["seats"] = _seats(data.get("seats"))
+            if data.get("foyer"):
+                values["foyer"] = _foyer(data["foyer"])
             values["people"] = _people(data.get("people"), values["seats"])
             values["public_hosts"] = _hosts(data.get("public_hosts"))
             try:
@@ -185,6 +208,8 @@ class Settings:
 
     def update(self, changes: dict) -> dict:
         values = {**self.get(), **{k: bool(v) for k, v in changes.items() if k in DEFAULTS}}
+        if "foyer" in changes:
+            values["foyer"] = _foyer(changes["foyer"])
         if "mixable" in changes:
             values["mixable"] = _indices(changes["mixable"])
         if "aux_providers" in changes:

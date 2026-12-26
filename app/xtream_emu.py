@@ -236,7 +236,8 @@ class XtreamEmulator:
         if q_prof and len(ordered) > 1 and not item.get("pinned_stream"):
             names = {sid: (self.api.lookup("live", sid) or {}).get("name", "") for sid in ordered}
             ordered = order_by_quality_profile(ordered, names, q_prof)
-        return ordered, bool(saved.get("adaptive_failover"))
+        from .foyer import filter_plan
+        return filter_plan(device, ordered, saved, self.api, item), bool(saved.get("adaptive_failover"))
 
     def response_signature(self, device: dict, kind: str, *, base: str = "", api_epg_ids: bool = False) -> tuple:
         """Signature d'invalidation pour le cache RAM pré-compressé de ``player_api.php``."""

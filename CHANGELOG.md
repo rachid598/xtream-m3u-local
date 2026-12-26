@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.0] — 2026-12-26
+
+- Vue foyer sur demande avec quatre rubriques, activité du direct et occupation par abonnement. Ouvrir `/?ui=5` puis Réglages pour la choisir sur ce serveur. `/?ui=2` reste disponible.
+- Une personne peut regrouper plusieurs TV sans déplacer leurs listes ni leurs réservations. Les noms de la vue foyer sont distincts des titulaires des réservations classiques.
+- Sources du direct sélectionnables par appareil depuis Personnes ou Abonnements. Une attribution vérifie que le catalogue conserve au moins une source pour chaque chaîne. Le choix du direct ne modifie ni les films ni les séries.
+- Un nouvel abonnement ajouté dans la vue foyer ne complète aucune TV automatiquement. Les listes qui autorisent le mélange et les secours hors catégorie peuvent l'utiliser sur les TV explicitement choisies.
+- Utiliser les copies complètes du serveur pour sauvegarder le classement et les règles. Revenir à la présentation précédente conserve les préférences de lecture. Pour annuler ces préférences, choisir « Reprendre les règles de la playlist » sur la TV concernée.
+
 ## [4.3.2] — 2026-12-26
 
 - En direct MPEG-TS, une demande de flux complet `Range: bytes=0-` bénéficie aussi du tampon et de la reprise du direct lorsque le partage est actif. Les lectures partielles, les films et le HLS conservent leur traitement.

@@ -34,7 +34,7 @@ jobs:
       - name: Tests unitaires (faux fournisseur Xtream local)
         run: python -m unittest discover -s tests -t . -v
       - name: Vérification de la syntaxe JavaScript
-        run: node --check app/static/app.js
+        run: for file in app/static/*.js; do node --check "$file" || exit 1; done
       - name: Aucun identifiant réel dans le dépôt
         run: |
           ! git grep -nIE '[?&](username|password)=[A-Za-z0-9]{6,}' -- ':!tests' ':!*.md' || { echo "Identifiant suspect"; exit 1; }
@@ -102,6 +102,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          # Le canal stable ne suit jamais une publication de test par tag.
+          flavor: latest=false
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ steps.version.outputs.value }},enable={{is_default_branch}}
