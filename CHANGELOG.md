@@ -2,6 +2,15 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.3.0] — 2026-12-26
+
+### Secours intelligents
+- Avec la bascule activée, le serveur cherche une autre source dans le groupe ou, sur option, dans les autres catégories des abonnements autorisés. Il privilégie un autre serveur à disponibilité comparable, puis un autre abonnement. Les réservations et les exclusions restent prioritaires.
+- Certaines variantes d’écriture peuvent fournir un secours si le guide de la cible confirme la chaîne et si l’édition correspond. Les groupes, numéros, favoris et identifiants visibles restent inchangés.
+- Les lectures associées à un appareil recalculent leurs sources en TS, HLS et Xtream. Les anciennes adresses, la mémoire des bascules et le partage entre écrans ne peuvent plus ajouter une version hors de la sélection autorisée. Un code d’appareil invalide est refusé, même en local.
+- « Voir comme sur la TV » affiche la couverture des groupes perso ou, à défaut, du direct. Filtres par type de secours et indication des versions temporairement écartées.
+- Aucun changement du format de sauvegarde. Aucun test de flux en arrière-plan.
+
 ## [4.2.1] — 2026-12-26
 
 ### Suivi du direct

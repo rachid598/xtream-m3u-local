@@ -329,7 +329,7 @@ window.NouvellePlaylist = (ui) => {
       check('clean_names', 'Noms courts', 'Affiche « TF1 » au lieu de « FR: TF1 FHD ».'),
       check('dedupe', 'Une seule fois chaque chaîne', 'Garde la meilleure version et cache les doublons.', false, (on) => { if (!on) d.failover = false; again(); }),
       check('failover', 'Changer de version si une chaîne coupe', 'Passe tout seul à une autre version de la même chaîne.', false, (on) => { if (on) d.dedupe = true; else d.failover_any_category = false; again(); }),
-      d.failover ? check('failover_any_category', 'Chercher aussi dans les catégories non cochées', 'Plus de versions de secours, sans les afficher dans la playlist.') : null,
+      d.failover ? check('failover_any_category', 'Chercher aussi dans les catégories non cochées', 'Seulement sur les abonnements autorisés pour cette playlist. Les chaînes exclues restent écartées.') : null,
       d.failover ? check('adaptive_failover', 'Éviter un moment les versions qui coupent', 'Une version instable est mise de côté de 30 minutes à 2 heures.') : null,
       ui.multi() && partners.length ? h('label', { class: 'opt' }, h('span', {}, h('strong', { text: 'Compléter avec mes autres abonnements' }), h('small', { text: `Ajoute les chaînes de ${partners.map((p) => p.name).join(', ')}.` })),
         h('input', { type: 'checkbox', checked: ui.isMixed(d), onchange: (e) => { d.provider = state.profile; d.mix = e.target.checked; changed(); } })) : null,

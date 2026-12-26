@@ -1321,6 +1321,13 @@ class WebHandler(BaseHTTPRequestHandler):
         query = normalize(str(body.get("preview_query") or ""))
         only_kind = body.get("preview_kind", "all")
         only_group = body.get("preview_group")
+        # Compter avant la limite d'affichage, sans recompter les favoris.
+        coverage = None
+        focus = body.get("preview_coverage")
+        if body.get("preview_sources") and saved.get("failover"):
+            custom = any(gid.startswith(CUSTOM_PREFIX) for _, gid in entries)
+            coverage = {"custom": custom, "total": 0, "missing": 0, "same": 0, "other": 0}
+            health = getattr(self.streams, "health", None)
         offset = body.get("preview_offset", 0) if only_group is not None else 0
         if not isinstance(offset, int) or offset < 0 or only_kind not in ("all", "live", "vod", "series"):
             return self.json(400, {"error": "Filtre d’aperçu invalide"})
@@ -1328,6 +1335,17 @@ class WebHandler(BaseHTTPRequestHandler):
         for item, gid in ordered:
             kind = item.get("kind", "live")
             ui_kind = "vod" if kind == "movie" else ("series" if kind == "series" else "live")
+            if coverage is not None:
+                status = ""
+                if ui_kind == "live" and gid != FAVORITES_GROUP and (not custom or gid.startswith(CUSTOM_PREFIX)):
+                    main = self.api.provider_of(item.get("pinned_stream") or item["stream_id"])
+                    alternatives = item.get("alternates") or ()
+                    status = ("missing" if not alternatives else
+                              "other" if any(self.api.provider_of(s) != main for s in alternatives) else "same")
+                    coverage["total"] += 1
+                    coverage[status] += 1
+                if focus in ("missing", "same", "other") and status != focus:
+                    continue
             if only_group is not None and gid != only_group:
                 continue
             if only_kind != "all" and ui_kind != only_kind:
@@ -1367,6 +1385,8 @@ class WebHandler(BaseHTTPRequestHandler):
                              "name": (self.api.lookup("live", sid) or {}).get("name") or item["name"]}
                             for sid in ids
                         ]
+                        if health:
+                            row["cooldown"] = [health.quarantined_seconds(sid) for sid in ids]
                     if item.get("archive"):
                         row["archive"] = item["archive"]
                     if item.get("epg_id") or item.get("epg_prefer_external") or item.get("epg_manual"):
@@ -1378,6 +1398,8 @@ class WebHandler(BaseHTTPRequestHandler):
         counts["groups"] = len(grouped)
         result = {"counts": counts, "groups": list(grouped.values()),
                   "matches": sum(g["total"] for g in grouped.values())}
+        if coverage is not None:
+            result["coverage"] = coverage
         if body.get("preview_live_ids"):
             # Chaînes du direct dans l'ordre affiché sur la TV, une seule fois chacune (numérotation).
             result["live_ids"] = list(dict.fromkeys(item["stream_id"] for item, gid in ordered

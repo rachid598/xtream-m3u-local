@@ -1051,20 +1051,38 @@
   async function showTv() {
     const box = h('div', {}, h('p', { class: 'muted', text: 'Calcul du résultat…' }));
     openDialog('Comme sur la TV', box);
+    const draft = payload();
+    await renderTv(box, draft);
+  }
+
+  async function renderTv(box, draft, filter = '') {
+    box.replaceChildren(h('p', { class: 'muted', text: 'Calcul des sources autorisées…' }));
     let data;
-    try { data = await request('/api/playlists/preview', 'POST', { ...payload(), preview_sources: true }); } catch (error) { box.replaceChildren(h('p', { class: 'note bad', text: error.message })); return; }
-    if (!data.groups.length) { box.replaceChildren(h('p', { class: 'muted', text: 'La playlist est vide.' })); return; }
+    try { data = await request('/api/playlists/preview', 'POST', { ...draft, preview_sources: true, preview_coverage: filter }); } catch (error) { box.replaceChildren(h('p', { class: 'note bad', text: error.message }), btn('Réessayer', () => renderTv(box, draft, filter))); return; }
+    if (!data.groups.length && !filter) { box.replaceChildren(h('p', { class: 'muted', text: 'La playlist est vide.' })); return; }
+    const c = data.coverage;
+    const toggle = (key, title) => btn(`${title} (${nf(c[key])})`, () => renderTv(box, draft, key),
+      filter === key ? 'primary' : '', { disabled: !c[key] || filter === key, 'aria-pressed': String(filter === key) });
+    const partners = isMixed(draft) ? mixPartners().map(s => s.name) : [];
+    const accounts = [accountName(draft.provider || '1'), ...partners].filter(Boolean).join(' · ');
     function tvChannel(it) {
       if (!it.sources) return h('span', { text: it.name });
       const count = it.sources.length - 1;
       return h('details', { class: 'tv-sources' },
         h('summary', {}, h('span', { text: it.name }), h('span', { class: 'muted small', text: count ? plural(count, 'secours', 'secours') : 'Aucun secours' })),
-        it.sources.map((v, i) => h('p', { class: 'small', text: `${i ? 'Secours ' + i : 'Prévue'} · ${sourceLine(v.provider, v.name)}` })));
+        it.sources.map((v, i) => {
+          const wait = it.cooldown?.[i];
+          return h('p', { class: 'small', text: `${i ? 'Secours ' + i : 'Prévue'} · ${sourceLine(v.provider, v.name)}${wait ? ' · écartée pour ' + Math.ceil(wait / 60) + ' min' : ''}` });
+        }));
     }
-    box.replaceChildren(h('p', { class: 'muted', text: `${totals(data.counts)} dans ${plural(data.groups.length, 'groupe', 'groupes')}` }),
-      ...(data.counts.live ? [h('p', { class: 'small', text: state.draft.failover
-        ? `${nf(data.counts.backups)} sur ${nf(data.counts.live)} avec secours. Ouvre une chaîne pour voir ses sources prévues. Leur disponibilité peut varier.`
-        : 'Changement automatique désactivé.' })] : []),
+    box.replaceChildren(...(c?.total ? [
+      h('strong', { text: `${nf(c.total - c.missing)} sur ${nf(c.total)} avec secours${c.custom ? ' dans les groupes perso' : ' en direct'}` }),
+      h('p', { class: 'muted small', text: `${accounts ? 'Abonnements autorisés · ' + accounts + '. ' : ''}${draft.failover_any_category ? 'Les catégories non cochées de ces abonnements peuvent aussi dépanner.' : 'Secours du même groupe uniquement.'}` }),
+      h('div', { class: 'row' }, toggle('missing', 'Sans secours'), toggle('same', 'Même abonnement'), toggle('other', 'Autre abonnement'),
+        filter ? btn('Toute la playlist', () => renderTv(box, draft), 'text') : null),
+      h('p', { class: 'muted small', text: 'Une chaîne dans deux groupes compte deux fois. Ouvre une chaîne pour voir les sources prévues. La disponibilité se vérifie en lecture.' }),
+    ] : data.counts.live ? [h('p', { class: 'small', text: 'Changement automatique désactivé.' })] : []),
+      h('p', { class: 'muted', text: filter ? `${plural(data.matches, 'résultat', 'résultats')}` : `${totals(data.counts)} dans ${plural(data.groups.length, 'groupe', 'groupes')}` }),
       ...data.groups.map((g, i) => h('details', { class: 'tv', open: i === 0 }, h('summary', {}, h('span', { text: g.name }), h('span', { class: 'muted small', text: nf(g.total) })),
         h('ul', {}, g.items.map((it) => h('li', {}, h('span', { class: 'num', text: it.num ? String(it.num) : '' }), tvChannel(it))),
           g.total > g.items.length ? h('li', { class: 'muted', text: `et ${nf(g.total - g.items.length)} de plus` }) : null))));

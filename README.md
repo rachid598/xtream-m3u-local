@@ -1,5 +1,23 @@
 # Xtream M3U Local
 
+### Vérifier les secours depuis la version 4.3
+
+Dans **Playlists → ta liste → Voir comme sur la TV**, choisis **Sans secours**, **Même abonnement**
+ou **Autre abonnement**. Déplie la chaîne pour voir les versions prévues. Le compteur porte sur les groupes
+perso quand il y en a, sinon sur le direct. Une chaîne dans deux groupes compte deux fois. L’aperçu
+ne lance aucune lecture et n’enregistre aucune modification.
+
+Avec **Changer de version si une chaîne coupe**, le serveur privilégie une source disponible chez un autre
+fournisseur. Deux abonnements peuvent dépendre du même serveur. Le nom d’hôte aide au classement,
+sans garantir des infrastructures indépendantes. Les versions temporairement écartées passent en dernier.
+
+Pour chaque personne, associe sa playlist à ses appareils et utilise ses identifiants Xtream ou son lien
+avec code. Les secours restent dans la sélection de cette playlist. Le mélange doit être permis par
+la playlist et par l’abonnement complémentaire. L’option **Chercher aussi dans les catégories non cochées**
+élargit uniquement les catégories de ces abonnements. Les exclusions restent en vigueur.
+Les liens généraux sans profil conservent leur accès au catalogue complet. Un ancien code invalide
+est refusé et le lecteur doit alors actualiser sa playlist avec le code en vigueur.
+
 ### Suivre une coupure depuis la version 4.2.1
 
 Sur **Accueil**, laisse la chaîne jouer. La carte de l’écran indique la source en cours et l’abonnement.

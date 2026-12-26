@@ -243,6 +243,11 @@ def mixable() -> set[str] | None:
     return {str(i) for i in _SETTINGS.get()["mixable"]}
 
 
+def mix_signature() -> tuple | None:
+    allowed = mixable()
+    return None if allowed is None else tuple(sorted(allowed))
+
+
 def aux_providers() -> set[str]:
     """Abonnements servant de complément / secours plutôt que d'espace membre séparé."""
     if _SETTINGS is None:

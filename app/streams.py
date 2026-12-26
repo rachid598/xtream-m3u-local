@@ -112,6 +112,7 @@ class StreamSession:
         # Le fournisseur essayé peut changer avant la première donnée. Ne pas le confondre
         # avec le dernier qui a réellement fourni un bloc TS ou une liste de lecture HLS.
         self.versions = [self.item_id]
+        self.playback_scope: tuple | None = None  # playlist, chaîne demandée et versions autorisées
         self.source_names: dict[str, str] = {}
         self.previous_source = ""
         self.previous_provider = ""
@@ -834,7 +835,8 @@ class StreamManager:
     # ------------------------------------------------------------- public
     def acquire(self, *, kind: str, item_id: str, client: str, provider: str = "1", label: str = "",
                 virtual: bool = False, device: str = "", priority: str = "normal", device_id: str = "",
-                consumer_profile: str = "", max_connections: int = 0) -> StreamSession:
+                consumer_profile: str = "", max_connections: int = 0,
+                playback_scope: tuple | None = None) -> StreamSession:
         """Réserve une connexion fournisseur pour une lecture ; coupe une autre lecture si nécessaire."""
         provider = str(provider)
         caller = str(consumer_profile or provider)
@@ -847,7 +849,8 @@ class StreamManager:
                 raise EvictedRecently()
             if virtual:
                 for s in self._sessions.values():
-                    if s.virtual and s.key == key and not s.cancelled.is_set():
+                    if (s.virtual and s.key == key and not s.cancelled.is_set()
+                            and s.playback_scope == playback_scope):
                         s.touch()
                         return s
             # Même appareil, même contenu (avance rapide, reconnexion) : on remplace l'ancienne connexion.
@@ -972,6 +975,7 @@ class StreamManager:
             session = StreamSession(kind=kind, item_id=item_id, client=client, provider=provider,
                                     label=label, virtual=virtual, device=device, priority=priority,
                                     device_id=device_id, consumer_profile=caller)
+            session.playback_scope = playback_scope
             self._sessions[session.id] = session
         # Laisser le temps aux connexions coupées de se fermer avant d'en ouvrir une nouvelle.
         for victim in evicted:
@@ -1025,7 +1029,8 @@ class StreamManager:
         self._record(session)
 
     def try_join_hls(self, item_id: str, *, client: str, device: str = "", priority: str = "normal",
-                     device_id: str = "", consumer_profile: str = "") -> StreamSession | None:
+                     device_id: str = "", consumer_profile: str = "",
+                     playback_scope: tuple | None = None) -> StreamSession | None:
         """Rejoint une session HLS virtuelle active pour la même chaîne (partage multi-écrans HLS)."""
         key_id = str(item_id)
         if self.in_cooldown(client, device, "hls", key_id):
@@ -1035,6 +1040,7 @@ class StreamManager:
             self._expire()
             for session in self._sessions.values():
                 if (session.virtual and session.kind == "hls" and session.item_id == key_id
+                        and session.playback_scope == playback_scope
                         and not session.cancelled.is_set() and now - session.last_activity < 20):
                     # Éviter de dupliquer le même écran déjà présent dans la session
                     with session._vlock:
@@ -1988,8 +1994,7 @@ class LiveChannelPump:
             self.upstream, self._raccord = upstream, raccord
         self.session.attach(self.force_close)
         if not same:
-            old, self.sid = self.sid, sid
-            self.hub._rename(self, old)
+            self.sid = sid
         if chunk:
             self.session.touch(len(chunk))
             self._clock.feed(chunk, time.monotonic(), 0.0)
@@ -2153,26 +2158,19 @@ class LiveHub:
         self.buffer_bytes = max(0, int(buffer_bytes))
         self.grace_seconds = max(0.0, float(grace_seconds))
         self._lock = threading.Lock()
-        self._pumps: dict[str, LiveChannelPump] = {}
+        # Plusieurs lectures du même flux peuvent avoir des droits de secours différents.
+        self._pumps: dict[int, LiveChannelPump] = {}
 
     def _remove(self, pump: LiveChannelPump) -> None:
         with self._lock:
-            if self._pumps.get(pump.sid) is pump:
-                del self._pumps[pump.sid]
-
-    def _rename(self, pump: LiveChannelPump, old: str) -> None:
-        """Le flux continue sur une autre version de la chaîne."""
-        with self._lock:
-            if self._pumps.get(old) is pump:
-                del self._pumps[old]
-                self._pumps.setdefault(pump.sid, pump)
+            self._pumps.pop(id(pump), None)
 
     def evict_idle(self, provider: str | None = None, *, except_sid: str = "") -> int:
         """Ferme immédiatement les pompes en période de grâce (0 écran) avant d'ouvrir une nouvelle lecture."""
         with self._lock:
             candidates = [
-                p for sid, p in self._pumps.items()
-                if sid != except_sid and (provider is None or p.session.provider == str(provider))
+                p for p in self._pumps.values()
+                if p.sid != except_sid and (provider is None or p.session.provider == str(provider))
             ]
         closed = []
         for pump in candidates:
@@ -2188,7 +2186,7 @@ class LiveHub:
         targets: list[tuple[LiveChannelPump, dict, bool]] = []
         idle_pumps: list[LiveChannelPump] = []
         with self._lock:
-            pumps = [p for sid, p in self._pumps.items() if sid != except_sid]
+            pumps = [p for p in self._pumps.values() if p.sid != except_sid]
         for pump in pumps:
             with pump._lock:
                 matched = [v for v in pump._viewers.values() if v["client"] == client and v["device"] == device]
@@ -2212,13 +2210,15 @@ class LiveHub:
                 pump.session.closed.wait(1.5)
 
     def try_join(self, sid: str, *, client: str, device: str = "", priority: str = "normal",
-                 device_id: str = "", consumer_profile: str = "") -> tuple[LiveChannelPump, dict] | None:
+                 device_id: str = "", consumer_profile: str = "",
+                 playback_scope: tuple | None = None) -> tuple[LiveChannelPump, dict] | None:
         """Rejoint un flux direct déjà ouvert pour ``sid`` sans consommer de connexion supplémentaire."""
         if self.streams.in_cooldown(client, device, "live", sid):
             return None
         with self._lock:
-            pump = self._pumps.get(sid)
-            if pump is None or not pump.accepting:
+            pump = next((p for p in self._pumps.values() if p.sid == sid
+                         and p.session.playback_scope == playback_scope and p.accepting), None)
+            if pump is None:
                 return None
             was_idle = pump.is_idle()
             entry = pump.subscribe(client=client, device=device, priority=priority, device_id=device_id,
@@ -2248,7 +2248,7 @@ class LiveHub:
                                primary=True, consumer_profile=consumer_profile or session.consumer_profile)
         if entry is not None:
             with self._lock:
-                self._pumps[sid] = pump
+                self._pumps[id(pump)] = pump
         return pump, entry
 
     def close_all(self) -> int:

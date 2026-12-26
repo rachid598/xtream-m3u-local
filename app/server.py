@@ -29,11 +29,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from . import __version__, access, alerts, backups, hdhr, logos, provider_store, settings, tunnel
+from . import __version__, access, alerts, backups, hdhr, logos, provider_store, secours, settings, tunnel
 from .httputil import (CancellableOpen, ResponseCache, accepts_gzip, encode_body, etag_matches, etag_of,
                        gzip_stream, loads_gently, runtime_metrics, settle_memory,
                        tune_stream_socket)
-from .builder import FAVORITES_GROUP, GROUP_PREFIX, add_favorites, display_logo, quality as channel_quality, select_items
+from .builder import (FAVORITES_GROUP, GROUP_PREFIX, UHD_QUALITY, add_favorites, display_logo,
+                      quality as channel_quality, select_items)
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
 from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
@@ -1399,6 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if received:
             self.note_failure()
+            return False  # un ancien code d'appareil ne doit pas devenir un accès local sans profil
         # Hors du réseau local, un code est toujours exigé.
         required = self.remote or bool(expected) or (self.devices is not None and self.devices.require_token)
         return not required
@@ -1418,7 +1420,62 @@ class Handler(BaseHTTPRequestHandler):
     def scoped(self) -> "dict | None":
         """Appareil dont les droits limitent la requête (``None`` : accès complet)."""
         device = self.request_device
-        return device if device and device.get("playlist") else None
+        return device if device and (device.get("playlist") or device.get("profile")) else None
+
+    def _live_plan(self, device, item_id):
+        """Les liens TS et HLS d'un appareil sont recalculés, y compris les anciens exports M3U."""
+        ids, adaptive = self.emulator.stream_plan(device, item_id, accept_pin=True)
+        if self.scoped():
+            self.playback_scope = (device.get("playlist"), device.get("profile"), item_id, tuple(ids))
+        return ids, adaptive
+
+    def _still_allowed(self, session, sid):
+        """Revalider la bascule pour tous les spectateurs, même après un changement de playlist."""
+        if not session.playback_scope:
+            return True
+        _, _, source, permitted = session.playback_scope
+        if sid not in permitted:
+            return False
+        viewers = session.as_dict()["device_ids"]
+        try:
+            devices = {d["id"]: d for d in self.devices.list()}
+        except RuntimeError:
+            return False
+        for key in viewers:
+            dev = devices.get(key)
+            if not dev or device_is_blocked(dev) or (dev.get("playlist"), dev.get("profile")) != session.playback_scope[:2]:
+                return False
+            ids, _ = self.emulator.stream_plan(dev, source, accept_pin=True)
+            if sid not in ids:
+                return False
+        return bool(viewers)
+
+    def _backup_order(self, primary, candidates, names, scope=None):
+        """Privilégier un autre fournisseur après la source réellement choisie par le lecteur."""
+        health = getattr(self.streams, "health", None)
+        cooled = {sid for sid in candidates if health and health.quarantined_seconds(sid)}
+        last = {sid for sid in candidates if channel_quality(names.get(sid, "")) == UHD_QUALITY}
+        if last and scope and scope[0]:
+            saved = self.emulator.saved_for({"playlist": scope[0]})
+            if saved.get("uhd") == "normal":
+                last.clear()
+        return secours.prioritize(primary, candidates, secours.provider_hosts(self.api), last=last, cooled=cooled)
+
+    def _live_order(self, ids, names, device, adaptive):
+        """Même politique en TS et HLS. L'émulateur a déjà traité les épingles et le profil qualité."""
+        if len(ids) < 2:
+            return ids
+        if not self.playback_scope and device.get("quality_profile"):
+            ids = order_by_quality_profile(ids, names, device["quality_profile"])
+        health = getattr(self.streams, "health", None)
+        if health is not None:
+            if adaptive:
+                # La préférence de l'appareil reste prioritaire tant que le flux est sain.
+                start = 1 if self.playback_scope else 0
+                scores = {sid: channel_quality(names[sid]) for sid in ids}
+                ids[start:] = health.reorder(ids[start:], quality_scores=scores)
+            ids = health.reorder_quarantined(ids)
+        return ids
 
     def device_allows(self, kind: str, item_id: str) -> bool:
         """Règle commune : un appareil lié à une playlist ne lit que ce qu'elle contient."""
@@ -1589,7 +1646,8 @@ class Handler(BaseHTTPRequestHandler):
                                            label=label, virtual=virtual, provider=provider,
                                            device=device.get("name", ""), priority=device.get("priority", "normal"),
                                            device_id=device.get("id", ""), consumer_profile=caller,
-                                           max_connections=int(device.get("max_connections") or 0))
+                                           max_connections=int(device.get("max_connections") or 0),
+                                           playback_scope=self.playback_scope)
             if not virtual and not session.asked_at:
                 session.asked_at = asked
             return session
@@ -1640,7 +1698,7 @@ class Handler(BaseHTTPRequestHandler):
     def _reopener(self, session, ids: list[str], *, current=lambda: 0, chosen=None):
         """Réouverture d'un direct coupé, pour ``LiveChannelPump`` : ``(cause, essai) -> (version, connexion, à appeler si réussi)``.
 
-        La même version d'abord si le fournisseur a seulement coupé, les autres ensuite. Appelée hors du thread de la TV.
+        Sur coupure, privilégier un autre fournisseur éligible. Sinon retenter la même version.
         """
         if self.config.failover_mode != "reconnect":
             return None
@@ -1649,13 +1707,18 @@ class Handler(BaseHTTPRequestHandler):
         def reopen(outcome: str, attempt: int):
             if attempt == 0:
                 now = current()
-                others = [(now + step) % len(ids) for step in range(1, len(ids))]
+                candidates = ids[now + 1:] + ids[:now]
+                ordered = self._backup_order(ids[now], candidates, session.source_names, session.playback_scope)
+                others = [ids.index(s) for s in ordered]
                 again = [now] if outcome in ("ended", "failed", "stalled") or not others else []
-                plan[:] = [*again, *others, *again, *again]
+                different = others and self.api.provider_of(ids[others[0]]) != self.api.provider_of(ids[now])
+                plan[:] = [*([] if different else again), *others, *again, *again]
             tried = False
             while plan and not session.cancelled.is_set():
                 index = plan.pop(0)
                 sid = ids[index]
+                if not self._still_allowed(session, sid):
+                    continue
                 provider = self.api.provider_of(sid)
                 if provider != session.provider and (self.busy_wait(provider) or not self.streams.move(session, provider)):
                     continue
@@ -1700,7 +1763,7 @@ class Handler(BaseHTTPRequestHandler):
             joined = self.hub.try_join(
                 track[1], client=client, device=device.get("name", ""),
                 priority=device.get("priority", "normal"), device_id=device.get("id", ""),
-                consumer_profile=caller,
+                consumer_profile=caller, playback_scope=self.playback_scope,
             )
             if joined is not None:
                 pump, entry = joined
@@ -1899,30 +1962,23 @@ class Handler(BaseHTTPRequestHandler):
         if device_is_blocked(device):
             self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=False)
             return
-        q_prof = str(device.get("quality_profile") or "").strip().lower()
-        if q_prof and len(ids) > 1:
-            ids = order_by_quality_profile(ids, names, q_prof)
+        ids = self._live_order(ids, names, device, adaptive)
         health = getattr(self.streams, "health", None)
-        if health is not None and len(ids) > 1:
-            if adaptive:
-                q_scores = {sid: channel_quality(names[sid]) for sid in ids}
-                ids = health.reorder(ids, quality_scores=q_scores)
-            else:
-                # Toujours écarter les sources explicitement mises en quarantaine (gel détecté ou bascule manuelle)
-                ids = health.reorder_quarantined(ids)
+        ids[1:] = self._backup_order(ids[0], ids[1:], names, self.playback_scope)
         providers_in_ids = [self.api.provider_of(sid) for sid in ids]
         multi_provider = len(set(providers_in_ids)) > 1
         reconnect = self.config.failover_mode == "reconnect"
         memory = self.failover_memory
         now = time.monotonic()
-        remembered = memory.get(ids[0]) if reconnect else None
+        mem_key = (ids[0], self.playback_scope) if self.playback_scope else ids[0]
+        remembered = memory.get(mem_key) if reconnect else None
         if remembered and health is not None and health.quarantined_seconds(remembered["sid"]) > 0:
-            memory.pop(ids[0], None)
+            memory.pop(mem_key, None)
             remembered = None
         if remembered and (remembered["sid"] not in ids or now >= remembered["until"]):
             if remembered["sid"] != ids[0]:
                 remembered = {"sid": ids[0], "until": now + 6 * 3600, "wait": remembered["wait"], "trial": now}
-                memory[ids[0]] = remembered
+                memory[mem_key] = remembered
             else:
                 remembered = None
         index = ids.index(remembered["sid"]) if remembered else 0
@@ -1942,7 +1998,7 @@ class Handler(BaseHTTPRequestHandler):
                     joined = self.hub.try_join(
                         candidate_sid, client=client, device=device.get("name", ""),
                         priority=device.get("priority", "normal"), device_id=device.get("id", ""),
-                        consumer_profile=caller,
+                        consumer_profile=caller, playback_scope=self.playback_scope,
                     )
                     if joined is not None:
                         break
@@ -2019,13 +2075,15 @@ class Handler(BaseHTTPRequestHandler):
             index = new
             session.active_sid = ids[new]
             session.label = names[ids[0]] + (f" → secours {new}/{len(ids) - 1} ({names[ids[new]]})" if new else "")
-            memory[ids[0]] = {"sid": ids[new], "until": time.monotonic() + ((wait_best or 6 * 3600) if new else 6 * 3600),
+            memory[mem_key] = {"sid": ids[new], "until": time.monotonic() + ((wait_best or 6 * 3600) if new else 6 * 3600),
                               "wait": wait_best, "trial": None}
 
         state["reopen"] = self._reopener(session, ids, current=lambda: index, chosen=chosen)
         try:
             while not session.cancelled.is_set():
                 sid = ids[index]
+                if tried and not self._still_allowed(session, sid):
+                    break
                 session.active_sid = sid
                 session.label = names[ids[0]] + (f" → secours {index}/{len(ids) - 1} ({names[sid]})" if index else "")
                 started = time.monotonic()
@@ -2060,7 +2118,7 @@ class Handler(BaseHTTPRequestHandler):
                 if outcome == "best":
                     LOG.info("Retour à la meilleure version de %s après %d min", ids[0], int((time.monotonic() - started) / 60))
                     if reconnect:
-                        memory[ids[0]] = {"sid": ids[0], "until": time.monotonic() + 6 * 3600, "wait": wait_best,
+                        memory[mem_key] = {"sid": ids[0], "until": time.monotonic() + 6 * 3600, "wait": wait_best,
                                           "trial": time.monotonic()}
                         break
                     index, switches = 0, 0
@@ -2068,7 +2126,7 @@ class Handler(BaseHTTPRequestHandler):
                 sid, follow = ids[index], state.pop("next", "")
                 if health is not None and outcome != "full" and follow != sid:
                     health.record_failure(sid, immediate=(outcome == "frozen"))
-                trial = memory.get(ids[0], {}).get("trial") if reconnect else (started if index == 0 and switches == 0 else None)
+                trial = memory.get(mem_key, {}).get("trial") if reconnect else (started if index == 0 and switches == 0 else None)
                 if index == 0 and trial and time.monotonic() - trial < 60 and wait_best:
                     wait_best = min(wait_best * 2, 4 * 3600)
                 switches += 1
@@ -2080,7 +2138,7 @@ class Handler(BaseHTTPRequestHandler):
                 LOG.info("Prochaine version à essayer (%s) : %s → %s", outcome, sid, ids[index])
                 if reconnect:
                     hold = wait_best if wait_best else 6 * 3600
-                    memory[ids[0]] = {"sid": ids[index], "until": time.monotonic() + (hold if index else 6 * 3600),
+                    memory[mem_key] = {"sid": ids[index], "until": time.monotonic() + (hold if index else 6 * 3600),
                                       "wait": wait_best, "trial": None}
                     # Les en-têtes HTTP peuvent précéder le premier octet. Sans donnée envoyée,
                     # le lecteur peut rester connecté pendant l'essai de la version suivante.
@@ -2090,7 +2148,7 @@ class Handler(BaseHTTPRequestHandler):
                 if index == 0:
                     time.sleep(1)
             if reconnect and index == 0 and outcome in ("client", "cancelled"):
-                memory.pop(ids[0], None)
+                memory.pop(mem_key, None)
         finally:
             if not state.get("transferred"):
                 self.streams.release(session)
@@ -2370,17 +2428,19 @@ class Handler(BaseHTTPRequestHandler):
         item_id = self.emulator.internal(item_id, device)   # identifiant court (ou copie) des lecteurs Xtream
         catalog_kind = {"live": "live", "movie": "vod", "series": "series"}[kind]
         allowed = (self.device_allows("episode", item_id) if kind == "series"
-                   else self.emulator.allows(device, catalog_kind, item_id) if device.get("playlist") else True)
+                   else self.device_allows(catalog_kind, item_id))
         if not allowed:
             return self._error(404, "Contenu absent de la playlist de cet appareil", head_only=head_only)
         ext = ext.lower()
         if kind == "live":
-            plan, adaptive = self.emulator.stream_plan(device, item_id)
-            primary = plan[0] if plan else item_id
+            plan, adaptive = self._live_plan(device, item_id)
+            if not plan:
+                return self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
+            primary = plan[0]
             if ext == "m3u8":
-                target = ",".join(plan[:9]) if len(plan) > 1 else primary
-                self.handle_hls(f"/hls/{target}.m3u8", head_only=head_only)
-                return None
+                if head_only:
+                    return self.response(200, b"", "application/vnd.apple.mpegurl", head_only=True)
+                return self._hls_live_failover(plan, head_only=False, adaptive=adaptive)
             if head_only:
                 return self.response(200, b"", "video/mp2t", head_only=True)
             if len(plan) > 1:
@@ -2650,7 +2710,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
             self.close_connection = True
 
-    def _hls_live_failover(self, ids: list[str], *, head_only: bool) -> None:
+    def _hls_live_failover(self, ids: list[str], *, head_only: bool, adaptive: bool = True) -> None:
         """Direct HLS avec partage multi-écrans, profil qualité, débordement multi-abos et bascule automatique."""
         ids = list(dict.fromkeys(ids))
         requested = ids.copy()
@@ -2660,15 +2720,10 @@ class Handler(BaseHTTPRequestHandler):
             self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
             return
         names = {sid: self.item_label("hls", sid) for sid in ids}
-        q_prof = str(device.get("quality_profile") or "").strip().lower()
-        if q_prof and len(ids) > 1:
-            ids = order_by_quality_profile(ids, names, q_prof)
+        ids = self._live_order(ids, names, device, adaptive)
         health = getattr(self.streams, "health", None)
-        if health is not None and len(ids) > 1:
-            q_scores = {sid: channel_quality(names[sid]) for sid in ids}
-            ids = health.reorder(ids, quality_scores=q_scores)
         # Mémoire de secours HLS : si une version de secours fonctionne déjà pour cette chaîne, partir dessus.
-        mem_key = f"hls:{primary_id}"
+        mem_key = ("hls", self.playback_scope) if self.playback_scope else f"hls:{primary_id}"
         mem = self.failover_memory.get(mem_key)
         now = time.monotonic()
         if mem and health is not None and health.quarantined_seconds(mem.get("sid", "")) > 0:
@@ -2677,6 +2732,7 @@ class Handler(BaseHTTPRequestHandler):
         if mem and mem.get("sid") in ids and now < mem.get("until", 0.0):
             chosen = mem["sid"]
             ids = [chosen, *(s for s in ids if s != chosen)]
+        ids[1:] = self._backup_order(ids[0], ids[1:], names, self.playback_scope)
         caller = self._caller_profile(primary_id, primary_id=primary_id, device=device)
 
         # Partage multi-écrans HLS : si une session HLS active tourne déjà sur cette chaîne, la rejoindre.
@@ -2686,7 +2742,7 @@ class Handler(BaseHTTPRequestHandler):
                 session = self.streams.try_join_hls(
                     cand, client=client, device=device.get("name", ""),
                     priority=device.get("priority", "normal"), device_id=device.get("id", ""),
-                    consumer_profile=caller,
+                    consumer_profile=caller, playback_scope=self.playback_scope,
                 )
                 if session is not None:
                     ids = [cand, *(s for s in ids if s != cand)]
@@ -2722,6 +2778,8 @@ class Handler(BaseHTTPRequestHandler):
         last_err = "Flux HLS du fournisseur inaccessible"
         for idx, sid in enumerate(ids):
             has_next = idx + 1 < len(ids)
+            if idx and not self._still_allowed(session, sid):
+                continue
             if forced_bad and sid == forced_bad and has_next:
                 session._hls_force_switch = ""
                 forced_bad = ""
@@ -2808,14 +2866,20 @@ class Handler(BaseHTTPRequestHandler):
         live = HLS_LIVE_RE.fullmatch(path)
         if live:
             ids = live.group(1).split(",")
-            primary_id = ids[0]
-            if not self.device_allows("live", primary_id):
+            device = self.scoped()
+            adaptive = True
+            if device and device_is_blocked(device):
+                self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
+                return True
+            if device:
+                ids, adaptive = self._live_plan(device, ids[0])
+            if not ids:
                 self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
                 return True
             if head_only:
                 self.response(200, b"", "application/vnd.apple.mpegurl", head_only=True)
                 return True
-            self._hls_live_failover(ids, head_only=False)
+            self._hls_live_failover(ids, head_only=False, adaptive=adaptive)
             return True
         sub = HLS_SUB_RE.fullmatch(path)
         seg = HLS_SEG_RE.fullmatch(path)
@@ -2826,6 +2890,13 @@ class Handler(BaseHTTPRequestHandler):
             self._error(404, "Lien HLS expiré : relance la chaîne", head_only=head_only)
             return True
         url, session = resolved
+        scope = getattr(session, "playback_scope", None)
+        device = self.scoped()
+        if device and scope and not device_is_blocked(device):
+            self._live_plan(device, scope[2])
+        if (device or scope) and (not scope or self.playback_scope != scope):
+            self._error(404, "Lien HLS hors de la playlist de cet appareil", head_only=head_only)
+            return True
         if session is not None and session.cancelled.is_set():
             self._error(409, "Lecture arrêtée : la connexion au fournisseur a été donnée à un autre appareil",
                         head_only=head_only)
@@ -2855,13 +2926,15 @@ class Handler(BaseHTTPRequestHandler):
                     return True
                 except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError):
                     # Sous-manifeste HS ou figé en cours de lecture : tenter une source de secours avec EXT-X-DISCONTINUITY.
-                    alts = [s for s in fallback_ids if s != active_sid]
+                    alts = self._backup_order(active_sid, fallback_ids, session.source_names, scope)
                     if alts:
                         health = getattr(self.streams, "health", None)
                         if health is not None and active_sid:
                             health.record_failure(active_sid, immediate=frozen_flag)
                         primary_id = getattr(session, "_hls_primary_id", fallback_ids[0])
                         for alt_sid in alts:
+                            if not self._still_allowed(session, alt_sid):
+                                continue
                             provider = self.api.provider_of(alt_sid)
                             if provider != session.provider and (self.busy_wait(provider)
                                     or not self.streams.move(session, provider, check_only=True)):
@@ -2885,7 +2958,8 @@ class Handler(BaseHTTPRequestHandler):
                                 session._hls_active_sid = alt_sid
                                 session._hls_force_switch = ""
                                 session.label = f"{self.item_label('hls', primary_id)} → secours HLS ({self.item_label('hls', alt_sid)})"
-                                self.failover_memory[f"hls:{primary_id}"] = {
+                                mem_key = ("hls", scope) if scope else f"hls:{primary_id}"
+                                self.failover_memory[mem_key] = {
                                     "sid": alt_sid,
                                     "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
                                 }
@@ -2924,6 +2998,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         refresh = qs.get("refresh", [""])[0] == "1"
         self.request_device = None
+        self.playback_scope = None
         self.client_ip, self.remote = access.client_address(self.client_address[0], self.headers,
                                                             self.config.proxies(), settings.local_networks(self.config))
         access.observe(self.client_address[0], self.headers, self.config.proxies())
@@ -3069,7 +3144,7 @@ class Handler(BaseHTTPRequestHandler):
                         base, fmt_q, self.request_token,
                         self.config.guide_ids, self.config.enable_epg,
                         settings.logo_proxy(),
-                        tuple(sorted(settings.mixable() or ())),
+                        settings.mix_signature(),
                         tuple(sorted(settings.aux_providers() or ())),
                         json.dumps(settings.reservations(), sort_keys=True),
                         logos_sig,
@@ -3111,6 +3186,12 @@ class Handler(BaseHTTPRequestHandler):
                               default_type=mime_for(ext), track=(kind, item_id))
         match = STREAM_RE.fullmatch(path)
         if match:
+            if device is not None:
+                if device_is_blocked(device):
+                    return self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
+                plan, adaptive = self._live_plan(device, match.group(1))
+                if not plan:
+                    return self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
             if head_only:
                 # Ne pas consommer une connexion fournisseur pour une simple sonde HEAD.
                 self.send_response(200)
@@ -3118,14 +3199,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
-            if device is not None and device_is_blocked(device):
-                return self._error(403, "Appareil mis en pause ou hors plage horaire autorisée", head_only=head_only)
-            if not self.device_allows("live", match.group(1)):
-                return self._error(404, "Chaîne absente de la playlist de cet appareil", head_only=head_only)
-            if device is not None:
-                # Versions de secours décidées par le serveur (playlist de l'appareil), pas par l'adresse.
-                plan, adaptive = self.emulator.stream_plan(device, match.group(1))
-            else:
+            if device is None:
                 alternates = parse_alternates(qs.get("alt", [""])[0])
                 plan = [match.group(1), *alternates] if alternates else [match.group(1)]
                 adaptive = qs.get("af", [""])[0] == "1"

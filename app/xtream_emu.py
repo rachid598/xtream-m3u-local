@@ -127,7 +127,7 @@ class XtreamEmulator:
     @staticmethod
     def _cache_key(saved: dict, kind: str) -> tuple[tuple, tuple]:
         from . import settings
-        signature = (json.dumps(saved, sort_keys=True, default=str), tuple(sorted(settings.mixable() or ())))
+        signature = (json.dumps(saved, sort_keys=True, default=str), settings.mix_signature())
         return (kind, saved.get("slug") or "", str(saved.get("provider") or "")), signature
 
     def playable(self, device: dict, kind: str) -> tuple[dict[str, dict], dict]:
@@ -214,14 +214,21 @@ class XtreamEmulator:
             return []
         return list(item.get("alternates") or [])
 
-    def stream_plan(self, device: dict, item_id: str) -> tuple[list[str], bool]:
+    def stream_plan(self, device: dict, item_id: str, *, accept_pin: bool = False) -> tuple[list[str], bool]:
         """Ordre de lecture d'une chaîne (version épinglée en tête + secours) et option adaptive_failover."""
+        missing = [] if device.get("playlist") or device.get("profile") else [item_id]
         try:
             item, saved = self._find(device, "live", item_id)
+            if item is None and accept_pin:
+                # L'export M3U peut porter l'identifiant épinglé. Une ancienne épingle ou
+                # un simple secours n'autorise jamais la lecture par son propre identifiant.
+                index, saved = self.playable(device, "live")
+                item = next((index[sid] for sid, target in (saved.get("item_pinned") or {}).items()
+                             if target == item_id and index.get(sid, {}).get("pinned_stream") == target), None)
         except Exception:
-            return [item_id], False
+            return missing, False
         if item is None:
-            return [item_id], False
+            return missing, False
         primary = item.get("pinned_stream") or item_id
         alts = list(item.get("alternates") or []) if saved.get("failover") else []
         ordered = list(dict.fromkeys([primary, *alts]))
@@ -247,7 +254,7 @@ class XtreamEmulator:
             getattr(st, "load_seq", 0),
             round(float(getattr(st, "updated_at", 0) or 0), 3),
             tuple(getattr(self.api, "indices", ()) or ()),
-            tuple(sorted(settings.mixable() or ())),
+            settings.mix_signature(),
             tuple(sorted(settings.aux_providers() or ())),
             json.dumps(saved, sort_keys=True, default=str),
             base,

@@ -80,6 +80,13 @@ try {
   await tv.locator('summary').click();
   assert.match(await tv.innerText(), /Prévue · Moi/);
   assert.ok(await fits());
+  const filters = page.getByRole('button', {name: /^(Sans secours|Même abonnement|Autre abonnement) \([1-9]/});
+  await filters.first().click();
+  await page.getByRole('button', {name: 'Toute la playlist'}).waitFor();
+  assert.ok(await fits());
+  await page.getByRole('button', {name: 'Toute la playlist'}).click();
+  await tv.waitFor();
+  assert.ok(await fits());
   assert.deepEqual(errors, []);
   console.log('OK · changement en direct, historique ancien et nouveau, mobile 390 px');
 } finally { await browser.close(); }

@@ -10,6 +10,7 @@ import threading
 import unicodedata
 
 from .custom import SELECTION_FIELDS, filter_kind
+from . import secours
 
 GROUP_PREFIX = {"live": "", "vod": "vod:", "series": "series:"}
 FAVORITES_GROUP = "★"
@@ -660,7 +661,8 @@ def version_rank(name: str, uhd: str = "backup") -> float:
     return 0.5 if q == UHD_QUALITY and uhd != "normal" else q
 
 
-def dedupe(entries: list[tuple[dict, str]], uhd: str = "backup") -> list[tuple[dict, str]]:
+def dedupe(entries: list[tuple[dict, str]], uhd: str = "backup", *,
+           limit: int | None = MAX_ALTERNATES) -> list[tuple[dict, str]]:
     """Dans chaque groupe, garde la meilleure qualité d'une même chaîne (SD/HD/FHD/4K…).
 
     La version gardée reçoit ``alternates`` : les autres versions, de la meilleure à la moins bonne,
@@ -685,7 +687,7 @@ def dedupe(entries: list[tuple[dict, str]], uhd: str = "backup") -> list[tuple[d
         if index not in keep:
             continue
         merged_indices = keep[index]
-        others = [entries[i][0]["stream_id"] for i in merged_indices][:MAX_ALTERNATES]
+        others = [entries[i][0]["stream_id"] for i in merged_indices][:limit]
         updates: dict = {}
         if others:
             updates["alternates"] = others
@@ -743,12 +745,13 @@ def _core_index(items: list[dict]) -> dict[str, list[tuple[float, str]]]:
 
 def extend_alternates_from_catalog(entries: list[tuple[dict, str]], items: list[dict], uhd: str = "backup",
                                    excluded: set | frozenset = frozenset(),
-                                   categories: dict[str, str] | None = None) -> list[tuple[dict, str]]:
+                                   categories: dict[str, str] | None = None, *,
+                                   limit: int | None = MAX_ALTERNATES) -> list[tuple[dict, str]]:
     """Complète les versions de secours avec tout le catalogue, même les catégories non cochées.
 
     Option de playlist ``failover_any_category`` : les chaînes trouvées restent invisibles (aucune
     catégorie, aucune entrée dans la playlist, le guide ni l'export) — elles ne servent que de secours
-    si toutes les versions sélectionnées de la chaîne sont indisponibles. Nécessite ``dedupe`` et ``failover``.
+    pour une chaîne sélectionnée. Nécessite ``dedupe`` et ``failover``.
     """
     index = _core_index(items)
     keys = {item["_regional_group"] for item, _ in entries if "_regional_group" in item}
@@ -775,7 +778,48 @@ def extend_alternates_from_catalog(entries: list[tuple[dict, str]], items: list[
             candidates.sort(key=lambda v: -(0.5 if v[0] == UHD_QUALITY else v[0]))
         extra = [sid for _, sid in candidates]
         if extra:
-            item = {**item, "alternates": (existing + extra)[:MAX_ALTERNATES]}
+            item = {**item, "alternates": (existing + extra)[:limit]}
+        result.append((item, group))
+    return result
+
+
+def _smart_backups(api, entries, selected, items, categories, saved, uhd):
+    """Les candidats viennent du groupe retenu ou, sur option, du catalogue déjà filtré."""
+    excluded = set(saved.get(SELECTION_FIELDS["live"][2]) or ())
+    expand = saved.get("failover_any_category")
+    if expand:
+        entries = extend_alternates_from_catalog(entries, items, uhd, excluded, categories, limit=None)
+        index = _core_index(items)
+    else:
+        index = {}
+        for candidate, group in selected:
+            if not candidate.get("_regional_group") and not is_separator(candidate["name"]):
+                key = (group, match_name(candidate["name"]))
+                index.setdefault(key, []).append((quality(candidate["name"]), candidate["stream_id"]))
+    by_id = {it["stream_id"]: it for it in items}
+    hosts = secours.provider_hosts(api)
+    pins = saved.get("item_pinned") or {}
+    result = []
+    for item, group in entries:
+        sid = item["stream_id"]
+        options = list(item.get("alternates") or ())
+        if not item.get("_regional_group"):
+            pair = secours.equivalent(match_name(item["name"]), by_id[sid], categories)
+            if pair:
+                other, guide = pair
+                matches = index.get(other if expand else (group, other), ())
+                options.extend(alt for q, alt in sorted(matches, key=lambda x: -x[0])
+                               if alt not in excluded and not (uhd == "never" and q == UHD_QUALITY)
+                               and secours.confirmed(by_id[alt], guide, categories))
+        if options:
+            pin = pins.get(sid)
+            primary = pin if pin in options else sid
+            last = {s for s in options if quality(by_id[s]["name"]) == UHD_QUALITY} if uhd == "backup" else set()
+            ordered = secours.prioritize(primary, options, hosts, last=last)
+            # L'épingle est appliquée ensuite. Conserver sa place même au-delà de huit candidats.
+            if primary != sid:
+                ordered.insert(0, primary)
+            item = {**item, "alternates": ordered[:MAX_ALTERNATES]}
         result.append((item, group))
     return result
 
@@ -891,7 +935,7 @@ def select_items(api, saved: dict, kind: str, *, refresh: bool = False) -> tuple
     """
     items, categories = api.catalog(refresh=refresh, kind=kind)
     allowed = playlist_providers(saved)
-    if allowed is not None and len(getattr(api, "apis", ())) > 1:
+    if allowed is not None and hasattr(api, "provider_of"):
         # Profils : une playlist n'utilise que l'abonnement de son profil (jamais celui d'un autre membre),
         # plus — playlist « mélange » — les abonnements cochés « peut être mélangé aux autres ».
         items = [item for item in items if api.provider_of(item["stream_id"]) in allowed]
@@ -915,10 +959,10 @@ def select_items(api, saved: dict, kind: str, *, refresh: bool = False) -> tuple
         entries = sanitize_epg_ids(entries)
     if kind == "live" and saved.get("dedupe"):
         uhd = saved.get("uhd") if saved.get("uhd") in UHD_MODES else "backup"
-        entries = dedupe(entries, uhd)
-        if saved.get("failover") and saved.get("failover_any_category"):
-            entries = extend_alternates_from_catalog(entries, items, uhd,
-                                                     set(saved.get(SELECTION_FIELDS["live"][2]) or ()), categories)
+        selected = entries
+        entries = dedupe(entries, uhd, limit=None if saved.get("failover") else MAX_ALTERNATES)
+        if saved.get("failover"):
+            entries = _smart_backups(api, entries, selected, items, categories, saved, uhd)
     if kind == "live" and saved.get("item_pinned"):
         pinned = saved["item_pinned"]
         updated = []
