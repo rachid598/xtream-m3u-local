@@ -500,6 +500,11 @@ window.NouvelleReglages = (ui) => {
 
   // --------------------------------------------------------- historique
   const filter = { provider: 'all', device: '', sort: 'seconds' };
+  /** Ce qui s'est passé pendant une lecture : attente au démarrage, coupures du fournisseur, changements de version. */
+  const hitches = (r) => [
+    r.open_ms >= 3000 ? `image après ${nf(Math.round(r.open_ms / 1000))} s${r.refused ? ' (abonnement encore occupé)' : ''}` : '',
+    r.resumes ? `${plural(r.resumes, 'coupure du fournisseur rattrapée', 'coupures du fournisseur rattrapées')}` : '',
+    r.switches ? plural(r.switches, 'changement de version', 'changements de version') : ''];
   async function history(box) {
     const params = new URLSearchParams({ provider: filter.provider, sort: filter.sort });
     if (filter.device) params.set('device', filter.device);
@@ -515,7 +520,7 @@ window.NouvelleReglages = (ui) => {
       h('div', { class: 'cols' },
         section('Les plus regardées', card((data.top || []).length ? data.top.map((r) => row(r.label, watched(r))) : empty('Aucune lecture.'))),
         section('Celles qui ont changé de version', card((data.unstable || []).length ? data.unstable.map((r) => row(r.label, plural(r.switches, 'changement', 'changements'))) : empty('Aucune : tout a bien tenu.')))),
-      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), duration(r.seconds), r.device_label, r.backup ? 'sur un abonnement de secours' : ''].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
+      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), duration(r.seconds), r.device_label, r.backup ? 'sur un abonnement de secours' : '', ...hitches(r)].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
       ...(data.total ? [h('div', { class: 'row' }, btn('Effacer cet historique', async () => {
         const some = filter.provider !== 'all' || filter.device;
         if (!(await confirmBox('Effacer l’historique ?', some ? 'Seules les lectures du filtre choisi sont effacées.' : 'Toutes les lectures sont effacées.', 'Effacer', true))) return;

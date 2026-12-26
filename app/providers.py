@@ -95,6 +95,7 @@ class ProviderSet:
         self._by_index = dict(zip(self.indices, apis))
         self.config = apis[0].config
         self._lock = threading.Lock()
+        self._merging = threading.Lock()
         self._merged: dict[str, tuple[tuple, SimpleNamespace]] = {}
 
     # ------------------------------------------------------------- routage
@@ -210,10 +211,17 @@ class ProviderSet:
         merged = self.kind_state(kind)
         return merged.items, merged.categories
 
+    def catalog_key(self, kind: str) -> tuple:
+        """Change dès qu'un catalogue est rechargé, sans avoir à les fusionner."""
+        return (id(self), *((id(st.items), getattr(st, "load_seq", 0)) for st in (api.kind_state(kind) for api in self.apis)))
+
     def kind_state(self, kind: str = "live") -> SimpleNamespace:
-        states = [api.kind_state(kind) for api in self.apis]
-        key = tuple(id(st.items) for st in states)
-        with self._lock:
+        cached = self._merged.get(kind)
+        if cached and cached[0] == self.catalog_key(kind):
+            return cached[1]
+        with self._merging:
+            states = [api.kind_state(kind) for api in self.apis]
+            key = self.catalog_key(kind)
             cached = self._merged.get(kind)
             if cached and cached[0] == key:
                 return cached[1]
@@ -260,7 +268,10 @@ class ProviderSet:
             return merged
 
     def lookup(self, kind: str, item_id: str) -> dict | None:
-        return self.kind_state(kind).by_id.get(item_id)
+        """Élément déjà en cache. Pendant un rechargement, répond avec l'ancien catalogue au lieu d'attendre la fusion."""
+        cached = self._merged.get(kind)
+        found = cached[1].by_id.get(item_id) if cached else None
+        return found if found is not None else self.kind_state(kind).by_id.get(item_id)
 
     # Attributs historiques (catalogue du direct).
     category_meta = property(lambda self: self.kind_state("live").category_meta)

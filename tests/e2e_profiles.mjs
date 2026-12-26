@@ -90,7 +90,7 @@ try {
   await waitFor(async () => !(await page.isVisible('#dirty')), 'enregistrement');
   const saved = (await api('/api/playlists')).find((p) => p.name === 'Playlist sœur');
   assert(saved && saved.provider === '2', `playlist enregistrée dans le profil 2 : ${saved && saved.provider}`);
-  const m3u = await (await fetch(`${base.replace(/:\d+$/, ':8787')}/p/${saved.slug}.m3u`)).text();
+  const m3u = await (await fetch(`${base.replace(/:\d+$/, (port) => `:${port.slice(1) - 1}`)}/p/${saved.slug}.m3u`)).text();
   const ids = [...m3u.matchAll(/\/stream\/(\d+)\.ts/g)].map((m) => Number(m[1]));
   assert(ids.length && ids.every((id) => id >= 2 * OFFSET), `M3U de Sœur : uniquement son abonnement (${ids.slice(0, 3)})`);
   if (shots) await page.screenshot({ path: join(shots, 'desktop-profiles.png') });
@@ -105,7 +105,7 @@ try {
   // Retour à « Moi » : la playlist de Sœur n'apparaît pas
   await Promise.all([page.waitForEvent('load'), page.locator('#profile-buttons button', { hasText: 'Moi' }).click()]);
   await waitFor(async () => !/Playlist sœur/.test(await page.innerText('#saved')), 'playlist de Sœur cachée dans Moi');
-  assert(await page.inputValue('#opt-provider') === '1', 'nouvelle playlist sur l\'abonnement de Moi');
+  await waitFor(async () => await page.inputValue('#opt-provider') === '1', 'nouvelle playlist sur l\'abonnement de Moi');
 
   // Abonnement ajouté depuis l'interface (Système → Abonnements & Espaces) : nouveau profil sans redémarrer
   await page.click('#view-btn-system');
