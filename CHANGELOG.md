@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.1] — 2026-12-26
+
+- En direct MPEG-TS, trois ruptures vidéo distinctes en douze secondes (pertes de paquets ou sauts d’horloge d’au moins 600 ms) peuvent déclencher un secours. Une anomalie isolée ne suffit pas. Le serveur ne voit pas les gels produits uniquement par le décodeur de la TV.
+- Détection d’une dérive son/image d’au moins 750 ms pendant dix secondes après apprentissage d’un écart stable sur une piste audio et une piste vidéo identifiées.
+- Une demande de changement manuel après une minute de lecture ne peut plus annuler sa propre mise à l’écart. La fermeture d’un autre lecteur ne l’efface pas non plus.
+- L’accueil rattache la reconnexion à la version précédente, indique la cause et distingue les données reçues du retour des pistes audio et vidéo. Les lectures partielles signalent aussi les ralentissements d’envoi au lecteur dans le journal.
+- Aucun changement de playlist, d’autorisation ou de configuration requis.
+
 ## [5.0.0] — 2026-12-26
 
 - Vue foyer sur demande avec quatre rubriques, activité du direct et occupation par abonnement. Ouvrir `/?ui=5` puis Réglages pour la choisir sur ce serveur. `/?ui=2` reste disponible.

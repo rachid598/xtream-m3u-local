@@ -2044,7 +2044,9 @@ class Handler(BaseHTTPRequestHandler):
         reconnect = self.config.failover_mode == "reconnect"
         memory = self.failover_memory
         now = time.monotonic()
-        mem_key = (ids[0], self.playback_scope) if self.playback_scope else ids[0]
+        # La mise à l'écart de la source en panne modifie l'ordre des essais au retour
+        # du lecteur. Rattacher la reprise à la chaîne demandée avant ce reclassement.
+        mem_key = (requested[0], self.playback_scope) if self.playback_scope else requested[0]
         remembered = memory.get(mem_key) if reconnect else None
         if remembered and health is not None and health.quarantined_seconds(remembered["sid"]) > 0:
             memory.pop(mem_key, None)
@@ -2134,13 +2136,15 @@ class Handler(BaseHTTPRequestHandler):
         switches, tried, max_switches = 0, 0, 2 * len(ids)
         session.channel = names[requested[0]]
         session.set_versions(requested, names)
+        self.streams.follow_manual_switch(session)
         # Rattacher la reprise uniquement à la TV qui vient de perdre ce direct.
         # La mémoire de choix de source reste commune à la playlist. Elle ne
         # donne jamais le droit d'ajouter un identifiant à la liste autorisée.
-        if remembered and remembered.get("from_tv") == (device.get("id", ""), client):
+        if not session.reconnect_from and remembered and remembered.get("from_tv") == (device.get("id", ""), client):
             previous = remembered.pop("from_sid", "")
             if previous in ids and time.monotonic() - remembered["closed_at"] <= 15:
                 session.reconnect_from = (previous, self.api.provider_of(previous))
+                session.reason = remembered.get("reason", "")
         base_wait = self.config.failover_return_minutes * 60
         wait_best = remembered["wait"] if remembered else base_wait
         outcome = ""
@@ -2195,7 +2199,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.hub or self._partial_live() or outcome in ("full", "busy"):
                         session.trace("server" if outcome == "full" else "upstream", outcome, source=sid)
                 if state.get("transferred") or outcome in ("client", "cancelled", "busy"):
-                    if outcome in ("client", "cancelled") and health is not None and time.monotonic() - started >= 60:
+                    # Une demande de changement ferme aussi la socket. Ne jamais traiter
+                    # cette annulation comme un succès du flux que la TV vient de signaler.
+                    if (outcome == "client" and not session.cancelled.is_set()
+                            and health is not None and time.monotonic() - started >= 60):
                         health.record_success(ids[index])
                     break
                 if outcome == "best":
@@ -2228,7 +2235,7 @@ class Handler(BaseHTTPRequestHandler):
                     if state["headers_sent"] and session.served_sid:
                         session.reconnect_needed = True
                         choice.update(from_sid=session.served_sid, from_tv=(device.get("id", ""), client),
-                                      closed_at=time.monotonic())
+                                      closed_at=time.monotonic(), reason=session.reason)
                         memory[mem_key] = choice
                         break
                     memory[mem_key] = choice
@@ -2338,6 +2345,7 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 if session.cancelled.is_set():
                     return "cancelled"
+                asked = time.monotonic()
                 try:
                     chunk = reader(64 * 1024)
                 except (socket.timeout, TimeoutError):
@@ -2351,22 +2359,38 @@ class Handler(BaseHTTPRequestHandler):
                     if aligned:
                         chunk = aligned
                     need_align = False
+                arrived = time.monotonic()
                 try:
                     self.wfile.write(chunk)
                 except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                    if not session.cancelled.is_set():
+                        session.trace("downstream", "client-closed", source=sid)
                     return "client"
+                if session.cancelled.is_set():
+                    return "cancelled"
                 session.touch(len(chunk))
                 if session.served_sid != sid:
                     session.confirm_source(sid)
                 window += len(chunk)
                 now = time.monotonic()
+                if not session.open_ms and session.asked_at:
+                    session.open_ms = max(1, int((now - session.asked_at) * 1000))
+                if session.journal and now - session._progress_at >= 10:
+                    session._progress_at = now
+                    session.trace("upstream", "received", source=sid, bytes=session.bytes,
+                                  ms=int((arrived - asked) * 1000), send_ms=int((now - arrived) * 1000))
+                if now - arrived >= 1:
+                    session.trace("downstream", "lag", source=sid, send_ms=int((now - arrived) * 1000))
+                    window_start, window, slow_windows = now, 0, 0
+                    if freeze_det is not None:
+                        freeze_det = TsFreezeDetector(freeze_seconds=freeze_sec, low_bitrate_seconds=freeze_sec + 2)
                 if freeze_det is not None:
                     freeze_reason = freeze_det.feed(chunk, now=now)
                     session.observe_media(freeze_det)
                     if freeze_reason:
                         session.reason = freeze_reason
                         session.trace("upstream", freeze_reason, source=sid,
-                                      gap_ms=freeze_det.audio.gap_ms if freeze_reason == "audio-gaps" else None)
+                                      gap_ms=freeze_det.gap_ms)
                         LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                     sid, freeze_reason)
                         return "frozen"
@@ -2894,6 +2918,7 @@ class Handler(BaseHTTPRequestHandler):
         session.channel = names[primary_id]
         if not session.served_sid:
             session.set_versions(requested, names)
+            self.streams.follow_manual_switch(session)
         prev_sid = getattr(session, "_hls_active_sid", "")
         forced_bad = getattr(session, "_hls_force_switch", "")
         last_busy: tuple[int, int] | None = None

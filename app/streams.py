@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable
 
 from .audio import AudioContinuity
+from .video import VideoContinuity
 from .raccord import Incompatible, LiveClock, Raccord, Tables, Tail, is_key, read_formats
 
 LOG = logging.getLogger("xtream-m3u-local.streams")
@@ -298,10 +299,13 @@ class StreamSession:
         self.av_verified = False
 
     def observe_media(self, detector) -> None:
-        if detector.reason:
+        if detector.video.observation and not detector.reason:
+            event, gap = detector.video.observation
+            self.trace("upstream", event, source=self.served_sid, gap_ms=gap)
+        if detector.reason or not detector.audio_video_progress:
             self.av_verified = False
             return
-        if not self.av_verified and detector.audio_video_progress:
+        if not self.av_verified:
             self.av_verified = True
             self.trace("playback", "av-progress", source=self.served_sid, switches=self.switches)
             if self.resumes or self.switches:
@@ -381,7 +385,7 @@ class StreamSession:
             "active_sid": self.active_sid, "has_backups": bool(self.has_backups),
             **self.playback(),
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
-            "idle": int(time.monotonic() - self.last_activity) if self.virtual else 0,
+            "idle": int(time.monotonic() - self.last_activity) if self.virtual or self.kind == "live" else 0,
         }
 
 
@@ -515,7 +519,7 @@ class VersionHealth:
             if immediate or len(recent) >= self.MIN_FAILS:
                 lvl = min(2, self._level.get(sid, 0))
                 duration = min(self.MAX_QUARANTINE, self.BASE_QUARANTINE * (2 ** lvl))
-                self._until[sid] = now + duration
+                self._until[sid] = max(self._until.get(sid, 0.0), now + duration)
                 self._level[sid] = lvl + 1
                 quarantined = int(duration)
         if quarantined:
@@ -526,12 +530,14 @@ class VersionHealth:
         sid = str(stream_id)
         changed = False
         with self._lock:
+            # Une seconde TV peut toujours recevoir des octets après un signalement.
+            # Respecter sa durée, même si sa fermeture arrive après celle du premier écran.
+            if sid in self._manual and self._until.get(sid, 0.0) > time.monotonic():
+                return
             was_manual = sid in self._manual
             self._manual.discard(sid)
-            changed = bool(
-                self._until.pop(sid, None) or self._fails.pop(sid, None)
-                or self._level.pop(sid, None) or was_manual
-            )
+            changed = any((self._until.pop(sid, None), self._fails.pop(sid, None),
+                           self._level.pop(sid, None), was_manual))
         if changed:
             self.save()
 
@@ -691,6 +697,7 @@ class StreamManager:
         self.health = VersionHealth(health_path)
         self._lock = threading.Lock()
         self._sessions: dict[int, StreamSession] = {}
+        self._manual_returns = {}
         self._cooldown: dict[tuple[str, str, str, str], float] = {}
         self._freed: dict[str, float] = {}   # {abonnement: dernière connexion fermée par nous}
         self._history_path = Path(history_path) if history_path else None
@@ -1131,6 +1138,21 @@ class StreamManager:
             self._record(session)
         return True
 
+    @staticmethod
+    def _return_key(session):
+        return (session.kind, session.client, session.device_id, session.device,
+                session.versions[0], session.playback_scope)
+
+    def follow_manual_switch(self, session: StreamSession) -> None:
+        """Relier la TV qui se reconnecte à sa demande. Ne jamais modifier les sources éligibles."""
+        with self._lock:
+            previous = self._manual_returns.pop(self._return_key(session), None)
+        if previous:
+            until, sid, provider = previous
+            if time.monotonic() < until and sid in session.versions:
+                session.reconnect_from = sid, provider
+                session.reason = "manual"
+
     def force_switch(self, session_id: int, *, duration: int = VersionHealth.MAX_QUARANTINE) -> dict | None:
         """Signale la source en cours comme figée : quarantaine manuelle + coupure sans délai de blocage.
 
@@ -1142,8 +1164,14 @@ class StreamManager:
                 return None
             # Ne jamais bloquer le lecteur (cooldown) : on veut qu'il reprenne immédiatement sur le secours.
             self._cooldown.pop(session.key, None)
-        bad_sid = str(session.active_sid or session.item_id)
-        session.reason = "manual"
+            bad_sid = str(session.active_sid or session.item_id)
+            session.reason = "manual"
+            if session.served_sid == bad_sid and session.has_backups:
+                now = time.monotonic()
+                self._manual_returns = {k: v for k, v in self._manual_returns.items() if v[0] > now}
+                if len(self._manual_returns) >= 256:
+                    self._manual_returns.pop(next(iter(self._manual_returns)))
+                self._manual_returns[self._return_key(session)] = now + 45, bad_sid, session.served_provider
         session.trace("server", "manual")
         dur = self.health.quarantine(bad_sid, seconds=duration, manual=True)
         LOG.info("Bascule manuelle demandée : source %s mise en quarantaine (%d min) pour « %s »",
@@ -1344,7 +1372,8 @@ class TsFreezeDetector:
     4. ``low-bitrate`` : flux vidéo tombé sous 16 Ko/s (~128 kbit/s) dès le départ ou en cours de lecture
        pendant ``low_bitrate_seconds`` (les radios sans PID vidéo ne sont jamais concernées) ;
     5. ``no-audio`` : le son, présent jusque-là, a disparu depuis ``freeze_seconds / 2`` alors que l'image continue ;
-    6. ``audio-shift`` : les horloges du son et de l'image s'écartent de plus de 5 s pendant autant de temps.
+    6. ``audio-shift`` : grand désaccord des horloges ou dérive durable par rapport au décalage habituel ;
+    7. ``video-gaps``, ``audio-gaps`` : pertes ou trous répétés dans une piste identifiée.
 
     Inerte sur les payloads non-MPEG-TS ou trop courts (< 20 paquets 0x47 alignés).
     """
@@ -1385,6 +1414,15 @@ class TsFreezeDetector:
         self._active = 0.0                   # temps de réception, sans les silences entre deux paquets
         self._active_at_audio = 0.0
         self.audio = AudioContinuity()
+        self.video = VideoContinuity()
+
+    @property
+    def gap_ms(self):
+        if self.reason == "audio-gaps":
+            return self.audio.gap_ms
+        if self.reason in ("video-gaps", "audio-shift"):
+            return self.video.gap_ms or None
+        return None
 
     def _record_bytes(self, nbytes: int, now: float) -> float:
         if nbytes > 0:
@@ -1464,6 +1502,11 @@ class TsFreezeDetector:
         if self.audio.feed(chunk, track) and self.video_pids and self.has_seen_pts:
             self.reason = "audio-gaps"
             return self.reason
+        video = next(iter(self.video_pids)) if self._pmt_parsed and len(self.video_pids) == 1 else None
+        reason = self.video.feed(chunk, video, track)
+        if reason and self.has_seen_pts:
+            self.reason = reason
+            return reason
 
         # Échantillonnage léger uniquement quand le flux vidéo vient de prouver qu'il progresse :
         # si aucun PTS frais n'a été vu depuis > 2 s, on scanne tout le bloc (évite de rater un PES après une grosse I-frame 4K/FHD).
@@ -2158,7 +2201,7 @@ class LiveChannelPump:
                 if freeze_reason:
                     self.session.reason = freeze_reason
                     self.session.trace("upstream", freeze_reason, source=self.sid,
-                                       gap_ms=freeze_det.audio.gap_ms if freeze_reason == "audio-gaps" else None)
+                                       gap_ms=freeze_det.gap_ms)
                     LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                 self.sid, freeze_reason)
                     return "frozen"

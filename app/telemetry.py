@@ -24,7 +24,8 @@ FIELDS = frozenset("session source previous target viewers status ms bytes age g
 KINDS = frozenset("account start stop replaced expired limit cooldown denied manifest variant segment "
                   "segment-cache segment-gap segment-return hls-stuck seg-fail seg-loop client-closed "
                   "open refused network invalid retry switch attempt received av-progress "
-                  "lag stalled ended failed busy no-video no-audio audio-shift audio-gaps pts null low-bitrate "
+                  "lag stalled ended failed busy no-video no-audio audio-shift audio-gaps video-gaps "
+                  "video-gap video-loss pts null low-bitrate "
                   "slow manual full cancelled reconnect internal unavailable".split())
 LAYERS = {"server", "account", "upstream", "downstream", "playback"}
 MODES = {"hls", "live", "movie", "series", "timeshift"}
