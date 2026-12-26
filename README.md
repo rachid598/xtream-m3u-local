@@ -1,5 +1,19 @@
 # Xtream M3U Local
 
+### Suivre une coupure depuis la version 4.2.1
+
+Sur **Accueil**, laisse la chaîne jouer. La carte de l’écran indique la source en cours et l’abonnement.
+Pendant un essai, le dernier flux reçu reste visible à côté du secours demandé. Après une bascule MPEG-TS,
+**Direct repris** confirme le retour de paquets audio et la progression des horodatages vidéo côté serveur.
+Le serveur ne peut pas vérifier l’image affichée ni le volume de la TV. Pour HLS, seule la liste reçue est confirmée.
+
+Le dernier incident d’une lecture terminée reste affiché dix minutes. Retrouve le détail dans
+**Réglages → Historique**. Pour vérifier les secours sans ouvrir de flux, va dans
+**Playlists → ta liste → Voir comme sur la TV** et déplie une chaîne. L’ordre réel peut varier selon
+la qualité demandée, la disponibilité des connexions et les échecs récents.
+
+### Présentation
+
 Conteneur Docker pour Unraid : **une API Xtream fonctionnelle suffit**, même si le fournisseur ne renvoie rien sur `get.php`.
 Le service lit `player_api.php` — TV en direct, films, séries, guide des programmes — conserve le catalogue d'origine du
 fournisseur et le redistribue sur ton réseau local, **sans jamais exposer tes identifiants** :

@@ -2,6 +2,21 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [4.2.1] — 2026-12-26
+
+### Suivi du direct
+- L’accueil indique le nom de la version et l’abonnement utilisés, la tentative en cours, la source précédente et le motif. La lecture reste visible dans le profil qui l’a lancée quand un autre abonnement prend le relais.
+- « Direct repris » indique que le serveur a reçu de nouveaux horodatages vidéo et de l’audio après la reprise MPEG-TS. Une liste HLS reçue est indiquée séparément. L’affichage sur la TV dépend du lecteur.
+- Le dernier incident d’une lecture terminée reste visible dix minutes. L’historique distingue les essais, les changements de flux et les reprises sur la même version. Les anciens compteurs restent identifiés comme des signalements.
+- Dans « Voir comme sur la TV », ouvrir une chaîne pour lire les sources prévues, y compris les secours du même abonnement.
+
+### Corrections
+- Si le fournisseur répond avec succès mais ne donne aucun octet au démarrage, essayer le secours avant de déconnecter la TV.
+- Conserver les paquets MPEG-TS fragmentés au démarrage et lors d’une reprise. Une réponse de longueur connue ne limite plus le direct récupérable à la première connexion.
+- Plafonner l’attente apprise lors des silences du fournisseur en respectant les délais explicites plus longs.
+- Vérifier la capacité et les réservations avant le secours d’une variante HLS. Fermer le fichier temporaire du guide après un échec réseau.
+- Aucun changement de format des playlists, des appareils ou des personnes. Les liens des lecteurs restent valables.
+
 ## [4.2.0] — 2026-12-26
 
 ### Corrections : son, image et zapping

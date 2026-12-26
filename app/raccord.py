@@ -289,7 +289,7 @@ class LiveClock:
     def patience(self, stall: float, now: float) -> float:
         """Silence toléré à partir de maintenant avant de considérer le flux comme coupé."""
         usual = max(self._waits, default=0.0) * 1.5 + 1 if self._waits else 0.0
-        return max(stall, usual, min(self.lead(now) - self.MARGIN, self.MAX_PATIENCE))
+        return max(stall, min(max(usual, self.lead(now) - self.MARGIN), self.MAX_PATIENCE))
 
 
 class Raccord:

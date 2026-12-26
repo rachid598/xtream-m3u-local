@@ -157,6 +157,16 @@ progress::-moz-progress-bar { background: var(--acc); border-radius: 3px; }
 .screen { border-radius: 20px; padding: 16px; display: flex; min-width: 0; }
 .screen.on { flex-direction: column; gap: 14px; background: #fff; color: #111a35; box-shadow: 0 0 0 5px rgba(255, 255, 255, .16), 0 0 60px rgba(120, 200, 255, .55); }
 .screen.on p { color: #545f7d; }
+.playback { overflow-wrap: anywhere; line-height: 1.45; }
+.screen.on .playback { padding: 9px 11px; border-radius: 12px; background: #edf3ff; color: #203d78; }
+.playback > * { display: block; }
+.playback > * + * { margin-top: 4px; }
+.screen.on .playback.verified { color: #085543; background: #e0f6ed; }
+.screen.on .playback.waiting { color: #784300; background: #fff1d8; }
+#home-incident { padding: 12px 14px; margin-top: 12px; border-radius: 12px; color: #203d78; background: #edf3ff; }
+.tv .tv-sources { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tv .tv-sources summary { cursor: pointer; gap: 8px; padding: 5px 0; font-weight: 500; }
+.tv .tv-sources p { margin: 4px 0; }
 .screen.on .btn { flex: 1; background: #fff; border-color: #c5cde0; color: #111a35; padding: 0 12px; }
 .screen.on .btn.main { background: #16235c; border-color: #16235c; color: #fff; box-shadow: none; }
 .screen-top { display: flex; align-items: center; gap: 14px; }

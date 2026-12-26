@@ -1069,7 +1069,23 @@ class WebHandler(BaseHTTPRequestHandler):
             s["logo"] = self._stream_logo(s["kind"], s["item_id"])
         if profile:
             streams = [s for s in streams if str(s.get("provider")) == profile]
+        # Garder le résultat à l'accueil si la TV se déconnecte entre deux actualisations.
+        recent = []
+        cutoff = time.time() - 600
+        for event in self.streams.history()[:50]:
+            p = event.get("playback")
+            if not p or not (p.get("attempts") or p.get("reconnect") or event.get("switches")
+                             or event.get("resumes") or p.get("reason") == "manual"):
+                continue
+            if profile and profile not in (str(event.get("profile")), str(event.get("provider"))):
+                continue
+            if event["started_at"] + event["seconds"] >= cutoff:
+                recent.append({key: event.get(key) for key in ("profile", "provider", "device", "kind", "label",
+                              "playback", "switches", "resumes", "started_at", "seconds")})
+                if len(recent) >= 10:
+                    break
         return {"limit": self.streams.limit(profile or "1"), "auto": self.config.max_connections < 0,
+                "recent": recent,
                 "takeover": self.streams.takeover, "streams": streams,
                 "reservation": settings.reservations().get(profile or "1"),
                 "health_quarantined": self.streams.health.snapshot() if hasattr(self.streams, "health") else {}}
@@ -1343,6 +1359,14 @@ class WebHandler(BaseHTTPRequestHandler):
                 if ui_kind == "live":
                     if item.get("alternates"):
                         row["backups"] = len(item["alternates"])
+                    if body.get("preview_sources") and saved.get("failover"):
+                        primary = item.get("pinned_stream") or item["stream_id"]
+                        ids = dict.fromkeys([primary, *(item.get("alternates") or [])])
+                        row["sources"] = [
+                            {"provider": self.api.provider_of(sid),
+                             "name": (self.api.lookup("live", sid) or {}).get("name") or item["name"]}
+                            for sid in ids
+                        ]
                     if item.get("archive"):
                         row["archive"] = item["archive"]
                     if item.get("epg_id") or item.get("epg_prefer_external") or item.get("epg_manual"):

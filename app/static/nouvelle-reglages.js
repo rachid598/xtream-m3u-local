@@ -502,9 +502,9 @@ window.NouvelleReglages = (ui) => {
   const filter = { provider: 'all', device: '', sort: 'seconds' };
   /** Ce qui s'est passé pendant une lecture : attente au démarrage, coupures du fournisseur, changements de version. */
   const hitches = (r) => [
-    r.open_ms >= 3000 ? `image après ${nf(Math.round(r.open_ms / 1000))} s${r.refused ? ' (abonnement encore occupé)' : ''}` : '',
-    r.resumes ? `${plural(r.resumes, 'coupure du fournisseur rattrapée', 'coupures du fournisseur rattrapées')}` : '',
-    r.switches ? plural(r.switches, 'changement de version', 'changements de version') : ''];
+    r.open_ms >= 3000 ? `premières données après ${nf(Math.round(r.open_ms / 1000))} s${r.refused ? ' (abonnement encore occupé)' : ''}` : '',
+    !r.playback && r.resumes ? plural(r.resumes, 'reprise signalée', 'reprises signalées') : '',
+    ui.playbackText(r, true)];
   async function history(box) {
     const params = new URLSearchParams({ provider: filter.provider, sort: filter.sort });
     if (filter.device) params.set('device', filter.device);
@@ -517,10 +517,11 @@ window.NouvelleReglages = (ui) => {
       h('div', { class: 'row' }, pick('device', 'Appareil', [['', 'Tous les appareils'], ...devices.map((d) => [d.id, d.label])]),
         providers.length > 1 || filter.provider !== 'all' ? pick('provider', 'Abonnement', [['all', 'Tous les abonnements'], ...providers.map((p) => [String(p.id), p.name])]) : null,
         pick('sort', 'Trier par', [['seconds', 'Les plus longues'], ['count', 'Les plus fréquentes'], ['recent', 'Les plus récentes']])),
+      muted('Le classement compte les lectures d’au moins 20 secondes. Les anciennes données peuvent inclure des essais sans image.'),
       h('div', { class: 'cols' },
         section('Les plus regardées', card((data.top || []).length ? data.top.map((r) => row(r.label, watched(r))) : empty('Aucune lecture.'))),
-        section('Celles qui ont changé de version', card((data.unstable || []).length ? data.unstable.map((r) => row(r.label, plural(r.switches, 'changement', 'changements'))) : empty('Aucune : tout a bien tenu.')))),
-      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), duration(r.seconds), r.device_label, r.backup ? 'sur un abonnement de secours' : '', ...hitches(r)].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
+        section('Changements signalés', card((data.unstable || []).length ? data.unstable.map((r) => row(r.label, plural(r.switches, 'changement', 'changements'))) : empty('Aucun changement enregistré.')))),
+      section('Dernières lectures', card((data.entries || []).length ? data.entries.slice(0, 50).map((r) => row(r.label, [dateTime(r.started_at), r.seconds < 60 ? `${r.seconds} s` : duration(r.seconds), r.device_label, r.backup && (!r.playback || r.playback.version) ? 'sur un abonnement de secours' : '', ...hitches(r)].filter(Boolean).join(', '))) : empty('Aucune lecture.'))),
       ...(data.total ? [h('div', { class: 'row' }, btn('Effacer cet historique', async () => {
         const some = filter.provider !== 'all' || filter.device;
         if (!(await confirmBox('Effacer l’historique ?', some ? 'Seules les lectures du filtre choisi sont effacées.' : 'Toutes les lectures sont effacées.', 'Effacer', true))) return;

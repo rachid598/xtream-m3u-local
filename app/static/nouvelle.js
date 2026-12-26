@@ -544,7 +544,10 @@
   }
   /** Lectures en cours (un flux HLS sans demande depuis 20 s est fini). */
   const playing = () => ((state.streams && state.streams.streams) || []).filter((s) => !(s.kind === 'hls' && s.idle > 20));
-  const playingHere = () => playing().filter((s) => !multi() || String(s.provider) === state.profile);
+  const usesAccount = (s) => !multi() || String(s.provider) === state.profile;
+  const visibleHere = (s) => usesAccount(s) || String(s.consumer_profile || s.profile) === state.profile
+    || (s.consumer_profiles || []).includes(state.profile);
+  const playingHere = () => playing().filter(visibleHere);
   function streamsOf(d) {
     return playing().filter((s) => {
       if (Array.isArray(s.device_ids) && s.device_ids.length) return s.device_ids.includes(d.id);
@@ -622,16 +625,25 @@
     const now = Date.now() / 1000;
     if (a.status && a.status !== 'Active') return ['Abonnement inactif', `Le fournisseur indique : ${a.status}.`];
     if (a.exp_date && a.exp_date < now) return ['Ton abonnement a expiré', `Il s’est terminé le ${longDate(a.exp_date)} : les chaînes ne se lanceront plus.`];
-    const used = Math.max(Number(a.active_connections) || 0, playingHere().length);
+    const used = Math.max(Number(a.active_connections) || 0, playing().filter(usesAccount).length);
     const parts = [a.exp_date ? `Abonnement valable jusqu’au ${longDate(a.exp_date)}.` : 'Abonnement actif.',
       Number(a.max_connections) ? `${plural(used, 'connexion utilisée', 'connexions utilisées')} sur ${a.max_connections}.` : ''];
     if (a.exp_date && a.exp_date - now < 14 * 86400) return ['Ton abonnement expire bientôt', parts.join(' ')];
     if (s.catalog_error && !s.catalog_updated_at) return ['Chaînes indisponibles', s.catalog_error];
+    const active = playingHere();
+    const remote = active.filter((r) => !usesAccount(r)).length;
+    if (remote) parts.push(`${plural(remote, 'écran', 'écrans')} sur un autre abonnement.`);
+    if (active.some((r) => r.playback?.pending && (r.playback.attempts || r.playback.version))) return ['Reprise en cours', parts.join(' ')];
+    if (active.some((r) => r.playback && !r.playback.version)) return ['Connexion en cours', parts.join(' ')];
+    if (active.some((r) => r.playback?.av_verified && (r.switches || r.resumes))) return ['Direct repris', parts.join(' ')];
+    if (active.some((r) => r.playback?.version > 1 || r.switches)) return ['Sur une autre source', parts.join(' ')];
+    if (active.some((r) => r.playback && r.resumes)) return ['Flux reçu', parts.join(' ')];
+    if (!active.length && lastIncident()) return ['Dernier incident', parts.join(' ')];
     return ['Tout fonctionne', parts.join(' ')];
   }
   function renderHomeStatus() {
     const [title, text] = health();
-    const calm = ['Tout fonctionne', 'Bonjour'].includes(title);
+    const calm = ['Tout fonctionne', 'Bonjour', 'Connexion en cours', 'Sur une autre source', 'Flux reçu', 'Direct repris', 'Dernier incident'].includes(title);
     $('home-hero').classList.toggle('alarm', !calm);
     if ($('home-title').textContent !== title) $('home-title').textContent = title;
     if ($('home-text').textContent !== text) $('home-text').textContent = text;
@@ -645,15 +657,68 @@
     });
     pollStreams();
   };
+  const lastIncident = () => (state.streams?.recent || []).find(visibleHere);
+  const accountName = (id) => !id ? '' : state.sources.find((a) => String(a.id) === String(id))?.name || `Abonnement ${id}`;
+  const sourceLine = (id, name) => [accountName(id), name].filter(Boolean).join(' · ');
+  /** Le serveur voit les données reçues. Seul le lecteur sait si une image s'affiche. */
+  function playbackPanel(s) {
+    const p = s.playback, hls = s.kind === 'hls';
+    const recovering = p.pending && (p.version || p.attempts);
+    const changed = s.switches || s.resumes;
+    const verified = !p.pending && p.av_verified && !hls;
+    const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
+      : hls ? 'Liste HLS reçue · lecture non vérifiée'
+      : verified ? (changed ? 'Direct repris · audio et vidéo reçus' : 'Audio et vidéo reçus')
+      : changed ? 'Flux reçu · reprise à vérifier' : 'Flux reçu';
+    const current = sourceLine(p.provider, p.source);
+    const target = sourceLine(p.target_provider, p.target);
+    return h('div', { class: `small playback${verified ? ' verified' : recovering ? ' waiting' : ''}`, role: 'status' },
+      h('strong', { text: status }),
+      current ? h('span', { text: (recovering ? 'Dernier flux · ' : p.version > 1 ? 'Secours · ' : '') + current }) : null,
+      recovering && target ? h('span', { text: `Essai · ${target}` }) : null,
+      p.previous && !recovering ? h('span', { text: `Avant · ${sourceLine(p.previous_provider, p.previous)}` }) : null,
+      h('span', { text: playbackText(s, false, true) }));
+  }
+  function playbackText(s, history = false, compact = false) {
+    const p = s.playback;
+    if (!p) return s.switches ? plural(s.switches, 'changement signalé', 'changements signalés') : '';
+    const hls = s.kind === 'hls';
+    const details = [];
+    if (!compact && !p.version) details.push(history ? (hls ? 'Aucune liste HLS reçue' : 'Aucune donnée reçue') : 'Connexion en cours…');
+    if (p.total === 1) details.push('Aucune autre version prévue');
+    else if (p.version) details.push(`${hls ? 'Liste HLS' : 'Version'} ${p.version} sur ${p.total}`);
+    if (!compact && p.provider) details.push(sourceLine(p.provider, p.source));
+    if (!compact && p.previous) details.push(`Avant · ${sourceLine(p.previous_provider, p.previous)}`);
+    if (s.switches) {
+      const what = hls ? plural(s.switches, 'changement de liste HLS', 'changements de liste HLS')
+        : plural(s.switches, 'changement de flux', 'changements de flux');
+      details.push(p.changed_at ? `${what} · dernier à ${hhmm(p.changed_at)}` : what);
+    }
+    if (s.resumes && (history || !s.switches)) details.push(plural(s.resumes, 'reprise du direct', 'reprises du direct'));
+    if (p.attempts && (history || !s.switches)) details.push(plural(p.attempts, 'essai de secours', 'essais de secours'));
+    const cause = { 'no-audio': 'Son absent', 'audio-shift': 'Son décalé', 'no-video': 'Image absente',
+      pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
+      ended: 'Fin du flux reçu', failed: 'Erreur de lecture', stalled: 'Flux sans réponse',
+      busy: 'Abonnement occupé', full: 'Plus de place', manual: 'Changement demandé à la main',
+      'seg-loop': 'Vidéo répétée', 'seg-fail': 'Fragments manquants', 'hls-stuck': 'Liste HLS figée' }[p.reason];
+    if (cause) details.push(`Motif · ${cause}`);
+    if (p.av_verified && p.resumed_at && !p.pending && !compact) details.push(`Audio et vidéo reçus à ${hhmm(p.resumed_at)}`);
+    if (history && hls && p.version) details.push('Lecture des segments non vérifiée');
+    if (history && p.pending && p.version && !p.reconnect) details.push('Dernier essai sans reprise confirmée');
+    if (p.reconnect) details.push('Reconnexion du lecteur nécessaire');
+    return details.join(' · ');
+  }
   let nowKey = '';
   /** Les connexions de l'abonnement, comme de petits écrans : allumés avec leur chaîne, ou éteints et libres. */
   function renderNow(force = false) {
     const list = playingHere(), a = accountOf(state.profile) || {};
     const max = Number(a.max_connections) || 0;
-    const elsewhere = Math.max(0, Math.min(max, Number(a.active_connections) || 0) - list.length);
-    const free = Math.max(0, max - elsewhere - list.length);
+    const localCount = list.filter(usesAccount).length;
+    const elsewhere = Math.max(0, Math.min(max, Number(a.active_connections) || 0) - localCount);
+    const free = Math.max(0, max - elsewhere - localCount);
     const seats = state.people.filter((p) => p.reserved.includes(state.profile));
-    const key = JSON.stringify([list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches]), free, elsewhere, seats]);
+    const recent = lastIncident();
+    const key = JSON.stringify([list.map((s) => [s.id, s.channel || s.label, s.device, Math.floor(s.seconds / 60), s.switches, s.resumes, s.playback]), free, elsewhere, seats, recent]);
     if (!force && key === nowKey) return;
     nowKey = key;
     // Connexion donnée à une personne qui ne regarde rien : on dit à qui elle est gardée.
@@ -661,17 +726,26 @@
     const waiting = seats.length <= max ? seats.filter((x) => !x.devices.some((id) => watching.has(id))).map((x) => x.name) : [];
     const off = (title, text) => h('div', { class: 'screen off' }, icon('tv'), h('div', {}, h('strong', { text: title }), h('span', { class: 'small', text })));
     const idle = free > 4 ? [off(`${nf(free)} connexions libres`, 'Pour tes autres écrans')]
-      : Array.from({ length: free }, (_, i) => (waiting[i] ? off(waiting[i], 'Connexion libre') : off(seats.length && seats.length <= max ? 'Secours' : 'Écran libre', 'Personne ne regarde')));
+      : Array.from({ length: free }, (_, i) => (waiting[i] ? off(waiting[i], 'Connexion libre')
+        : off(seats.length && seats.length <= max ? 'Secours' : 'Écran libre',
+          multi() ? `Connexion disponible sur ${accountName(state.profile)}` : 'Personne ne regarde')));
     $('home-now').replaceChildren(...list.map((s) => h('section', { class: 'screen on' }, h('div', { class: 'screen-top' }, logo(s.channel || s.label || '', s.logo, 'big'),
       h('div', { class: 'grow' },
         h('p', { class: 'onair small', text: (Array.isArray(s.devices) && s.devices.length ? s.devices.join(', ') : s.device) || `Appareil ${s.client}` }),
         h('h3', { text: s.channel || s.label || s.item_id }),
-        h('p', { class: 'small', text: `Depuis ${duration(s.seconds)}${s.switches ? `, ${plural(s.switches, 'changement de source', 'changements de source')}` : ''}` }))),
+        h('p', { class: 'small', text: `Depuis ${duration(s.seconds)}` }))),
+      s.playback ? playbackPanel(s) : null,
       h('div', { class: 'row' },
-        s.kind === 'live' || s.kind === 'hls' ? btn('L’image est figée', streamAction(`/api/streams/${s.id}/switch`, 'On passe à une autre version de la chaîne')) : null,
+        s.kind === 'live' || s.kind === 'hls' ? btn('L’image est figée', streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
         btn('Arrêter', streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée'), 'main')))),
     ...(elsewhere ? [off(plural(elsewhere, 'connexion occupée', 'connexions occupées'), 'Par une autre application, ou en train de se fermer')] : []), ...idle);
     $('home-now').hidden = !$('home-now').children.length;
+    const notice = $('home-incident');
+    notice.hidden = !recent;
+    if (recent) notice.replaceChildren(
+      h('strong', { text: `Lecture terminée à ${hhmm(recent.started_at + recent.seconds)} · ${recent.label}` }),
+      h('span', { text: [recent.device, playbackText(recent, true)].filter(Boolean).join(' · ') }),
+      h('a', { href: '#reglages/historique', text: 'Voir l’historique' }));
   }
   /** « À la télé en ce moment » : les premières chaînes d'une playlist dont le programme est connu. */
   async function loadAiring() {
@@ -694,7 +768,8 @@
     const lists = spacePlaylists(), devices = spaceDevices();
     page(false,
       h('section', { class: 'hero', id: 'home-hero' }, h('div', { class: 'hero-top' }, h('div', {}, h('h1', { id: 'home-title' }), h('p', { id: 'home-text' }))),
-        h('div', { class: 'screens', id: 'home-now', hidden: true })),
+        h('div', { class: 'screens', id: 'home-now', hidden: true }),
+        h('div', { class: 'small playback', id: 'home-incident', hidden: true })),
       h('section', { class: 'sec', id: 'home-airing', hidden: true }),
       h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes playlists' }), btn('Nouvelle playlist', newPlaylist, 'text')), playlistCards(lists)),
       h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes appareils' }), btn('Ajouter un appareil', addDevice, 'text')),
@@ -977,11 +1052,21 @@
     const box = h('div', {}, h('p', { class: 'muted', text: 'Calcul du résultat…' }));
     openDialog('Comme sur la TV', box);
     let data;
-    try { data = await request('/api/playlists/preview', 'POST', payload()); } catch (error) { box.replaceChildren(h('p', { class: 'note bad', text: error.message })); return; }
+    try { data = await request('/api/playlists/preview', 'POST', { ...payload(), preview_sources: true }); } catch (error) { box.replaceChildren(h('p', { class: 'note bad', text: error.message })); return; }
     if (!data.groups.length) { box.replaceChildren(h('p', { class: 'muted', text: 'La playlist est vide.' })); return; }
+    function tvChannel(it) {
+      if (!it.sources) return h('span', { text: it.name });
+      const count = it.sources.length - 1;
+      return h('details', { class: 'tv-sources' },
+        h('summary', {}, h('span', { text: it.name }), h('span', { class: 'muted small', text: count ? plural(count, 'secours', 'secours') : 'Aucun secours' })),
+        it.sources.map((v, i) => h('p', { class: 'small', text: `${i ? 'Secours ' + i : 'Prévue'} · ${sourceLine(v.provider, v.name)}` })));
+    }
     box.replaceChildren(h('p', { class: 'muted', text: `${totals(data.counts)} dans ${plural(data.groups.length, 'groupe', 'groupes')}` }),
+      ...(data.counts.live ? [h('p', { class: 'small', text: state.draft.failover
+        ? `${nf(data.counts.backups)} sur ${nf(data.counts.live)} avec secours. Ouvre une chaîne pour voir ses sources prévues. Leur disponibilité peut varier.`
+        : 'Changement automatique désactivé.' })] : []),
       ...data.groups.map((g, i) => h('details', { class: 'tv', open: i === 0 }, h('summary', {}, h('span', { text: g.name }), h('span', { class: 'muted small', text: nf(g.total) })),
-        h('ul', {}, g.items.map((it) => h('li', {}, h('span', { class: 'num', text: it.num ? String(it.num) : '' }), h('span', { text: it.name }))),
+        h('ul', {}, g.items.map((it) => h('li', {}, h('span', { class: 'num', text: it.num ? String(it.num) : '' }), tvChannel(it))),
           g.total > g.items.length ? h('li', { class: 'muted', text: `et ${nf(g.total - g.items.length)} de plus` }) : null))));
   }
 
@@ -1186,7 +1271,7 @@
   }
   const tools = { state, KINDS, h, btn, icon, iconBtn, request, attempt, toast, copy, openDialog, closeDialog, confirmBox, askText, choices, plural, nf, norm, tidy, debounce, duration, longDate,
     changed, payload, loadCatalog, redraw: renderEditorBody, ruleMatches, multi, mixPartners, isMixed, spaceQuery, guideUrl, page, qrNode, accountOf, loadBase, afterProviders,
-    logo, tintIn, hhmm, progress, playing, streamsOf, streamAction, deviceRow, connectPanel, deviceBase, isExternal, route, render, pollStreams };
+    logo, tintIn, hhmm, progress, playing, streamsOf, streamAction, playbackText, deviceRow, connectPanel, deviceBase, isExternal, route, render, pollStreams };
   const lists = window.NouvellePlaylist(tools);
   const settings = window.NouvelleReglages(tools);
   const people = window.NouvellePersonnes(tools);

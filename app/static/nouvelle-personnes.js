@@ -232,7 +232,8 @@ window.NouvellePersonnes = (ui) => {
       const now = airing(s), name = s.channel || s.label || s.item_id;
       return h('section', { class: 'card bigtv' }, logo(name, s.logo, 'huge'), h('div', { class: 'grow' }, h('p', { class: 'onair small', text: `Sur ${s.on.name} depuis ${duration(s.seconds)}` }),
         h('h2', { text: name }), now ? h('p', { class: 'muted', text: `${now.title}, jusqu’à ${hhmm(now.stop)}` }) : null, now ? bar(now) : null,
-        h('div', { class: 'row' }, ['live', 'hls'].includes(s.kind) ? btn('L’image est figée', ui.streamAction(`/api/streams/${s.id}/switch`, 'On passe à une autre version de la chaîne')) : null,
+        s.playback ? h('p', { class: 'small playback', text: ui.playbackText(s) }) : null,
+        h('div', { class: 'row' }, ['live', 'hls'].includes(s.kind) ? btn('L’image est figée', ui.streamAction(`/api/streams/${s.id}/switch`, 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
           btn('Arrêter', ui.streamAction(`/api/streams/${s.id}/stop`, 'Lecture arrêtée')))));
     });
   }
@@ -278,7 +279,7 @@ window.NouvellePersonnes = (ui) => {
     showBadges();
     const live = $('person-live'), p = live && find(live.dataset.person);
     if (!p) return;
-    const list = streamsOf(p), key = JSON.stringify(list.map((s) => [s.id, s.channel || s.label, s.on.id, Math.floor(s.seconds / 60), (airing(s) || {}).title]));
+    const list = streamsOf(p), key = JSON.stringify(list.map((s) => [s.id, s.channel || s.label, s.on.id, Math.floor(s.seconds / 60), s.switches, s.resumes, s.playback, (airing(s) || {}).title]));
     if (key !== liveKey) { liveKey = key; live.replaceChildren(...liveSection(p)); live.hidden = !list.length; }
     if ($('person-status').textContent !== status(p)) $('person-status').textContent = status(p);
   }

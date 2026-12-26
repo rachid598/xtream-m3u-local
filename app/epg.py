@@ -231,16 +231,20 @@ class EpgCache:
 
     def _download(self) -> None:
         try:
+            request = Request(self._url_factory(), headers={"User-Agent": self.user_agent, "Accept": "*/*"})
+        except (ValueError, OSError) as exc:
+            raise EpgUnavailable("Adresse du guide EPG indisponible") from exc
+        try:
             self.directory.mkdir(parents=True, exist_ok=True)
             fd, raw_tmp = tempfile.mkstemp(prefix=".xmltv-", suffix=".tmp", dir=self.directory)
         except OSError as exc:
             raise EpgUnavailable("Dossier EPG non inscriptible") from exc
         final_tmp = raw_tmp
         try:
-            request = Request(self._url_factory(), headers={"User-Agent": self.user_agent, "Accept": "*/*"})
             total = 0
             try:
-                with urlopen(request, timeout=90) as response, os.fdopen(fd, "wb") as out:
+                # Fermer le descripteur temporaire même si la source ne s'ouvre pas.
+                with os.fdopen(fd, "wb") as out, urlopen(request, timeout=90) as response:
                     while True:
                         chunk = response.read(256 * 1024)
                         if not chunk:
@@ -257,7 +261,7 @@ class EpgCache:
             if magic == b"PK":  # archive .zip (certains guides externes) : premier fichier .xml
                 fd2, final_tmp = tempfile.mkstemp(prefix=".xmltv-", suffix=".tmp", dir=self.directory)
                 try:
-                    with zipfile.ZipFile(raw_tmp) as archive, os.fdopen(fd2, "wb") as dst:
+                    with os.fdopen(fd2, "wb") as dst, zipfile.ZipFile(raw_tmp) as archive:
                         member = next((n for n in archive.namelist() if n.lower().endswith(".xml")), None)
                         if member is None:
                             raise EpgUnavailable("Archive EPG sans fichier .xml")
@@ -268,7 +272,7 @@ class EpgCache:
             elif magic == b"\x1f\x8b":
                 fd2, final_tmp = tempfile.mkstemp(prefix=".xmltv-", suffix=".tmp", dir=self.directory)
                 try:
-                    with gzip.open(raw_tmp, "rb") as src, os.fdopen(fd2, "wb") as dst:
+                    with os.fdopen(fd2, "wb") as dst, gzip.open(raw_tmp, "rb") as src:
                         shutil.copyfileobj(src, dst, 256 * 1024)
                 except (OSError, EOFError) as exc:
                     raise EpgUnavailable("Guide EPG compressé illisible") from exc

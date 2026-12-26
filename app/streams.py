@@ -109,6 +109,22 @@ class StreamSession:
         self.asked_at = 0.0             # demande de la TV, pour mesurer le zapping
         self.open_ms = 0                # temps entre la demande de la TV et les premières images
         self.has_backups = False        # vrai si d'autres versions de secours existent pour cette chaîne
+        # Le fournisseur essayé peut changer avant la première donnée. Ne pas le confondre
+        # avec le dernier qui a réellement fourni un bloc TS ou une liste de lecture HLS.
+        self.versions = [self.item_id]
+        self.source_names: dict[str, str] = {}
+        self.previous_source = ""
+        self.previous_provider = ""
+        self.pending_sid = ""
+        self.pending_provider = ""
+        self.av_verified = False
+        self.resumed_at = 0
+        self.served_sid = ""
+        self.served_provider = ""
+        self.switch_attempts = 0
+        self.last_change = 0
+        self.reason = ""
+        self.reconnect_needed = False
         self.started = time.time()
         self._started_mono = time.monotonic()
         self.last_activity = self._started_mono
@@ -233,6 +249,62 @@ class StreamSession:
             span = max(1.0, min(10.0, now - max(self._started_mono, cutoff)))
             return int(total / span)
 
+    def set_versions(self, ids: list[str], names: dict[str, str] | None = None) -> None:
+        self.versions = list(dict.fromkeys(ids))
+        self.has_backups = len(self.versions) > 1
+        if names:
+            self.source_names = names
+
+    def trying(self, sid: str, provider: str) -> None:
+        """Conserver la dernière source reçue pendant l'ouverture d'un secours."""
+        self.pending_sid, self.pending_provider = sid, provider
+        self.av_verified = False
+
+    def observe_media(self, detector) -> None:
+        if not self.av_verified and detector.audio_video_progress:
+            self.av_verified = True
+            if self.resumes or self.switches:
+                self.resumed_at = int(time.time())
+
+    def confirm_source(self, sid: str) -> None:
+        """Premières données de cette version. Une ouverture seule ne compte pas."""
+        self.pending_sid = self.pending_provider = ""
+        if self.served_sid == sid:
+            return
+        self.previous_source = self.served_sid
+        self.previous_provider = self.served_provider
+        self.av_verified = False
+        self.resumed_at = 0
+        if self.served_sid or (self.kind == "hls" and self.switch_attempts):
+            self.switches += 1
+            self.last_change = int(time.time())
+            if self.switches == 5:
+                from . import alerts
+                alerts.notify("unstable", f"unstable:{self.item_id}",
+                              f"⚠️ Chaîne instable : « {self.channel} » a changé 5 fois de source "
+                              f"(abonnement {self.provider}).", cooldown=6 * 3600)
+        self.served_sid = sid
+        self.served_provider = self.provider
+
+    def playback(self) -> dict:
+        """Aucune adresse ni code de lecture. Les anciens historiques ne possèdent pas ce champ."""
+        if self.kind not in ("live", "hls"):
+            return {}
+        versions, sid = self.versions, self.served_sid
+        def name(key):
+            value = self.source_names.get(key) or ""
+            return "" if "://" in value or "password=" in value.lower() else value[:160]
+
+        return {"playback": {"version": versions.index(sid) + 1 if sid in versions else 0,
+                             "total": len(versions), "provider": self.served_provider,
+                             "source": name(sid), "previous": name(self.previous_source),
+                             "previous_provider": self.previous_provider,
+                             "pending": bool(self.pending_sid), "target": name(self.pending_sid),
+                             "target_provider": self.pending_provider,
+                             "av_verified": self.av_verified, "resumed_at": self.resumed_at,
+                             "attempts": self.switch_attempts, "changed_at": self.last_change,
+                             "reason": self.reason, "reconnect": self.reconnect_needed}}
+
     def as_dict(self) -> dict:
         with self._vlock:
             viewers = list(self._viewers.values())
@@ -243,6 +315,8 @@ class StreamSession:
             [self.device_id] if self.device_id else [])
         return {
             "id": self.id, "kind": self.kind, "item_id": self.item_id, "label": self.label,
+            "consumer_profiles": sorted({str(v.get("consumer_profile") or self.consumer_profile)
+                                         for v in viewers} or {self.consumer_profile}),
             "client": self.client, "provider": self.provider, "consumer_profile": self.consumer_profile,
             "started_at": int(self.started),
             "seconds": int(time.time() - self.started), "bytes": self.bytes,
@@ -251,6 +325,7 @@ class StreamSession:
             "device_id": self.device_id, "channel": self.channel,
             "resumes": self.resumes, "refused": self.refused, "open_ms": self.open_ms,
             "active_sid": self.active_sid, "has_backups": bool(self.has_backups),
+            **self.playback(),
             "viewers": viewer_count, "devices": devices, "device_ids": device_ids,
             "idle": int(time.monotonic() - self.last_activity) if self.virtual else 0,
         }
@@ -579,7 +654,8 @@ class StreamManager:
         entry = {"started_at": int(session.started), "seconds": int(time.time() - session.started),
                  "kind": session.kind, "item_id": session.item_id, "label": session.channel or session.label,
                  "device": session.device, "device_id": str(session.device_id or ""), "client": session.client, "switches": session.switches,
-                 "bytes": session.bytes, "provider": str(session.provider),
+                 "bytes": session.bytes, "provider": str(session.served_provider or session.provider),
+                 **session.playback(),
                  "resumes": session.resumes, "refused": session.refused, "open_ms": session.open_ms,
                  "profile": str(session.consumer_profile or session.provider)}
         with self._history_lock:
@@ -912,7 +988,7 @@ class StreamManager:
             return 0.0
         return max(0.0, max(starts) + window - time.time())
 
-    def move(self, session: StreamSession, provider: str) -> bool:
+    def move(self, session: StreamSession, provider: str, *, check_only: bool = False) -> bool:
         """Bascule vers une version d'un autre fournisseur : la place est prise chez lui, sans couper personne.
 
         Retourne ``False`` si ce fournisseur n'a plus de place (ou si la place est réservée à un autre espace)."""
@@ -936,7 +1012,8 @@ class StreamManager:
                     other_used = sum(1 for s in active if not s.uses_profile(res_profile))
                     if other_used >= shared_cap:
                         return False
-            session.provider = provider
+            if not check_only:
+                session.provider = provider
             return True
 
     def release(self, session: StreamSession) -> None:
@@ -998,6 +1075,7 @@ class StreamManager:
             # Ne jamais bloquer le lecteur (cooldown) : on veut qu'il reprenne immédiatement sur le secours.
             self._cooldown.pop(session.key, None)
         bad_sid = str(session.active_sid or session.item_id)
+        session.reason = "manual"
         dur = self.health.quarantine(bad_sid, seconds=duration, manual=True)
         LOG.info("Bascule manuelle demandée : source %s mise en quarantaine (%d min) pour « %s »",
                  bad_sid, dur // 60, session.channel or session.label or session.item_id)
@@ -1292,6 +1370,12 @@ class TsFreezeDetector:
             pos += 2 + info[pos + 1]
         return False
 
+    @property
+    def audio_video_progress(self) -> bool:
+        """Les horodatages vidéo avancent et des paquets audio sont arrivés sur cette connexion."""
+        return (not self.reason and len(self._seen_pts_set) >= 3 and self._last_audio_pkt_at > 0
+                and abs(self._last_audio_pkt_at - self._last_fresh_pts_at) < 2)
+
     def feed(self, chunk: bytes, *, now: float | None = None) -> str:
         """Analyse un bloc entrant. Retourne ``""`` si sain ou la raison du gel détecté."""
         if self.reason:
@@ -1528,6 +1612,10 @@ class LiveChannelPump:
         self._ring: deque[bytes] = deque()
         self._ring_bytes = 0
         self._recover = recover           # rouvre le flux : (cause, essai) -> (version, connexion, à appeler si réussi)
+        if recover is not None:
+            # La reprise continue au-delà de la taille de la première réponse du fournisseur.
+            self.headers.pop("Content-Length", None)
+            self.headers.pop("Content-Range", None)
         self._recovering = False
         self._raccord: Raccord | None = None
         self._tables: Tables | None = None
@@ -1566,6 +1654,13 @@ class LiveChannelPump:
             self._ts_synced = False
             self._ts_tail = b""
             return buf, b""
+        # Le premier read1 peut ne contenir qu'une partie du premier paquet.
+        # Ne pas l'envoyer isolément avant de retrouver la synchro au paquet suivant.
+        chunk = self._ts_tail + chunk
+        self._ts_tail = b""
+        if len(chunk) < 376 and chunk.startswith(b"\x47"):
+            self._ts_tail = chunk
+            return b"", b""
         aligned = _ts_align(chunk)
         if aligned:
             self._ts_synced = True
@@ -1806,6 +1901,8 @@ class LiveChannelPump:
         try:
             while True:
                 outcome = self._read_upstream()
+                if outcome in ("stalled", "ended", "failed", "slow") and self.accepting:
+                    self.session.reason = outcome
                 if not self._resume(outcome):
                     break
         except Exception:
@@ -1883,7 +1980,7 @@ class LiveChannelPump:
             _, aligned = self._consume_ts(raw)
             if aligned:
                 chunk = raccord.feed(aligned)
-            elif raw_bytes > 256 * 1024:
+            elif not self._ts_synced and raw_bytes > 256 * 1024:
                 return False
         with self._lock:
             if not self._accepting or self.session.cancelled.is_set():
@@ -1896,7 +1993,9 @@ class LiveChannelPump:
         if chunk:
             self.session.touch(len(chunk))
             self._clock.feed(chunk, time.monotonic(), 0.0)
-            self._deliver(chunk, chunk)
+            served, _ = self._deliver(chunk, chunk)
+            if served:
+                self.session.confirm_source(sid)
         return True
 
     @staticmethod
@@ -1936,6 +2035,11 @@ class LiveChannelPump:
             except Exception:
                 return "cancelled" if self.session.cancelled.is_set() else "failed"
             if not raw_chunk:
+                if not self._ts_synced and self._ts_tail and self._raccord is None:
+                    self._deliver(self._ts_tail, b"")
+                    self.session.touch(len(self._ts_tail))
+                    self.session.confirm_source(self.sid)
+                    self._ts_tail = b""
                 return "ended"
             chunk, aligned = self._consume_ts(raw_chunk)
             if self._raccord is not None:
@@ -1955,6 +2059,8 @@ class LiveChannelPump:
             served, waited = self._deliver(chunk, aligned)
             if not served and not in_grace:
                 return "client"
+            if served and (self.session.served_sid != self.sid or self.session.pending_sid):
+                self.session.confirm_source(self.sid)
             if waited:
                 # C'est la TV qui a ralenti, pas le fournisseur : ces mesures ne valent plus rien.
                 freeze_det = new_freeze_detector()
@@ -1964,7 +2070,10 @@ class LiveChannelPump:
             now = time.monotonic()
             if freeze_det is not None:
                 freeze_reason = freeze_det.feed(chunk, now=now)
+                if served:
+                    self.session.observe_media(freeze_det)
                 if freeze_reason:
+                    self.session.reason = freeze_reason
                     LOG.warning("Flux MPEG-TS figé détecté sur %s (%s) : bascule automatique",
                                 self.sid, freeze_reason)
                     return "frozen"
