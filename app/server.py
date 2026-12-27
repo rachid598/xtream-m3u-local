@@ -37,8 +37,9 @@ from .builder import (FAVORITES_GROUP, GROUP_PREFIX, UHD_QUALITY, add_favorites,
                       quality as channel_quality, select_items)
 from .devices import DeviceStore, is_blocked as device_is_blocked, order_by_quality_profile
 from .providers import UnknownProvider
-from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, inject_discontinuity,
+from .hls import (MAX_MANIFEST_BYTES, SEGMENT_MIME, HlsRegistry, LargeSegment, inject_discontinuity,
                   parse_hls_progress, rewrite_manifest, segment_ext)
+from .hlsvideo import SegmentVideo
 from .streams import (EvictedRecently, LimitReached, LiveHub, StreamManager, TsFreezeDetector,
                       _shutdown_upstream, _ts_align, write_live)
 from .custom import CATEGORY_RE, UNCATEGORIZED, PlaylistStore, uses
@@ -2795,28 +2796,69 @@ class Handler(BaseHTTPRequestHandler):
         active_sid = getattr(session, "_hls_active_sid", "") if session is not None else ""
         is_media_seg = default_type in ("video/mp2t", "video/iso.segment", "video/mp4")
 
+        freeze = getattr(self.hls, "freeze", None)
+
+        def _note_seg(prefix=b"", *, ok=False, size=0, probe=None, cached=False):
+            if not (active_sid and is_media_seg and session._hls_active_sid == active_sid):
+                return
+            reason = ""
+            if freeze is not None and not cached:
+                reason = freeze.record_segment(active_sid, upstream_url, prefix, ok=ok, size=size)
+            session.observe_hls(active_sid, probe, reason, getattr(self.streams, "health", None))
+
         def deliver(status, hdrs, body, cached):
-            arrived = time.monotonic()
+            stream = body if isinstance(body, LargeSegment) else None
+            length = stream.length if stream else len(body)
             ctype = next((v for k, v in hdrs.items() if k.lower() == "content-type"), None) or default_type
-            if session is not None:
-                session.touch(len(body))
+            probe = SegmentVideo() if active_sid and is_media_seg and status == 200 else None
+            sent, prefix, writing = 0, bytearray(), True
+            send_time = 0.0
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
+                if length is not None:
+                    self.send_header("Content-Length", str(length))
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                writing = False
+                for chunk in (stream.chunks() if stream else (body,)):
+                    if session and (session.cancelled.is_set() or session.closed.is_set()
+                                    or getattr(session, "_hls_active_sid", "") != active_sid):
+                        self.close_connection = True
+                        return
+                    writing = True
+                    before = time.monotonic()
+                    self.wfile.write(chunk)
+                    send_time += time.monotonic() - before
+                    writing = False
+                    sent += len(chunk)
+                    if session:
+                        session.touch(len(chunk))
+                    if len(prefix) < 8192:
+                        prefix.extend(chunk[:8192 - len(prefix)])
+                    if probe is not None:
+                        for offset in range(0, len(chunk), 65536):
+                            probe.feed(chunk[offset:offset + 65536], time.monotonic())
+            except (HTTPException, OSError):
                 self.close_connection = True
-                if session:
+                if session and writing:
                     session.trace("downstream", "client-closed", source=active_sid)
+                elif session:
+                    session.trace("upstream", "network", source=active_sid, bytes=sent)
+                    _note_seg()
                 return
+            finally:
+                if stream:
+                    stream.close()
             if session and is_media_seg:
                 session.trace("server" if cached else "upstream", "segment-cache" if cached else "segment",
-                              source=active_sid, ms=int((arrived - started) * 1000), bytes=len(body), status=status,
-                              send_ms=int((time.monotonic() - arrived) * 1000))
-                if len(body) >= 188 and 200 <= status < 300:
+                              source=active_sid, ms=int((time.monotonic() - started - send_time) * 1000),
+                              bytes=sent, status=status, send_ms=int(send_time * 1000))
+                _note_seg(prefix, ok=True, size=sent, probe=probe, cached=cached)
+                if sent >= 188 and 200 <= status < 300:
                     session.segment_sent(active_sid)
 
         cache_key = "s:" + upstream_url
@@ -2825,30 +2867,12 @@ class Handler(BaseHTTPRequestHandler):
             if hit is not None:
                 status, _, hdrs, body = hit
                 return deliver(status, hdrs, body, True)
-        freeze = getattr(self.hls, "freeze", None)
-        has_hls_backups = bool(session is not None and len(getattr(session, "_hls_fallback_ids", ()) or ()) > 1)
-
-        def _note_seg(body_bytes: bytes = b"", *, ok: bool = True) -> None:
-            if not (freeze is not None and active_sid and is_media_seg and session._hls_active_sid == active_sid):
-                return
-            reason = freeze.record_segment(active_sid, upstream_url, body_bytes, ok=ok)
-            if reason and session._hls_active_sid == active_sid:
-                session.trace("upstream", reason, source=active_sid)
-                session.reason = reason
-                if not has_hls_backups:
-                    return
-                LOG.warning("Segment HLS défectueux/figé sur %s (%s) : bascule au prochain manifeste",
-                            active_sid, reason)
-                session._hls_force_switch = active_sid
-                health = getattr(self.streams, "health", None)
-                if health is not None:
-                    health.record_failure(active_sid, immediate=True)
 
         try:
             status, final_url, hdrs, body = pool.fetch(
                 upstream_url,
                 headers={"User-Agent": self.user_agent_for(upstream_url), "Accept": "*/*"},
-                timeout=20.0,
+                timeout=20.0, stream_large=True,
             )
         except HTTPError as exc:
             if session:
@@ -2859,17 +2883,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_busy(self.mark_busy(session.active_sid, exc), exc.code, head_only=head_only)
             _note_seg(ok=False)
             return self._error(502, f"Le fournisseur a renvoyé HTTP {exc.code}", head_only=head_only)
-        except ValueError:
-            # Segment très gros (> 8 Mo) : relais en flux classique sans mise en cache RAM.
-            return self.relay(upstream_url, head_only=head_only, default_type=default_type, touch=session)
-        except (URLError, TimeoutError, OSError, HTTPException):
+        except (URLError, TimeoutError, OSError, HTTPException, ValueError):
             if session:
                 session.trace("upstream", "network", source=active_sid, ms=int((time.monotonic() - started) * 1000))
             LOG.warning("Upstream HLS segment network failure")
             _note_seg(ok=False)
             return self._error(502, "Segment HLS fournisseur inaccessible", head_only=head_only)
-        _note_seg(body, ok=True)
-        if cache is not None:
+        if cache is not None and isinstance(body, bytes):
             cache.put(cache_key, status, final_url, hdrs, body)
         return deliver(status, hdrs, body, False)
 
@@ -2908,19 +2928,25 @@ class Handler(BaseHTTPRequestHandler):
                     consumer_profile=caller, playback_scope=self.playback_scope,
                 )
                 if session is not None:
-                    ids = [cand, *(s for s in ids if s != cand)]
+                    # Après une bascule, la clé de la session reste celle de la
+                    # chaîne demandée. Ne pas revenir au primaire au rechargement.
+                    current = session.served_sid if session.served_sid in ids else cand
+                    if not health or not health.quarantined_seconds(current):
+                        ids = [current, *(s for s in ids if s != current)]
                     break
         providers_in_ids = [self.api.provider_of(sid) for sid in ids]
         multi_provider = len(set(providers_in_ids)) > 1
         if session is None:
-            session = self.open_session("hls", ids[0], names[ids[0]], provider=providers_in_ids[0],
+            session = self.open_session("hls", ids[0] if self.config.share_streams else primary_id,
+                                        names[ids[0]], provider=providers_in_ids[0],
                                         virtual=True, silent=multi_provider, consumer_profile=caller)
             if session is None and multi_provider:
                 for idx in range(1, len(ids)):
                     cand_prov = providers_in_ids[idx]
                     if cand_prov == providers_in_ids[0]:
                         continue
-                    session = self.open_session("hls", ids[idx], names[ids[idx]], provider=cand_prov,
+                    session = self.open_session("hls", ids[idx] if self.config.share_streams else primary_id,
+                                                names[ids[idx]], provider=cand_prov,
                                                 virtual=True, silent=True, consumer_profile=caller)
                     if session is not None:
                         ids = [ids[idx], *(s for s in ids if s != ids[idx])]
@@ -2938,17 +2964,19 @@ class Handler(BaseHTTPRequestHandler):
             self.streams.follow_manual_switch(session)
         prev_sid = getattr(session, "_hls_active_sid", "")
         forced_bad = getattr(session, "_hls_force_switch", "")
+        # Choisir uniquement dans le plan recalculé. Conserver la source en
+        # dernier recours si aucun autre compte n'a de place ou de droits.
+        if forced_bad and forced_bad == prev_sid:
+            alts = self._backup_order(prev_sid, ids, names, self.playback_scope)
+            ids = [s for s in alts if s != prev_sid and (not health or not health.quarantined_seconds(s))]
+            if prev_sid in requested:
+                ids.append(prev_sid)
         last_busy: tuple[int, int] | None = None
         last_err = "Flux HLS du fournisseur inaccessible"
         for idx, sid in enumerate(ids):
             has_next = idx + 1 < len(ids)
-            if (idx or sid != primary_id) and not self._still_allowed(session, sid):
+            if (idx or sid != primary_id or forced_bad) and not self._still_allowed(session, sid):
                 session.trace("server", "denied", source=sid)
-                continue
-            if forced_bad and sid == forced_bad and has_next:
-                session._hls_force_switch = ""
-                forced_bad = ""
-                last_err = "Segments HLS figés ou en erreur"
                 continue
             provider = self.api.provider_of(sid)
             if provider != session.provider:
@@ -3012,27 +3040,32 @@ class Handler(BaseHTTPRequestHandler):
             # Le compte et les droits peuvent avoir changé pendant l'attente de la réponse.
             if session.cancelled.is_set() or session.closed.is_set():
                 return self._error(409, "Lecture remplacée", head_only=head_only)
-            if (idx or sid != primary_id) and not self._still_allowed(session, sid):
+            if (idx or sid != primary_id or forced_bad) and not self._still_allowed(session, sid):
                 session.trace("server", "denied", source=sid, provider=provider)
                 continue
             if provider != session.provider and not self.streams.move(session, provider):
                 session.trace("server", "full", source=sid, provider=provider)
                 continue
+            if forced_bad and sid == forced_bad:
+                session._hls_force_switch = ""
+                session.unusable_until = time.monotonic() + 20
+                session.trace("playback", "no-backup", source=sid)
+            elif forced_bad and health:
+                health.record_failure(forced_bad, immediate=True)
+            session._hls_fallback_ids = requested
+            session._hls_primary_id = primary_id
             try:
                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
                                            discontinuity=bool(prev_sid and prev_sid != sid), source=sid)
             except ValueError as exc:
                 last_err = str(exc)
                 continue
-            if idx > 0 or (prev_sid and prev_sid != sid):
+            if (not prev_sid and idx > 0) or (prev_sid and prev_sid != sid):
                 session.label = f"{names[primary_id]} → secours HLS ({names[sid]})"
                 self.failover_memory[mem_key] = {
                     "sid": sid, "until": time.monotonic() + max(60, self.config.failover_return_minutes * 60),
                 }
                 LOG.info("Bascule automatique HLS : %s → %s", ids[0], sid)
-            session._hls_fallback_ids = ids
-            session._hls_primary_id = primary_id
-            session._hls_force_switch = ""
             return
         if last_busy is not None:
             self.send_busy(last_busy[0], last_busy[1], head_only=head_only)
@@ -3134,6 +3167,8 @@ class Handler(BaseHTTPRequestHandler):
                             health.record_failure(active_sid, immediate=frozen_flag)
                         primary_id = getattr(session, "_hls_primary_id", fallback_ids[0])
                         for alt_sid in alts:
+                            if frozen_flag and health and health.quarantined_seconds(alt_sid):
+                                continue
                             if not self._still_allowed(session, alt_sid):
                                 continue
                             provider = self.api.provider_of(alt_sid)
@@ -3163,7 +3198,6 @@ class Handler(BaseHTTPRequestHandler):
                                     continue
                                 self._rewrite_and_send_hls(raw, final_url, session, head_only=head_only,
                                                            discontinuity=True, source=alt_sid)
-                                session._hls_force_switch = ""
                                 session.label = f"{self.item_label('hls', primary_id)} → secours HLS ({self.item_label('hls', alt_sid)})"
                                 mem_key = ("hls", scope) if scope else f"hls:{primary_id}"
                                 self.failover_memory[mem_key] = {

@@ -2,6 +2,12 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.3] — 2026-12-27
+
+- HLS : les fragments de plus de 8 Mio sont transmis depuis la réponse en cours, y compris sans taille annoncée. La limite du cache reste inchangée. Un fragment incomplet ne confirme pas une reprise.
+- Sur les fragments HLS MPEG-TS en clair avec une piste vidéo identifiée, le journal relève les sauts d’horloge d’au moins 480 ms dans le fragment. Deux ruptures en 20 s ou trois en 90 s, ou une séquence vidéo qui tourne en boucle, déclenchent la recherche d’un secours au prochain chargement de la liste. Une pause propre au lecteur reste invisible au serveur.
+- Le choix reste limité au plan de chaque appareil. Les droits et la capacité sont vérifiés avant de changer de fournisseur. Un rechargement du lecteur conserve le secours actif. Aucun changement de configuration des playlists ou des comptes.
+
 ## [5.0.2] — 2026-12-26
 
 - En MPEG-TS, le serveur repère les courtes séquences vidéo qui se répètent malgré des dates en progression. Il utilise un historique limité d’empreintes de paquets vidéo en mémoire. Un plan fixe en temps réel ne suffit pas à déclencher la détection d’une page d’attente accélérée.

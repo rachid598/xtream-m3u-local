@@ -40,6 +40,33 @@ SEGMENT_MIME = {
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
+class LargeSegment:
+    """Transfert de propriété de la réponse HTTP en cours, sans seconde requête."""
+
+    def __init__(self, conn, response, prefix, length):
+        self.conn, self.response = conn, response
+        self.prefix, self.length = prefix, length
+
+    def chunks(self):
+        total = 0
+        for i in range(0, len(self.prefix), 65536):
+            part = self.prefix[i:i + 65536]
+            total += len(part)
+            yield part
+        self.prefix = b""
+        while chunk := self.response.read(65536):
+            total += len(chunk)
+            yield chunk
+        if self.length is not None and total != self.length:
+            raise http.client.IncompleteRead(b"", self.length - total)
+
+    def close(self):
+        try:
+            self.response.close()
+        finally:
+            self.conn.close()
+
+
 class UpstreamPool:
     """Pool HTTP/1.1 Keep-Alive léger (stdlib) pour les manifestes et segments HLS.
 
@@ -106,8 +133,8 @@ class UpstreamPool:
 
     def fetch(self, url: str, *, headers: dict[str, str] | None = None, timeout: float = 20.0,
               max_bytes: int = MAX_CACHED_SEGMENT_BYTES, max_redirects: int = 5,
-              retries: int = 1, retry_delay: float = 0.35
-              ) -> tuple[int, str, dict[str, str], bytes]:
+              retries: int = 1, retry_delay: float = 0.35, stream_large: bool = False
+              ) -> tuple[int, str, dict[str, str], bytes | LargeSegment]:
         """GET HTTP/1.1 avec réutilisation Keep-Alive, suivi de redirections et 1 mini-retry transitoire.
 
         Ne retente JAMAIS sur 429/458/509/401/403/404 : uniquement sur 502/503/504 ou coupure TCP.
@@ -142,10 +169,18 @@ class UpstreamPool:
                             self._release(parts.scheme, host, port, conn)
                         current_url = urljoin(current_url, resp.getheader("Location"))
                         break
+                    length = getattr(resp, "length", None)
+                    streaming = stream_large and status == 200
+                    if streaming and length is not None and length > max_bytes:
+                        return status, current_url, resp_headers, LargeSegment(conn, resp, b"", length)
                     data = resp.read(max_bytes + 1)
                     if len(data) > max_bytes:
+                        if streaming:
+                            return status, current_url, resp_headers, LargeSegment(conn, resp, data, length)
                         self._close_quiet(conn)
                         raise ValueError("Réponse HLS trop volumineuse")
+                    if streaming and length is not None and len(data) < length:
+                        raise http.client.IncompleteRead(b"", length - len(data))
                     if resp.will_close:
                         self._close_quiet(conn)
                     else:
@@ -158,6 +193,9 @@ class UpstreamPool:
                     if status >= 400:
                         raise HTTPError(current_url, status, resp.reason, resp.headers, None)
                     return status, current_url, resp_headers, data
+                except http.client.IncompleteRead:
+                    self._close_quiet(conn)
+                    raise
                 except HTTPError:
                     raise
                 except (http.client.RemoteDisconnected, http.client.BadStatusLine,
@@ -300,7 +338,7 @@ class HlsFreezeTracker:
             return (now - prev[1]) >= threshold
 
     def record_segment(self, source_sid: str, seg_url: str, body: bytes = b"", *,
-                       ok: bool = True, now: float | None = None) -> str:
+                       ok: bool = True, now: float | None = None, size: int | None = None) -> str:
         """Observe un segment HLS. Retourne ``""`` si sain ou ``"seg-fail"`` / ``"seg-loop"`` si figé."""
         if not source_sid:
             return ""
@@ -317,14 +355,15 @@ class HlsFreezeTracker:
                 st = {"fails": 0, "last_url": "", "last_hash": b"", "same_count": 0, "ts": now}
                 self._segs[key] = st
             st["ts"] = now
-            if not ok or len(body) < 188:
+            length = len(body) if size is None else size
+            if not ok or length < 188:
                 st["fails"] = int(st["fails"]) + 1
                 if st["fails"] >= 2:
                     return "seg-fail"
                 return ""
             st["fails"] = 0
             if seg_url and seg_url != st["last_url"]:
-                fp = hashlib.sha1(body[:8192]).digest() + len(body).to_bytes(4, "big", signed=False)
+                fp = hashlib.sha1(body[:8192]).digest() + length.to_bytes(8, "big", signed=False)
                 if fp == st["last_hash"]:
                     st["same_count"] = int(st["same_count"]) + 1
                     st["last_url"] = seg_url

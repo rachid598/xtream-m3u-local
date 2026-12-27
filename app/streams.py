@@ -97,6 +97,8 @@ class StreamSession:
         self.segment_waiting = False
         self.segment_at = 0
         self._media_lock = threading.Lock()
+        self._hls_gaps = None
+        self._hls_force_switch = ""
         self._progress_at = 0.0
         self.delivery_since = 0.0
         self.unusable_until = 0.0
@@ -288,6 +290,33 @@ class StreamSession:
             self.segment_at = int(time.time())
             self.segment_waiting = False
 
+    def observe_hls(self, sid, probe, reason, health):
+        """Les téléchargements parallèles ne partagent que le bilan des fragments de la source active."""
+        from .hlsvideo import GapHistory
+        with self._media_lock:
+            if (self.served_sid != sid or self.cancelled.is_set() or self.closed.is_set()
+                    or self._hls_force_switch == sid):
+                return
+            if probe is not None:
+                if self._hls_gaps is None:
+                    self._hls_gaps = GapHistory()
+                gaps, video_reason = self._hls_gaps.observe(probe, time.monotonic())
+                for gap in gaps:
+                    self.trace("upstream", "video-gap", source=sid, gap_ms=gap)
+                reason = reason or video_reason
+            if not reason:
+                return
+            self.trace("upstream", reason, source=sid)
+            self.reason = reason
+            backups = getattr(self, "_hls_fallback_ids", ())
+            if not any(other != sid and (not health or not health.quarantined_seconds(other))
+                       for other in backups):
+                if self.unusable_until <= time.monotonic():
+                    self.trace("playback", "no-backup", source=sid)
+                self.unusable_until = time.monotonic() + 20
+                return
+            self._hls_force_switch = sid
+
     def set_versions(self, ids: list[str], names: dict[str, str] | None = None) -> None:
         self.versions = list(dict.fromkeys(ids))
         self.has_backups = len(self.versions) > 1
@@ -352,6 +381,8 @@ class StreamSession:
                               f"⚠️ Chaîne instable : « {self.channel} » a changé 5 fois de source "
                               f"(abonnement {self.provider}).", cooldown=6 * 3600)
         with self._media_lock:
+            self._hls_gaps = None
+            self._hls_force_switch = ""
             self.served_sid = sid
             self.served_provider = self.provider
             self.last_segment = 0.0
