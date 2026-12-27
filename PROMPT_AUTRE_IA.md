@@ -1,27 +1,11 @@
-# Prompt à transmettre à l'IA suivante
+# Consigne de reprise pour une autre IA
 
-Tu reprends le projet existant **Xtream M3U Local** (version 3.36.4). **Commence par lire `PASSATION_IA.md`, puis `README.md` et le code (`app/`, `tests/`). Ne repars pas de zéro.**
+Reprends **Xtream M3U Local** en lisant la [passation à jour](PASSATION_IA.md), la [feuille de route](FEUILLE_DE_ROUTE.md) et le [journal des versions jusqu’à la 5.0.6](https://github.com/rachid598/xtream-m3u-local/blob/v5.0.6/CHANGELOG.md). Le bilan date du 27 décembre 2026. Vérifie la branche, le commit et la version réellement installée avant de conclure.
 
-## Contexte
+La base publiée de ce bilan est [v5.0.6](https://github.com/rachid598/xtream-m3u-local/tree/v5.0.6). La branche par défaut utilise encore le programme 4.3.2. L’[aperçu HLS](https://github.com/rachid598/xtream-m3u-local/tree/codex/apercu-video-hls) sert à tester l’affichage. Il ne constitue pas une version installée.
 
-Serveur Unraid « Tower » (appdata sur pool NVMe), abonnement Xtream Codes valide : `player_api.php` fonctionne et la lecture directe `/live/USER/PASS/ID.ts` aussi, mais `get.php` ne donne pas de playlist. Le projet reconstruit les playlists depuis l'API Xtream :
+La priorité est d’expliquer ce que le serveur observe entre la réception du flux et la TV. Reproduis le cas d’une liste HLS active sans nouvel envoi vidéo avec le faux fournisseur. Vérifie le premier fragment, les requêtes partielles, le cache, la pause, la reprise et la bascule. Ne présente jamais un compteur, une liste ou des octets transmis comme la preuve que quelqu’un voit et entend le programme.
 
-- **un seul conteneur Docker**, Python 3.13 bibliothèque standard, interface HTML/CSS/JS sans framework ;
-- **port 7777** : `/p/<nom>.m3u` (playlists personnalisées à URL permanente : TV en direct, films et séries, TS ou HLS, replay), `/p/<nom>.xml` (EPG complété par l'API), serveur Xtream local `player_api.php` par appareil, relais TS/HLS/VOD avec limite de connexions ;
-- **port 7778** : interface Web en français, responsive — vues « Mes playlists » (éditeur en 4 parties Contenu/Organisation/Options/Guide ; direct/films/séries, règles, favoris, noms, numéros, groupes perso « TNT/Canal+ », doublons, inclusions/exclusions, ordre et noms de groupes, plusieurs playlists) « Guide TV » (maintenant, ce soir, recherche, aperçu ▶), « Catalogue fournisseur » (lecture seule, export JSON), « Appareils » (codes, identifiants Xtream locaux, priorité) et « Système » (lectures en cours, historique, diagnostic, sauvegarde) ;
-- données dans `/data/playlists.json` ; configuration Xtream uniquement par variables d'environnement (Compose / `.env` / template Unraid).
+Protège les playlists personnelles, les occurrences dans plusieurs groupes, l’ordre, les identifiants permanents, les réservations et les secours autorisés de chaque écran. Conserve une seule image pour les deux types d’installation et des données indépendantes. Teste aussi une configuration simple. Les données de démonstration doivent rester fictives.
 
-## Règles
-
-1. Ne jamais écrire d'identifiant Xtream réel dans le code, les tests, les journaux, la documentation ou GitHub.
-2. Ne pas casser : génération M3U, relais TS, URL permanentes, persistance, préservation du catalogue fournisseur.
-3. Garder les ports 7777/7778, un seul conteneur, aucune dépendance externe sans raison forte.
-4. Toute modification = tests (`python -m unittest discover -s tests -t .`) + si l'interface change, `node --check app/static/app.js` et le scénario `node tests/e2e_browser.mjs` contre `python -m tools.demo`.
-5. Ne pas annoncer qu'un dépôt, une image GHCR ou un déploiement fonctionne sans l'avoir vérifié.
-6. Mettre à jour `PASSATION_IA.md` à chaque étape importante (modifications, décisions, tests, problèmes, prochaines étapes).
-
-## Prochaines tâches probables
-
-Voir la section 8 de `PASSATION_IA.md` : retours des essais réels sur Unraid et Android TV, comparaison catalogue fournisseur / application TV, publication GHCR, évolutions (ordre et renommage des chaînes, favoris, VOD/séries, HLS).
-
-Pose des questions seulement si elles bloquent une opération irréversible ; sinon avance et livre des fichiers utilisables.
+Pour les prochaines décisions, distingue constat, hypothèse, test local, publication et installation. Explique en français simple le résultat, les limites et le moyen de revenir en arrière. Un document de reprise ne vaut pas autorisation de changer un serveur, de lancer une lecture réelle ou de publier une nouvelle version.
