@@ -101,6 +101,9 @@ class StreamSession:
         self._media_lock = threading.Lock()
         self.analysis_enabled = False
         self.signal = None
+        self.combined_choice = None
+        self.combined_target = ""
+        self.combined_until = 0.0
         self._progress = None
         self._hls_gaps = None
         self._hls_force_switch = ""
@@ -320,6 +323,44 @@ class StreamSession:
             self.segment_at = int(time.time())
             self.segment_waiting = False
 
+    def check_combined(self, sid, choose=None):
+        """Le décodeur ne décide jamais des droits. Le relais choisit au moment de la demande."""
+        signal = self.signal
+        choose = choose or self.combined_choice
+        if not signal or not choose or not sid or sid != self.served_sid:
+            return False
+        reason = signal.take_alert()
+        if not reason:
+            return False
+        now = time.monotonic()
+        with self._media_lock:
+            if (self.signal is not signal or self._hls_force_switch or self.pending_sid
+                    or self.cancelled.is_set() or self.closed.is_set()):
+                return False
+            if now < self.combined_until:
+                self.trace("playback", "av-hold", source=sid)
+                return False
+            self.combined_until = now + 60
+        # L'accès aux appareils et aux quotas prend d'autres verrous.
+        try:
+            target = choose(self, sid)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            target = ""
+        with self._media_lock:
+            if (self.signal is not signal or self.cancelled.is_set() or self.closed.is_set()
+                    or self.pending_sid or self._hls_force_switch):
+                return False
+            self.reason = reason
+            self.av_verified = False
+            if not target or target == sid or target not in self.versions:
+                self.trace("playback", "no-backup", source=sid)
+                self.unusable_until = now + 20
+                return False
+            self.combined_target = target
+            if self.kind == "hls":
+                self._hls_force_switch = sid
+            return True
+
     def observe_hls(self, sid, probe, reason, health):
         """Les téléchargements parallèles ne partagent que le bilan des fragments de la source active."""
         from .hlsvideo import GapHistory
@@ -421,6 +462,7 @@ class StreamSession:
             self._hls_gaps = None
             self._progress = None
             self._hls_force_switch = ""
+            self.combined_target = ""
             self.served_sid = sid
             self.served_provider = self.provider
             self.last_segment = 0.0
@@ -806,6 +848,7 @@ class StreamManager:
 
     # ---------------------------------------------------------- historique
     def _record(self, session: StreamSession) -> None:
+        session.combined_choice = None
         if session.signal:
             session.signal.close()
         if session.kind == "segment":
@@ -2336,6 +2379,8 @@ class LiveChannelPump:
             window += len(chunk)
             now = time.monotonic()
             if freeze_det is not None:
+                if served and not waited and self.session.check_combined(self.sid):
+                    return "frozen"
                 freeze_reason = freeze_det.feed(chunk, now=now)
                 if served:
                     self.session.observe_media(freeze_det)

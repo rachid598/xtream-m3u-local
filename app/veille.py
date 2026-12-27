@@ -130,7 +130,7 @@ class Watch:
             self.reason = ""
             self.stop.clear()
             self.session = self.last_signal = None
-            self.total = dict(stills=0, silences=0, errors=0, longest_ms=0, max_silence_ms=0)
+            self.total = dict(stills=0, silences=0, combined=0, errors=0, longest_ms=0, max_silence_ms=0)
             self.data = dict(running=True, device=label(d["name"]), channel=label(index[sid].get("name")),
                              minutes=minutes, started=0, status="Vérification des places", segments=0,
                              switches=0, **self.total)
@@ -211,11 +211,21 @@ class Watch:
             return
         if self.last_signal is not signal:
             if self.last_signal:
-                self.total = {k: self.data[k] for k in self.total}
+                # Inclure une alerte arrivée entre la dernière interrogation et la bascule.
+                self.total = self._read_signal(self.last_signal)[1]
             self.last_signal = signal
             self.cursor = 0
             self.note(f"Abonnement {s.served_provider} · " + label(s.playback()["playback"]["source"]))
+        current, totals = self._read_signal(signal)
+        with self.lock:
+            self.data.update(totals, switches=s.switches, provider=s.served_provider,
+                             source=label(s.playback()["playback"]["source"]), analysis=current,
+                             elapsed=max(0, int(time.time()) - self.data["started"]))
+
+    def _read_signal(self, signal):
         names = {"decoded": "Image et son décodés", "still": "Image fixe possible",
+                 "av-freeze": "Image fixe et silence simultanés",
+                 "av-repeat": "Image fixe et silence répétés",
                  "silence": "Passage silencieux", "motion": "Retour du mouvement",
                  "sound": "Retour du son", "drift": "Dérive audio et vidéo", "drift-end": "Horloges stabilisées"}
         current = signal.snapshot()
@@ -227,10 +237,7 @@ class Watch:
                                         (f" · {ms} ms" if ms is not None else "")})
                     del self.events[:-300]
         totals = {k: max(current[k], n) if k.endswith("_ms") else current[k] + n for k, n in self.total.items()}
-        with self.lock:
-            self.data.update(totals, switches=s.switches, provider=s.served_provider,
-                             source=label(s.playback()["playback"]["source"]), analysis=current,
-                             elapsed=max(0, int(time.time()) - self.data["started"]))
+        return current, totals
 
     def _listen(self, sid, token):
         latest, number, errors = None, None, 0

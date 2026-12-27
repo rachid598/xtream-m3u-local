@@ -98,9 +98,10 @@ window.veilleBar = ({h, btn, state, request, openDialog, toast}) => {
         h('div', {class:'veille-metrics'}, metric('Fragments', v.segments), metric('Bascules', v.switches),
           metric('Images fixes', v.stills), metric('Silences', v.silences), metric('Avertissements', v.errors),
           metric('Évolution A/V', short(a?.drift_ms))),
-        text(a?.state === 'actif' ? (a.drift ? 'Dérive durable détectée' : a.av ? 'Image et son décodés sur la source actuelle' : 'Décodage en cours')
+        text(a?.state === 'actif' ? (a.fixed && a.quiet ? 'Image fixe et silence en cours' : a.drift ? 'Dérive durable détectée' : a.av ? 'Image et son décodés sur la source actuelle' : 'Décodage en cours')
           : a ? 'Décodeur · ' + a.state : 'En attente du flux'),
-        text('Seuils de 2 s pour une image fixe et 0,3 s pour un silence. Un plan fixe ou un silence peut être volontaire. Les horloges ne mesurent pas le décalage sur la TV.'),
+        text('Alertes combinées · ' + (v.combined || 0) + ' · Le relais cherche un secours après 5 s de gel avec silence, ou deux épisodes distincts de 1 s de chevauchement en 30 s.'),
+        text('Un plan fixe de 2 s ou un silence de 0,3 s est compté séparément. Les horloges ne mesurent pas le décalage sur la TV.'),
         h('div', {class:'row'}, action, report),
         h('div', {class:'veille-log'}, [...v.events].reverse().map(e => h('div', {}, h('time', {text:time(e.at)}), h('span', {text:e.text})))));
       if (v.running) timer = setTimeout(refresh, 3500);

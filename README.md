@@ -1,5 +1,21 @@
 # Xtream M3U Local
 
+### Quand le son et l’image se bloquent ensemble en 5.0.5
+
+Sur un direct MPEG-TS en clair, y compris les fragments HLS compatibles, le serveur compare les
+horodatages des deux pistes. Il cherche un secours dans deux cas.
+
+- L’image reste fixe et le son silencieux pendant au moins 5 secondes communes.
+- Deux plans fixes distincts coïncident chacun avec un silence distinct pendant au moins
+  1 seconde, avec au plus 30 secondes entre les deux débuts de chevauchement.
+
+Un silence seul ou un plan fixe seul reste une observation. Le relais vérifie les droits des
+spectateurs et les places avant de changer de source. Il garde la lecture en cours si aucun
+secours n’est admissible. En HLS, la décision s’applique au rechargement de la liste.
+Le délai de 60 secondes entre deux tentatives liées à ces alertes ne désactive pas les
+autres protections contre les pannes. Le journal de lecture indique le motif et la reprise.
+Le contenu d’une émission peut lui-même comporter une image immobile sans son.
+
 ### Surveiller une chaîne depuis la version 5.0.4
 
 Dans **Accueil → Surveillance silencieuse**, choisis un appareil, sa chaîne et la durée.

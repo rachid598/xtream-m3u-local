@@ -2,6 +2,13 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.5] — 2026-12-27
+
+- Le relais compare les périodes de gel et de silence sur les horloges du programme. Une coïncidence de 5 s ou deux coïncidences distinctes d’au moins 1 s en 30 s déclenchent la recherche d’un secours en HLS et MPEG-TS compatibles.
+- Le choix respecte la playlist, les droits de chaque écran et les réservations. Une alerte combinée seule ne place pas la chaîne en quarantaine pour les autres utilisateurs. Les tentatives sur ce motif sont espacées d’une minute sur la lecture.
+- L’accueil et le journal précisent le motif. La surveillance silencieuse conserve les alertes de la version précédente lors du changement de source.
+- Aucun changement de format pour les listes, appareils ou affectations.
+
 ## [5.0.4] — 2026-12-27
 
 - HLS repère plus vite une liste qui n’avance plus lorsque le lecteur la redemande et ne reçoit plus de nouveau fragment. Une pause du lecteur ou des requêtes groupées ne suffisent pas.

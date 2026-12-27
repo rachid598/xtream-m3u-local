@@ -83,13 +83,13 @@ class Observation(unittest.TestCase):
         signal = Signal(lambda name, ms: events.append(name))
         with patch("app.signalwatch.time.monotonic", return_value=100) as now:
             for _ in range(4):
-                signal.parse(b"0,")
-                signal.parse(b"1,")
+                signal.parse(b"[Parsed_showinfo_1 @ test] n: 1 pts:1 pts_time:0.1 ")
+                signal.parse(b"[Parsed_ashowinfo_1 @ test] n:1 pts:1 pts_time:0.1 ")
             self.assertTrue(signal.snapshot()["av"])
             now.return_value = 119
-            signal.parse(b"0,")
+            signal.parse(b"[Parsed_showinfo_1 @ test] n: 2 pts:2 pts_time:0.2 ")
             self.assertFalse(signal.snapshot()["av"])
-            signal.parse(b"1,")
+            signal.parse(b"[Parsed_ashowinfo_1 @ test] n:2 pts:2 pts_time:0.2 ")
             self.assertTrue(signal.snapshot()["av"])
             self.assertEqual(events, ["decoded"])
 

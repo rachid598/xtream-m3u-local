@@ -27,7 +27,7 @@ KINDS = frozenset("account start stop replaced expired limit cooldown denied man
                   "lag stalled ended failed busy no-video no-audio audio-shift audio-gaps video-gaps "
                   "video-gap video-loss video-loop video-slate no-backup pts null low-bitrate "
                   "slow manual full cancelled reconnect internal unavailable "
-                  "still motion silence sound drift drift-end decoded".split())
+                  "still motion silence sound drift drift-end decoded av-freeze av-repeat av-hold".split())
 LAYERS = {"server", "account", "upstream", "downstream", "playback"}
 MODES = {"hls", "live", "movie", "series", "timeshift"}
 

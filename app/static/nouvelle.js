@@ -686,8 +686,12 @@
     const waiting = !hls && (s.idle >= 4 || blocked || s.no_backup);
     const analysis = p.analysis;
     const decoded = analysis?.state === 'actif' && analysis.av && Date.now() / 1000 - analysis.last < 18;
-    const verified = !p.pending && !p.segment_waiting && !waiting && (decoded || (p.av_verified && !hls));
+    const both = decoded && analysis.fixed && analysis.quiet;
+    const combined = ['av-freeze', 'av-repeat'].includes(p.reason);
+    const verified = !p.pending && !p.segment_waiting && !waiting && !both && !s.no_backup && (decoded || (p.av_verified && !hls));
     const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
+      : combined && s.no_backup ? 'Image fixe et silence · aucun secours autorisé disponible'
+      : both ? 'Image fixe et silence en cours · vérification'
       : hls && p.segment_waiting ? 'Liste reçue · fragments vidéo en attente'
       : verified && decoded ? (changed ? 'Reprise confirmée · image et son décodés' : 'Image et son décodés')
       : hls && p.segment_at ? 'Fragments HLS transmis · image et son à vérifier'
@@ -733,6 +737,8 @@
     const cause = { 'no-audio': 'Son absent', 'audio-shift': 'Son décalé', 'no-video': 'Image absente',
       'audio-gaps': 'Coupures audio répétées',
       'video-gaps': 'Coupures vidéo répétées',
+      'av-freeze': 'Image fixe et silence simultanés pendant au moins 5 s',
+      'av-repeat': 'Deux gels avec silence en 30 s',
       'video-loop': 'Séquence vidéo en boucle', 'video-slate': 'Image fixe envoyée en accéléré',
       pts: 'Image figée', null: 'Paquets vides', 'low-bitrate': 'Débit insuffisant', slow: 'Débit en baisse',
       ended: 'Fin du flux reçu', failed: 'Erreur de lecture', stalled: 'Flux sans réponse',

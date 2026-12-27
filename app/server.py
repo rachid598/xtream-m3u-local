@@ -1504,6 +1504,20 @@ class Handler(BaseHTTPRequestHandler):
                                               ranks.get(source(sid), len(ranks))))
         return ordered
 
+    def _combined_backup(self, session, sid, plan=None):
+        """Vérifier le plan, la place et les droits de tous les écrans avant de lâcher le direct."""
+        health = getattr(self.streams, "health", None)
+        ids = [s for s in session.versions if s != sid and (plan is None or s in plan)
+               and not (health and health.quarantined_seconds(s))]
+        for other in self._backup_order(sid, ids, session.source_names, session.playback_scope):
+            if not self._still_allowed(session, other):
+                continue
+            provider = self.api.provider_of(other)
+            if self.busy_wait(provider) or not self.streams.move(session, provider, check_only=True):
+                continue
+            return other
+        return ""
+
     def _live_order(self, ids, names, device, adaptive):
         """Même politique en TS et HLS. L'émulateur a déjà traité les épingles et le profil qualité."""
         if len(ids) < 2:
@@ -1775,6 +1789,8 @@ class Handler(BaseHTTPRequestHandler):
                 now = current()
                 candidates = ids[now + 1:] + ids[:now]
                 ordered = self._backup_order(ids[now], candidates, session.source_names, session.playback_scope)
+                if outcome == "frozen" and session.combined_target:
+                    ordered = [s for s in ordered if s == session.combined_target]
                 others = [ids.index(s) for s in ordered]
                 again = [now] if outcome in ("ended", "failed", "stalled") or not others else []
                 different = others and self.api.provider_of(ids[others[0]]) != self.api.provider_of(ids[now])
@@ -1801,6 +1817,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   timeout=self.config.failover_connect_seconds)
                 except (HTTPError, URLError, TimeoutError, OSError, HTTPException, ValueError) as exc:
                     LOG.warning("Réouverture de %s impossible (%s)", sid, getattr(exc, "code", type(exc).__name__))
+                    continue
+                if session.cancelled.is_set() or not self._still_allowed(session, sid):
+                    _shutdown_upstream(upstream)
                     continue
                 try:
                     tune_stream_socket(upstream.fp.raw._sock)
@@ -2155,6 +2174,7 @@ class Handler(BaseHTTPRequestHandler):
             if previous in ids and time.monotonic() - remembered["closed_at"] <= 15:
                 session.reconnect_from = (previous, self.api.provider_of(previous))
                 session.reason = remembered.get("reason", "")
+                session.combined_until = remembered.get("combined_until", 0.0)
         base_wait = self.config.failover_return_minutes * 60
         wait_best = remembered["wait"] if remembered else base_wait
         outcome = ""
@@ -2164,7 +2184,7 @@ class Handler(BaseHTTPRequestHandler):
             nonlocal index
             if new == index:
                 return
-            if health is not None:
+            if health is not None and not (cause == "frozen" and session.reason in ("av-freeze", "av-repeat")):
                 health.record_failure(ids[index], immediate=(cause == "frozen"))
             LOG.info("Bascule automatique sans coupure (%s) : %s → %s", cause, ids[index], ids[new])
             index = new
@@ -2224,7 +2244,9 @@ class Handler(BaseHTTPRequestHandler):
                     index, switches = 0, 0
                     continue
                 sid, follow = ids[index], state.pop("next", "")
-                if health is not None and outcome != "full" and follow != sid:
+                if outcome == "frozen" and session.combined_target:
+                    follow = follow or session.combined_target
+                elif health is not None and outcome != "full" and follow != sid:
                     health.record_failure(sid, immediate=(outcome == "frozen"))
                 trial = memory.get(mem_key, {}).get("trial") if reconnect else (started if index == 0 and switches == 0 else None)
                 if index == 0 and trial and time.monotonic() - trial < 60 and wait_best:
@@ -2245,7 +2267,8 @@ class Handler(BaseHTTPRequestHandler):
                     if state["headers_sent"] and session.served_sid:
                         session.reconnect_needed = True
                         choice.update(from_sid=session.served_sid, from_tv=(device.get("id", ""), client),
-                                      closed_at=time.monotonic(), reason=session.reason)
+                                      closed_at=time.monotonic(), reason=session.reason,
+                                      combined_until=session.combined_until)
                         memory[mem_key] = choice
                         break
                     memory[mem_key] = choice
@@ -2275,6 +2298,7 @@ class Handler(BaseHTTPRequestHandler):
         """Relaie une version. Retourne client | cancelled | failed | stalled | frozen | slow | ended | best | busy."""
         stall = self.config.failover_stall_seconds
         freeze_sec = self.config.failover_freeze_seconds if has_backup else 0.0
+        session.combined_choice = self._combined_backup if freeze_sec else None
         connect_timeout = (min(stall + 4, self.config.failover_connect_seconds)
                            if (has_backup and not state.get("headers_sent")) else (stall + 4))
         url = self.api.direct_stream(sid)
@@ -2411,6 +2435,8 @@ class Handler(BaseHTTPRequestHandler):
                     if freeze_det is not None:
                         freeze_det = TsFreezeDetector(freeze_seconds=freeze_sec, low_bitrate_seconds=freeze_sec + 2)
                 if freeze_det is not None:
+                    if now - arrived < 1 and session.check_combined(sid):
+                        return "frozen"
                     freeze_reason = freeze_det.feed(chunk, now=now)
                     session.observe_media(freeze_det)
                     if freeze_reason:
@@ -2981,6 +3007,8 @@ class Handler(BaseHTTPRequestHandler):
             session.set_versions(requested, names)
             self.streams.follow_manual_switch(session)
         prev_sid = getattr(session, "_hls_active_sid", "")
+        if not head_only:
+            session.check_combined(prev_sid, lambda s, sid: self._combined_backup(s, sid, requested))
         forced_bad = getattr(session, "_hls_force_switch", "")
         # Choisir uniquement dans le plan recalculé. Conserver la source en
         # dernier recours si aucun autre compte n'a de place ou de droits.
@@ -3069,9 +3097,10 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             if forced_bad and sid == forced_bad:
                 session._hls_force_switch = ""
+                session.combined_target = ""
                 session.unusable_until = time.monotonic() + 20
                 session.trace("playback", "no-backup", source=sid)
-            elif forced_bad and health:
+            elif forced_bad and health and not session.combined_target:
                 health.record_failure(forced_bad, immediate=True)
             session._hls_fallback_ids = requested
             session._hls_primary_id = primary_id
@@ -3156,6 +3185,8 @@ class Handler(BaseHTTPRequestHandler):
             fallback_ids = list(getattr(session, "_hls_fallback_ids", ()) or ())
             active_sid = getattr(session, "_hls_active_sid", "")
             if len(fallback_ids) > 1:
+                if not head_only:
+                    session.check_combined(active_sid, self._combined_backup)
                 frozen_flag = False
                 started = time.monotonic()
                 try:
@@ -3184,7 +3215,7 @@ class Handler(BaseHTTPRequestHandler):
                     alts = self._backup_order(active_sid, fallback_ids, session.source_names, scope)
                     if alts:
                         health = getattr(self.streams, "health", None)
-                        if health is not None and active_sid:
+                        if health is not None and active_sid and not session.combined_target:
                             health.record_failure(active_sid, immediate=frozen_flag)
                         primary_id = getattr(session, "_hls_primary_id", fallback_ids[0])
                         for alt_sid in alts:
@@ -3231,6 +3262,10 @@ class Handler(BaseHTTPRequestHandler):
                                 session.trace("upstream", "refused" if isinstance(alt_exc, HTTPError) else "network",
                                               source=alt_sid, provider=provider, status=getattr(alt_exc, "code", None))
                                 continue
+            if session and session.combined_target:
+                session.combined_target = ""
+                session.unusable_until = time.monotonic() + 20
+                session.trace("playback", "no-backup", source=active_sid)
             self.hls_manifest(url, session, head_only=head_only)
         else:
             ext = seg.group(2).lower()

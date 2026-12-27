@@ -16,7 +16,67 @@ from .raccord import Tables, stamp, diff, SECOND, PACKET
 FFMPEG = shutil.which("ffmpeg")
 # Priorité au relais. Au plus deux décodeurs, une seule file bornée par lecture.
 SLOTS = threading.BoundedSemaphore(2)
-DURATION = re.compile(rb"(freeze|silence)_duration:\s*(\d+(?:\.\d+)?)")
+NUMBER = rb"(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+DURATION = re.compile(rb"(freeze|silence)_duration:\s*" + NUMBER)
+START = re.compile(rb"(freeze|silence)_start:\s*" + NUMBER)
+FRAME = re.compile(rb"^\[Parsed_(a?)showinfo_\d+ [^]]+\]\s+n:\s*\d+ .*?\bpts_time:\s*" + NUMBER)
+
+
+class Combined:
+    """Intersections sur le temps du programme, même pour des fragments décodés en rafale.
+
+    FFmpeg annonce le début d'un plan fixe avec deux secondes de retard.
+    Conserver donc les silences déjà terminés. Un saut de temps efface les preuves.
+    """
+
+    def __init__(self):
+        self.clocks = [None, None]
+        self.windows = [deque(maxlen=20), deque(maxlen=64)]
+        self.first = self.reported = None
+
+    def begin(self, track, start):
+        clock = self.clocks[track]
+        if clock is None or start < clock - 3 or start > clock + 1:
+            return
+        self.windows[track].append([start, None])
+
+    def finish(self, track, duration):
+        spans = self.windows[track]
+        if spans and spans[-1][1] is None:
+            spans[-1][1] = spans[-1][0] + duration
+
+    def advance(self, track, pts):
+        last = self.clocks[track]
+        if last is not None and not -.1 <= pts - last <= 1:
+            self.__init__()
+        self.clocks[track] = pts
+        if None in self.clocks or not all(self.windows):
+            return
+        now = min(self.clocks)
+        # Le second début peut n'être connu qu'après 2 s de confirmation.
+        if self.first and now - self.first[2] > 33:
+            self.first = None
+        for spans in self.windows:
+            while spans and spans[0][1] is not None and spans[0][1] < now - 3:
+                spans.popleft()
+        for vs, ve in self.windows[0]:
+            for aus, aue in self.windows[1]:
+                start = max(vs, aus)
+                end = min(now, ve if ve is not None else now, aue if aue is not None else now)
+                overlap = round(1000 * (end - start))
+                if overlap < 1000 or (self.reported and (vs <= self.reported[0] or aus <= self.reported[1])):
+                    continue
+                reason = None
+                if overlap >= 5000:
+                    reason = "av-freeze"
+                elif not self.first or start - self.first[2] > 30:
+                    self.first = (vs, aus, start)
+                elif vs > self.first[0] and aus > self.first[1]:
+                    reason = "av-repeat"
+                if reason:
+                    self.reported = (vs, aus)
+                    self.first = None
+                    return reason, overlap
 
 
 class Drift:
@@ -109,6 +169,9 @@ class Signal:
     def __init__(self, trace):
         self.trace = trace
         self.transport = Transport()
+        self.combined = Combined()
+        self.incidents = 0
+        self._alert = None
         self.frames = self.sounds = self.freezes = self.silences = self.errors = 0
         self.fixed = self.quiet = self.verified = False
         self.longest = self.max_silence = self.skipped = 0
@@ -126,7 +189,7 @@ class Signal:
 
     def snapshot(self):
         return dict(state=self.state, frames=self.frames, audio=self.sounds,
-                    stills=self.freezes, silences=self.silences, errors=self.errors,
+                    stills=self.freezes, silences=self.silences, errors=self.errors, combined=self.incidents,
                     fixed=self.fixed, quiet=self.quiet, drift_ms=self.transport.clock.delta,
                     drift=self.transport.clock.warning, longest_ms=self.longest,
                     max_silence_ms=self.max_silence, skipped=self.skipped,
@@ -143,9 +206,19 @@ class Signal:
         with self._lock:
             return list(self.events)
 
+    def take_alert(self):
+        if self._alert is None:
+            return
+        with self._lock:
+            alert, self._alert = self._alert, None
+        if alert and not self.stop.is_set() and time.monotonic() - alert[1] <= 20:
+            return alert[0]
+
     def parse(self, line):
-        if line.startswith((b"0,", b"1,")):
-            if line.startswith(b"0,"):
+        frame = FRAME.match(line)
+        if frame:
+            audio = bool(frame[1])
+            if not audio:
                 self.frames += 1
                 self.last_frame = time.monotonic()
             else:
@@ -154,7 +227,17 @@ class Signal:
             if not self.verified and self.frames >= 4 and self.sounds >= 4:
                 self.verified = True
                 self.event("decoded")
+            incident = self.combined.advance(int(audio), float(frame[2]))
+            if incident and self.verified:
+                kind, ms = incident
+                self.incidents += 1
+                self.event(kind, ms)
+                with self._lock:
+                    self._alert = (kind, time.monotonic())
             return
+        start = START.search(line)
+        if start:
+            self.combined.begin(int(start[1] == b"silence"), float(start[2]))
         if b"freeze_start:" in line and not self.fixed:
             self.fixed = True
             self.freezes += 1
@@ -165,6 +248,7 @@ class Signal:
             self.event("silence")
         m = DURATION.search(line)
         if m:
+            self.combined.finish(int(m[1] == b"silence"), float(m[2]))
             ms = round(float(m[2]) * 1000)
             if m[1] == b"freeze":
                 self.fixed = False
@@ -230,25 +314,24 @@ class Signal:
         self.stop.set()
 
     def _run(self):
-        proc = reader = filters = None
+        proc = reader = None
         try:
             args = [FFMPEG, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "info",
                     "-protocol_whitelist", "pipe", "-threads", "1", "-filter_threads", "1",
                     "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?",
-                    "-vf", "scale=160:90:flags=fast_bilinear,format=gray,freezedetect=n=-45dB:d=2",
-                    "-af", "silencedetect=n=-48dB:d=0.30", "-fps_mode", "passthrough",
-                    "-threads:v", "1", "-flush_packets", "1", "-f", "framecrc", "pipe:1"]
+                    "-vf", "scale=160:90:flags=fast_bilinear,format=gray,freezedetect=n=-45dB:d=2,showinfo=checksum=0",
+                    "-af", "silencedetect=n=-48dB:d=0.30,ashowinfo", "-fps_mode", "passthrough",
+                    "-threads:v", "1", "-f", "null", "-"]
             proc = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                    stdout=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if hasattr(os, "setpriority"):
                 try:
                     os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
                 except OSError:
                     pass
-            reader = threading.Thread(target=self.lines, args=(proc.stdout,), daemon=True, name="mesures-av")
-            filters = threading.Thread(target=self.lines, args=(proc.stderr,), daemon=True, name="diagnostic-av")
+            # Un seul tube ordonné pour les horodatages et les événements des filtres.
+            reader = threading.Thread(target=self.lines, args=(proc.stderr,), daemon=True, name="mesures-av")
             reader.start()
-            filters.start()
             self.state = "actif"
             while not self.stop.is_set():
                 try:
@@ -281,10 +364,7 @@ class Signal:
                         proc.wait()
                     if reader and reader.is_alive():
                         reader.join(1)
-                    if filters and filters.is_alive():
-                        filters.join(1)
                     proc.stderr.close()
-                    proc.stdout.close()
                 while not self.input.empty():
                     self.input.get_nowait()
             finally:
