@@ -631,6 +631,9 @@
     const local = playing().filter(usesAccount).length;
     return { sample, stale, max, local, gap: stale ? 0 : sample.gap || 0 };
   }
+  // La durée de la session inclut aussi les rechargements de la liste sans vidéo.
+  const hlsUnconfirmed = (s) => s.kind === 'hls' && s.playback?.version > 0
+    && !s.playback.pending && (s.playback.segment_waiting || !s.playback.segment_at);
   function health() {
     if (state.offline) return ['Le serveur ne répond pas', 'Vérifie que le conteneur est démarré. Nouvel essai toutes les 5 secondes.'];
     const s = state.status || {};
@@ -649,10 +652,10 @@
     if (remote) parts.push(`${plural(remote, 'écran', 'écrans')} sur un autre abonnement.`);
     if (active.some((r) => r.playback?.pending && (r.playback.attempts || r.playback.version))) return ['Reprise en cours', parts.join(' ')];
     if (active.some((r) => r.playback && !r.playback.version)) return ['Connexion en cours', parts.join(' ')];
+    if (active.some(hlsUnconfirmed)) return ['Lecture non confirmée', 'La liste HLS a été reçue. Consulte le dernier envoi vidéo sur la fiche du lecteur.'];
     if (active.some((r) => r.playback?.av_verified && (r.switches || r.resumes))) return ['Direct repris', parts.join(' ')];
     if (active.some((r) => r.playback?.version > 1 || r.switches)) return ['Sur une autre source', parts.join(' ')];
     if (active.some((r) => r.playback && r.resumes)) return ['Flux reçu', parts.join(' ')];
-    if (active.some((r) => r.playback?.segment_waiting)) return ['Fragments vidéo en attente', parts.join(' ')];
     if (stale && sample) return ['Compteur à vérifier', parts.join(' ')];
     if (gap) return ['Écart de connexions', parts.join(' ')];
     if (!active.length && lastIncident()) return ['Dernier incident', parts.join(' ')];
@@ -685,14 +688,19 @@
     const blocked = !hls && s.delivery_wait >= 4;
     const waiting = !hls && (s.idle >= 4 || blocked || s.no_backup);
     const analysis = p.analysis;
-    const decoded = analysis?.state === 'actif' && analysis.av && Date.now() / 1000 - analysis.last < 18;
+    const unconfirmed = hlsUnconfirmed(s);
+    const fresh = analysis?.state === 'actif' && Date.now() / 1000 - analysis.last < 18;
+    const decoded = fresh && analysis.av;
     const both = decoded && analysis.fixed && analysis.quiet;
     const combined = ['av-freeze', 'av-repeat'].includes(p.reason);
-    const verified = !p.pending && !p.segment_waiting && !waiting && !both && !s.no_backup && (decoded || (p.av_verified && !hls));
+    const verified = p.version && !p.pending && !unconfirmed && !waiting && !both && !s.no_backup && (decoded || (p.av_verified && !hls));
+    const videoTime = hls && p.version && !p.pending && (p.segment_at
+      ? 'Dernier envoi vidéo détecté à ' + new Date(p.segment_at * 1000).toLocaleTimeString('fr-FR')
+      : 'Aucun envoi vidéo détecté sur cette source.');
     const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
       : combined && s.no_backup ? 'Image fixe et silence · aucun secours autorisé disponible'
+      : unconfirmed ? videoTime
       : both ? 'Image fixe et silence en cours · vérification'
-      : hls && p.segment_waiting ? 'Liste reçue · fragments vidéo en attente'
       : verified && decoded ? (changed ? 'Reprise confirmée · image et son décodés' : 'Image et son décodés')
       : hls && p.segment_at ? 'Fragments HLS transmis · image et son à vérifier'
       : hls ? 'Liste HLS reçue · lecture non vérifiée'
@@ -705,12 +713,15 @@
     const target = sourceLine(p.target_provider, p.target);
     return h('div', { class: `small playback${verified ? ' verified' : recovering ? ' waiting' : ''}`, role: 'status' },
       h('strong', { text: status }),
+      videoTime && status !== videoTime ? h('span', { text: videoTime }) : null,
+      unconfirmed ? h('span', { text: (p.segment_waiting ? 'Le lecteur a redemandé la liste HLS.' : 'Liste HLS reçue.')
+        + ' Seul le lecteur peut confirmer si l’image défile ou si la TV est en pause.' }) : null,
       p.watch ? h('span', { text: 'Surveillance silencieuse · priorité aux TV' }) : null,
-      analysis ? h('span', {text: [
+      analysis && !unconfirmed ? h('span', {text: [
         analysis.state !== 'actif' ? 'Analyse · ' + analysis.state : '',
         analysis.fixed ? 'Image fixe possible' : analysis.stills ? 'Images fixes · ' + analysis.stills : '',
         analysis.quiet ? 'Passage silencieux' : analysis.silences ? 'Silences · ' + analysis.silences : '',
-        analysis.drift_ms != null ? (analysis.drift ? 'Dérive durable' : 'Évolution A/V') + ' · ' + analysis.drift_ms + ' ms' : ''
+        fresh && analysis.drift_ms != null ? (analysis.drift ? 'Dérive durable' : 'Évolution A/V') + ' · ' + analysis.drift_ms + ' ms' : ''
       ].filter(Boolean).join('  ·  ')}) : null,
       current ? h('span', { text: (recovering ? 'Dernier flux · ' : p.version > 1 ? 'Secours · ' : '') + current }) : null,
       recovering && target ? h('span', { text: `Essai · ${target}` }) : null,
@@ -1348,7 +1359,7 @@
   const settings = window.NouvelleReglages(tools);
   const people = window.NouvellePersonnes(tools);
   const foyer = window.XtreamFoyer ? window.XtreamFoyer({
-    ...tools, settings, playbackPanel, playlistCards, newPlaylist, deviceMenu, deviceState, lastIncident,
+    ...tools, settings, playbackPanel, hlsUnconfirmed, playlistCards, newPlaylist, deviceMenu, deviceState, lastIncident,
     loadAccounts, storage, applyTheme, selectTab, loadCovers,
   }) : null;
   if (foyer) Object.assign(VIEWS, { abonnements: 'abonnements', ajouter: 'personnes', attribution: 'abonnements', connexion: 'abonnements' });

@@ -84,13 +84,17 @@ window.XtreamFoyer = (ui) => {
     const who = [...new Set(screens.map(owner).filter(Boolean))].join(', ');
     const names = screens.map((d) => d.name).join(', ') || s.device || 'Lecteur local';
     const backup = s.playback?.version > 1;
-    const waiting = s.playback?.pending || (s.kind === 'live' && (s.idle >= 4 || s.delivery_wait >= 4)) || s.playback?.segment_waiting;
-    const status = s.playback?.pending ? 'Connexion…' : s.no_backup ? 'Secours épuisés' : waiting ? 'En attente' : backup ? 'Secours actif' : 'En direct';
+    const connecting = s.playback?.pending || (s.kind === 'hls' && !s.playback?.version);
+    const unconfirmed = ui.hlsUnconfirmed(s);
+    const waiting = s.kind === 'live' && (s.idle >= 4 || s.delivery_wait >= 4);
+    const status = connecting ? 'Connexion…' : s.no_backup ? 'Secours épuisés'
+      : unconfirmed ? 'Lecture non confirmée' : waiting ? 'En attente' : backup ? 'Secours actif'
+      : s.kind === 'hls' ? 'Vidéo envoyée' : 'En direct';
     const format = s.kind === 'live' ? 'MPEG-TS' : s.kind === 'hls' ? 'HLS' : 'À la demande';
     return card(row(avatar(who || names, n), grow(bold(who || names), sub(who ? names : format)),
-      badge(status, waiting || backup || s.no_backup ? 'alt' : 'good')),
+      badge(status, connecting || waiting || backup || s.no_backup ? 'alt' : unconfirmed ? '' : 'good')),
     div('fx-program shade' + n % 3, logo(s.channel || s.label || '', s.logo, 'big'),
-      grow(title(s.channel || s.label || s.item_id), h('span', { text: format + ' · ' + ui.duration(s.seconds) }))),
+      grow(title(s.channel || s.label || s.item_id), h('span', { text: format + (s.kind === 'hls' ? ' · Session de ' : ' · ') + ui.duration(s.seconds) }))),
     s.playback ? playbackPanel(s) : sub(pretty(s.provider)),
     row(link('#reglages/historique', 'Journal', 'btn text'),
       ['live', 'hls'].includes(s.kind) ? btn('Changer de flux', ui.streamAction('/api/streams/' + s.id + '/switch', 'Changement demandé. Le lecteur doit se reconnecter.')) : null,
@@ -106,7 +110,7 @@ window.XtreamFoyer = (ui) => {
     document.querySelector('.veille-bar')?.refresh?.(state.streams.watch);
     const last = state.streams.recent?.[0];
     const count = document.getElementById('fx-count');
-    count.textContent = now.length ? now.length + (now.length > 1 ? ' lectures en cours' : ' lecture en cours') : 'Aucune lecture en cours';
+    count.textContent = now.length ? now.length + (now.length > 1 ? ' sessions ouvertes' : ' session ouverte') : 'Aucune lecture en cours';
     const stats = div('fx-capacity', state.sources.map((s, i) => {
       const sample = state.streams.occupancy?.[s.id];
       const account = ui.accountOf(s.id);

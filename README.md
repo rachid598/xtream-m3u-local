@@ -2,6 +2,8 @@
 
 > **Point de reprise du 27 décembre 2026** · [Bilan et vérifications](PASSATION_IA.md) · [Améliorations restantes](FEUILLE_DE_ROUTE.md) · [Guide Unraid](PROMPT_HERMES_UNRAID.md)
 >
+> **Branche de démonstration.** Ce code teste le nouvel affichage sans changer le relais ni publier de version Docker.
+>
 > Les deux installations suivies utilisent le [code publié en 5.0.6](https://github.com/rachid598/xtream-m3u-local/tree/v5.0.6) et la même image Docker versionnée. La branche par défaut conserve le programme 4.3.2. Le [journal des versions 5.x](https://github.com/rachid598/xtream-m3u-local/blob/v5.0.6/CHANGELOG.md) et l’[aperçu du suivi vidéo HLS](https://github.com/rachid598/xtream-m3u-local/tree/codex/apercu-video-hls) sont accessibles séparément. L’aperçu reste en cours de validation.
 
 ### Secours par pays en 5.0.6
