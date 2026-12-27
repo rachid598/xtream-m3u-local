@@ -1,5 +1,18 @@
 # Xtream M3U Local
 
+### Secours par pays en 5.0.6
+
+Quand plusieurs versions ont le même nom, le serveur compare les pays indiqués par le fournisseur.
+Il lit d’abord le préfixe de la chaîne, puis la catégorie si nécessaire. Une version épinglée
+sert de référence. Une édition allemande identifiée ne peut donc plus remplacer l’édition française
+du même nom. Ce contrôle s’ajoute aux droits de chaque appareil et aux exclusions de la playlist.
+
+Les indications de pays peuvent manquer ou être erronées. Une version sans pays connu peut rester
+disponible. Si la source ne précise aucun pays et que les candidats indiquent des pays différents,
+le serveur écarte ces candidats contradictoires. Dans un groupe régional arabe, le marqueur générique
+AR reste compatible avec un pays arabe pour la même chaîne. Le serveur ne reconnaît pas la langue
+par le son. Une chaîne qui perd son dernier secours reste visible avec sa source principale.
+
 ### Quand le son et l’image se bloquent ensemble en 5.0.5
 
 Sur un direct MPEG-TS en clair, y compris les fragments HLS compatibles, le serveur compare les

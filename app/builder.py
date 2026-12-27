@@ -239,7 +239,7 @@ def match_name(name: str) -> str:
 
 
 _REGION_PREFIX = re.compile(r"^\W*(?:(bein)\s+)?([a-z0-9]{1,4})(?:\s*-\s*(?:vip|ott|hd|fhd|raw))?\s*[:|\-\]●•»◉]+\s*")
-_ARAB_COUNTRIES = frozenset("ar ma dz tn ly mr eg sa ksa ae uae qa kw om bh iq jo lb sy ps sd ye".split())
+_ARAB_COUNTRIES = secours.ARAB_COUNTRIES
 _OTHER_COUNTRIES = frozenset("af at au br ca ch cz de dk es fi gb gr hr hu in it jp kr nl no nz pl pt ro ru se sk tr uk us".split())
 _ARAB_CATEGORY = re.compile(
     r"^\W*(?:ar[| :\-]|arabic\b|maghreb\b|maroc\b|morocco\b|algerie\b|tunisie\b|egypt\b|mbc groupe\b|thmanyah\b|starzplay ad sport\b|"
@@ -814,11 +814,20 @@ def _smart_backups(api, entries, selected, items, categories, saved, uhd):
         if options:
             pin = pins.get(sid)
             primary = pin if pin in options else sid
+            # Examiner aussi les doublons du groupe et les équivalences du guide,
+            # avant de limiter les secours. Une épingle explicite reste le départ.
+            regional_ar = (item.get("_regional_group") or ("",))[0] == "ar"
+            options = secours.same_edition(by_id[primary], [sid, *options], by_id.get, categories,
+                                            regional_ar=regional_ar)
             last = {s for s in options if quality(by_id[s]["name"]) == UHD_QUALITY} if uhd == "backup" else set()
             ordered = secours.prioritize(primary, options, hosts, last=last)
-            # L'épingle est appliquée ensuite. Conserver sa place même au-delà de huit candidats.
             if primary != sid:
-                ordered.insert(0, primary)
+                # L'identifiant de la chaîne dans le lecteur ne change pas. Ne pas
+                # réintroduire sa version d'origine si l'épingle a une autre édition.
+                item = {**item, "pinned_stream": primary}
+                if sid in ordered:
+                    ordered.remove(sid)
+                    ordered.insert(0, sid)
             item = {**item, "alternates": ordered[:MAX_ALTERNATES]}
         result.append((item, group))
     return result

@@ -82,16 +82,18 @@ def _supplements(api, saved, order):
 def _extend(api, item, saved, catalog):
     # Même moteur que la playlist, nom d'origine uniquement. Les alias personnels
     # et numéros de chaînes ne peuvent pas servir à obtenir d'autres contenus.
-    from .builder import extend_alternates_from_catalog
+    from .builder import MAX_ALTERNATES, extend_alternates_from_catalog
+    from .secours import same_edition
     if not catalog or item.get("_regional_group"):
         return []
     items, categories, excluded = catalog
-    original = api.lookup("live", item["stream_id"])
+    original = api.lookup("live", item.get("pinned_stream") or item["stream_id"])
     if not original:
         return []
     rows = extend_alternates_from_catalog([({**original, "alternates": []}, "")],
-                                          items, saved.get("uhd", "backup"), excluded, categories)
-    return rows[0][0].get("alternates", [])
+                                          items, saved.get("uhd", "backup"), excluded, categories, limit=None)
+    ids = rows[0][0].get("alternates", [])
+    return same_edition(original, ids, lambda sid: api.lookup("live", sid), categories)[:MAX_ALTERNATES]
 
 
 def filter_plan(device, ids, saved, api=None, item=None):

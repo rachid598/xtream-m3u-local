@@ -2,9 +2,72 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 from .providers import decode
+
+
+# Ne pas appliquer match_name ici. Il enlève justement le pays pour permettre
+# le rangement d'une chaîne dans plusieurs groupes portant le même nom.
+_PREFIX = re.compile(r"^\W*(?:(?:vip|raw|u?hd|fhd|[48]k|hevc)\s*[:|\-]\W*)*"
+                     r"(?:bein\s+)?([a-z]{2,3})(?:[-/](?:vip|hd|ott|raw|fhd|uhd|4k))?\s*[:|\-\])●•»◉]", re.I)
+_CATEGORY = re.compile(r"^\W*([a-z]+)\b", re.I)
+ARAB_COUNTRIES = frozenset("ar ma dz tn ly mr eg sa ksa ae uae qa kw om bh iq jo lb sy ps sd ye".split())
+_REGIONS = {"ar": "AR", "arab": "AR", "arabic": "AR", "ksa": "SA", "uae": "AE",
+            "poland": "PL", "netherlands": "NL", "bulgaria": "BG", "czech": "CZ",
+            "allemagne": "DE", "espagne": "ES", "italie": "IT", "turquie": "TR",
+            "mk": "MK", "rus": "RU", "pol": "PL", "sw": "CH", "la": "LATAM",
+            "nz": "NZ", "au": "AU", "is": "IS", "lt": "LT", "lv": "LV", "ee": "EE",
+            "si": "SI", "cy": "CY", "ba": "BA", "mt": "MT", "me": "ME"}
+
+
+@lru_cache(maxsize=32768)
+def _edition(name: str, category: str) -> str:
+    # Import local, logos utilise le constructeur de playlists. On ne cherche
+    # que le premier mot de la catégorie (« BE | Sport FR » reste belge).
+    from .logos import country_hint
+    prefix = _PREFIX.match(name)
+    if "oqee arabic" in category.lower() and (not prefix or prefix[1].lower() == "fr"):
+        # Ici FR désigne le distributeur du bouquet arabe, comme dans regional_group_key.
+        return "AR"
+    for token in (prefix, _CATEGORY.match(category)):
+        if token:
+            word = token[1].lower()
+            if word == "sd":  # résolution
+                continue
+            code = _REGIONS.get(word) or (word.upper() if word in ARAB_COUNTRIES else country_hint("", word))
+            if code:
+                return code
+    return ""
+
+
+def edition(item, categories):
+    """Le préfixe de la chaîne prime sur un bouquet pouvant mélanger plusieurs pays."""
+    return _edition(item.get("name") or "", categories.get(item.get("category_id")) or "")
+
+
+def same_edition(primary, candidates, lookup, categories, *, regional_ar=False):
+    """Retirer les pays contradictoires sans déduire un droit de lecture du seul pays."""
+    origin = edition(primary, categories)
+    tagged = []
+    for sid in candidates:
+        target = lookup(sid)
+        if target is not None:
+            tagged.append((sid, edition(target, categories)))
+    # Sans repère sur la source, ne pas choisir arbitrairement parmi plusieurs pays.
+    ambiguous = not origin and len({code for _, code in tagged if code}) > 1
+
+    def compatible(code):
+        if not code or code == origin or (not origin and not ambiguous):
+            return True
+        # Dans les groupes arabophones déjà vérifiés par nom et région, AR est
+        # une langue générique. Deux pays précis restent distincts.
+        if regional_ar and "AR" in (origin, code):
+            return origin.lower() in ARAB_COUNTRIES and code.lower() in ARAB_COUNTRIES
+        return False
+
+    return [sid for sid, code in tagged if compatible(code)]
 
 
 # Orthographes équivalentes uniquement pour le secours. Le dédoublonnage, les

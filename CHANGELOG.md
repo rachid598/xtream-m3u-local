@@ -2,6 +2,12 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.6] — 2026-12-27
+
+- Les secours automatiques écartent les éditions dont les pays se contredisent, avant la limite des huit versions. Le contrôle porte sur les doublons du groupe, les équivalences validées par le guide, la recherche élargie et les sources individuelles.
+- Une version épinglée reste prioritaire et détermine l’édition des secours. Les noms personnalisés et les numéros n’interviennent pas dans cette comparaison.
+- Le format des données, les groupes, les appareils et leurs autorisations restent inchangés. Certaines chaînes peuvent avoir moins de secours.
+
 ## [5.0.5] — 2026-12-27
 
 - Le relais compare les périodes de gel et de silence sur les horloges du programme. Une coïncidence de 5 s ou deux coïncidences distinctes d’au moins 1 s en 30 s déclenchent la recherche d’un secours en HLS et MPEG-TS compatibles.
