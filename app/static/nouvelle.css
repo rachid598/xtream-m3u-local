@@ -1,3 +1,14 @@
+.veille-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:16px 20px;border-radius:20px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
+.veille-bar span {flex:1 1 200px;overflow-wrap:anywhere}
+.veille-body {overflow-wrap:anywhere}
+.veille-body select, .veille-body input, .veille-body progress {width:100%;max-width:100%;min-width:0}
+.veille-metrics {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.veille-metrics > div {display:grid;gap:4px;padding:12px;background:var(--card2);border:1px solid var(--line);border-radius:14px}
+.veille-metrics strong {color:var(--acc);font-variant-numeric:tabular-nums}
+.veille-log {max-height:14rem;overflow:auto;font-size:.88rem}
+.veille-log > div {display:flex;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
+.veille-log time {font-variant-numeric:tabular-nums;color:var(--soft)}
+@media(max-width:520px){.veille-metrics {grid-template-columns:repeat(2,minmax(0,1fr))}.veille-bar button {width:100%}}
 /* Nouvelle interface : les couleurs viennent de la mire de la télévision, les images viennent des chaînes. */
 @font-face { font-family: Figtree; src: url("/static/vendor/figtree.woff2") format("woff2"); font-weight: 300 900; font-display: swap; }
 :root {

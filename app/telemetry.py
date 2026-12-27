@@ -26,7 +26,8 @@ KINDS = frozenset("account start stop replaced expired limit cooldown denied man
                   "open refused network invalid retry switch attempt received av-progress "
                   "lag stalled ended failed busy no-video no-audio audio-shift audio-gaps video-gaps "
                   "video-gap video-loss video-loop video-slate no-backup pts null low-bitrate "
-                  "slow manual full cancelled reconnect internal unavailable".split())
+                  "slow manual full cancelled reconnect internal unavailable "
+                  "still motion silence sound drift drift-end decoded".split())
 LAYERS = {"server", "account", "upstream", "downstream", "playback"}
 MODES = {"hls", "live", "movie", "series", "timeshift"}
 
@@ -157,6 +158,8 @@ class Monitor:
         self.journal = journal
         self.stop = threading.Event()
         self.workers = {}
+        self.next_launch = 0.0
+        self.due = {}
         self.last = {}
         self.lock = threading.Lock()
         self.clock = time.monotonic(), time.process_time()
@@ -180,21 +183,32 @@ class Monitor:
             self.metrics["cpu_pct"] = int(100 * (cpu - self.clock[1]) / max(.1, now - self.clock[0]))
             self.clock = now, cpu
         clients = dict(zip(getattr(current, "indices", [1]), getattr(current, "apis", [current])))
+        self.due = {i: t for i, t in self.due.items() if i in clients}
         with self.lock:
             self.last = {i: pair for i, pair in self.last.items() if clients.get(i) is pair[0]}
-        for index, api in clients.items():
+        for index, api in sorted(clients.items(), key=lambda item: self.due.get(item[0], 0)):
             previous = self.workers.get(index)
             if previous and previous.is_alive():
                 continue
             latest = self.last.get(index, (None, {}))[1]
             if now < api._account_expires and latest.get("attempt") == api.account_sample.get("attempt"):
                 continue
+            # Ne jamais envoyer une rafale à des panneaux qui peuvent partager
+            # la même infrastructure. Copier un résultat déjà en cache reste immédiat.
+            if now >= api._account_expires:
+                if now < self.next_launch:
+                    continue
+                self.next_launch = now + min(4.0, 50.0 / max(1, len(clients)))
+            self.due[index] = now + 60
             worker = threading.Thread(target=self.measure, args=(index, api), daemon=True, name=f"compte-{index}")
             self.workers[index] = worker
             worker.start()
 
     def measure(self, index, api):
-        account = api.account() or {}
+        refresh = getattr(api, "refresh_if_due", None)
+        if refresh:
+            api.background_refresh = True
+        account = (refresh or api.account)() or {}
         sample = dict(api.account_sample)
         if self.stop.is_set() or not sample:
             return

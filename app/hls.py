@@ -297,7 +297,7 @@ def parse_hls_progress(manifest_text: str) -> tuple[str, float] | None:
 
 class HlsFreezeTracker:
     """Détecte un flux HLS en direct figé :
-    - ``#EXT-X-MEDIA-SEQUENCE`` bloqué > ~24–45 s (mémorisé par source même si l'utilisateur zappe et revient) ;
+    - manifeste bloqué 24–45 s, ou plus tôt après trois relectures sans nouveau fragment ;
     - ≥ 2 segments consécutifs en erreur ou vides ;
     - ≥ 3 URL de segments différentes renvoyant exactement le même contenu (tampon figé en boucle).
     """
@@ -321,6 +321,8 @@ class HlsFreezeTracker:
         token, target = parsed
         if hasattr(session, "manifest_progress"):
             session.manifest_progress(source_sid, target, now=now)
+        if hasattr(session, "stagnant") and session.stagnant(source_sid, token, target, now):
+            return True
         threshold = min(self.max_freeze_seconds, max(self.min_freeze_seconds, target * 3.5))
         now = time.monotonic() if now is None else now
         key = str(source_sid)

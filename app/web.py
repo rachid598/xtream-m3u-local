@@ -33,8 +33,10 @@ from .vod import SeriesCache
 LOG = logging.getLogger("xtream-m3u-local.web")
 STATIC_DIR = Path(__file__).with_name("static")
 from . import foyer
+from .veille import Halt
 
 STATIC_FILES = {
+    "/static/veille.js": ("veille.js", "text/javascript; charset=utf-8"),
     "/static/foyer.css": ("foyer.css", "text/css; charset=utf-8"),
     "/static/foyer.js": ("foyer.js", "text/javascript; charset=utf-8"),
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -294,6 +296,18 @@ class WebHandler(BaseHTTPRequestHandler):
             return self.send_cached(raw, packed, etag, "application/json; charset=utf-8", allow_304=not refresh)
         if path == "/api/streams":
             return self.json(200, self.streams_status(profile))
+        if path == "/api/veille":
+            watch = getattr(self.streams, "watch", None)
+            if not watch:
+                return self.json(200, {"available": False, "running": False})
+            if qs.get("device"):
+                try:
+                    return self.json(200, {"channels": watch.search(qs["device"][0], qs.get("q", [""])[0][:80])})
+                except Halt as exc:
+                    return self.json(400, {"error": str(exc)})
+                except Exception:
+                    return self.json(503, {"error": "Playlist temporairement indisponible."})
+            return self.json(200, watch.status(detail=True))
         if path == "/api/lecture":
             journal = getattr(self.streams, "journal", None)
             if profile not in {str(i) for i in getattr(self.api, "indices", [1])}:
@@ -1106,6 +1120,7 @@ class WebHandler(BaseHTTPRequestHandler):
                     break
         return {"limit": self.streams.limit(profile or "1"), "auto": self.config.max_connections < 0,
                 "recent": recent,
+                "watch": self.streams.watch.status() if getattr(self.streams, "watch", None) else None,
                 "occupancy": self.streams.monitor.snapshot() if getattr(self.streams, "monitor", None) else {},
                 "takeover": self.streams.takeover, "streams": streams,
                 "reservation": settings.reservations().get(profile or "1"),
@@ -1469,6 +1484,25 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         self._copy_before()
         path = urlsplit(self.path).path
+        if path == "/api/veille":
+            body = self.read_payload()
+            if body is None:
+                return
+            watch = getattr(self.streams, "watch", None)
+            if not watch:
+                return self.json(503, {"error": "Surveillance indisponible."})
+            try:
+                if body.get("action") == "stop":
+                    watch.interrupt("Arrêt demandé.")
+                elif body.get("action") == "start":
+                    watch.start(body.get("device"), body.get("sid"), body.get("minutes"))
+                else:
+                    return self.json(400, {"error": "Action inconnue."})
+            except Halt as exc:
+                return self.json(409, {"error": str(exc)})
+            except Exception:
+                return self.json(503, {"error": "Impossible de lancer la surveillance."})
+            return self.json(200, watch.status(detail=True))
         if path == "/api/foyer":
             body = self.read_payload()
             if body is None:

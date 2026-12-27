@@ -29,9 +29,11 @@ from pathlib import Path
 from typing import Callable
 
 from .audio import AudioContinuity
+from .signalwatch import Signal
 from .video import VideoContinuity
 from .raccord import Incompatible, LiveClock, Raccord, Tables, Tail, is_key, read_formats
 
+WATCH = "veille-locale"
 LOG = logging.getLogger("xtream-m3u-local.streams")
 COOLDOWN_SECONDS = 30
 HLS_IDLE_SECONDS = 30
@@ -97,6 +99,9 @@ class StreamSession:
         self.segment_waiting = False
         self.segment_at = 0
         self._media_lock = threading.Lock()
+        self.analysis_enabled = False
+        self.signal = None
+        self._progress = None
         self._hls_gaps = None
         self._hls_force_switch = ""
         self._progress_at = 0.0
@@ -231,6 +236,8 @@ class StreamSession:
 
     def cancel(self) -> None:
         self.cancelled.set()
+        if self.signal:
+            self.signal.close()
         self._close_upstream()
         if self.virtual:
             self.closed.set()
@@ -279,6 +286,27 @@ class StreamSession:
                 self.segment_waiting = True
                 self.trace("playback", "segment-gap", source=sid, gap_ms=int(gap * 1000))
 
+    def stagnant(self, sid, token, target, now=None):
+        """Le lecteur a reçu un fragment et redemande une liste qui n'avance plus.
+
+        Mesure propre à cette lecture. Une pause, une rafale de clients ou une
+        seule liste tardive ne diminuent pas le délai de sécurité général.
+        """
+        now = time.monotonic() if now is None else now
+        with self._media_lock:
+            if sid != self.served_sid or self.cancelled.is_set():
+                return False
+            prev = self._progress
+            if not prev or prev[0] != token or now - prev[2] > max(12, 1.5 * target):
+                self._progress = (token, now, now, 0)
+                return False
+            _, since, checked, repeats = prev
+            if now - checked < min(1.0, target / 4):
+                return False
+            repeats = repeats + 1 if self.last_segment else 0
+            self._progress = (token, since, now, repeats)
+            return repeats >= 3 and now - max(since, self.last_segment) >= max(8, target * 1.75)
+
     def segment_sent(self, sid, *, now=None):
         now = time.monotonic() if now is None else now
         with self._media_lock:
@@ -287,6 +315,8 @@ class StreamSession:
             if self.segment_waiting:
                 self.trace("playback", "segment-return", source=sid, gap_ms=int((now - self.last_segment) * 1000))
             self.last_segment = now
+            if self._progress:
+                self._progress = (*self._progress[:3], 0)
             self.segment_at = int(time.time())
             self.segment_waiting = False
 
@@ -381,7 +411,15 @@ class StreamSession:
                               f"⚠️ Chaîne instable : « {self.channel} » a changé 5 fois de source "
                               f"(abonnement {self.provider}).", cooldown=6 * 3600)
         with self._media_lock:
+            if self.signal:
+                self.signal.close()
+            if self.analysis_enabled and self.kind in ("hls", "live"):
+                def report(event, ms):
+                    if not self.cancelled.is_set() and self.served_sid == sid:
+                        self.trace("playback", event, source=sid, gap_ms=ms)
+                self.signal = Signal(report)
             self._hls_gaps = None
+            self._progress = None
             self._hls_force_switch = ""
             self.served_sid = sid
             self.served_provider = self.provider
@@ -402,6 +440,8 @@ class StreamSession:
             return "" if "://" in value or "password=" in value.lower() else value[:160]
 
         return {"playback": {"version": versions.index(sid) + 1 if sid in versions else 0,
+                             "analysis": self.signal.snapshot() if self.signal else None,
+                             "watch": self.client == WATCH,
                              "total": len(versions), "provider": self.served_provider,
                              "source": name(sid), "previous": name(self.previous_source),
                              "previous_provider": self.previous_provider,
@@ -742,6 +782,8 @@ class StreamManager:
                  seats_for: Callable[[str], list[dict]] | None = None):
         self.journal = None
         self.monitor = None
+        self.watch = None
+        self.analysis_enabled = False
         self._limit_for = limit_for
         self._seats_for = seats_for
         self._reservation_for = reservation_for
@@ -764,6 +806,8 @@ class StreamManager:
 
     # ---------------------------------------------------------- historique
     def _record(self, session: StreamSession) -> None:
+        if session.signal:
+            session.signal.close()
         if session.kind == "segment":
             return
         session.trace("server", "stop", bytes=session.bytes, seconds=int(time.time() - session.started),
@@ -962,6 +1006,19 @@ class StreamManager:
         with self._lock:
             self._expire()
             key = (client, device, kind, item_id)
+            if client == WATCH:
+                if not self.watch or not self.watch.allowed(device_id, playback_scope):
+                    raise EvictedRecently()
+                if any(s.client != WATCH or s.playback_scope != playback_scope for s in self._sessions.values()):
+                    raise LimitReached(0)
+            else:
+                # La veille est exclusive et cède sa place avant tout calcul de quota.
+                for probe in list(self._sessions.values()):
+                    if probe.client == WATCH:
+                        del self._sessions[probe.id]
+                        probe.cancel()
+                        self.watch.interrupt()
+                        threading.Thread(target=self._record, args=(probe,), daemon=True).start()
             if key in self._cooldown:
                 raise EvictedRecently()
             if virtual:
@@ -1093,6 +1150,7 @@ class StreamManager:
                                     label=label, virtual=virtual, device=device, priority=priority,
                                     device_id=device_id, consumer_profile=caller)
             session.playback_scope = playback_scope
+            session.analysis_enabled = self.analysis_enabled
             session.journal = self.journal
             session.trace("server", "start")
             self._sessions[session.id] = session
@@ -1161,6 +1219,7 @@ class StreamManager:
             self._expire()
             for session in self._sessions.values():
                 if (session.virtual and session.kind == "hls" and session.item_id == key_id
+                        and (client == WATCH) == (session.client == WATCH)
                         and session.playback_scope == playback_scope
                         and not session.cancelled.is_set() and now - session.last_activity < 20):
                     # Éviter de dupliquer le même écran déjà présent dans la session
@@ -1173,6 +1232,10 @@ class StreamManager:
                     session.touch()
                     return session
         return None
+
+    def watching(self):
+        with self._lock:
+            return next((s for s in self._sessions.values() if s.client == WATCH), None)
 
     def is_active(self, session: StreamSession) -> bool:
         return not session.cancelled.is_set()
@@ -2259,6 +2322,8 @@ class LiveChannelPump:
                 return "client"
             if served and (self.session.served_sid != self.sid or self.session.pending_sid):
                 self.session.confirm_source(self.sid)
+            if served and self.session.signal:
+                self.session.signal.feed(chunk)
             if self.session.journal and arrived - self.session._progress_at >= 10:
                 self.session._progress_at = arrived
                 self.session.trace("upstream", "received", source=self.sid, bytes=self.session.bytes + len(chunk),

@@ -7,6 +7,9 @@ window.lectureJournal = ({ h, btn, openDialog, request, toast, profile, name }) 
     day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
   });
   const labels = {
+    still: 'Image presque immobile', motion: 'Retour du mouvement', silence: 'Passage silencieux',
+    sound: 'Retour du son', drift: 'Dérive audio et vidéo durable', 'drift-end': 'Horloges stabilisées',
+    decoded: 'Image et son décodés sur le serveur',
     start: 'Ouverture', stop: 'Fin de lecture', replaced: 'Lecture remplacée', expired: 'Session HLS inactive',
     limit: 'Limite locale atteinte', cooldown: 'Nouvel essai différé', denied: 'Source non autorisée',
     manifest: 'Liste HLS reçue', variant: 'Variante HLS reçue', segment: 'Fragment transmis', 'segment-cache': 'Fragment en cache',

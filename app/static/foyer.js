@@ -103,6 +103,7 @@ window.XtreamFoyer = (ui) => {
       box.replaceChildren(card(title(state.offline ? 'Serveur hors ligne' : 'Consultation des lectures…'))); return;
     }
     const now = ui.playing();
+    document.querySelector('.veille-bar')?.refresh?.(state.streams.watch);
     const last = state.streams.recent?.[0];
     const count = document.getElementById('fx-count');
     count.textContent = now.length ? now.length + (now.length > 1 ? ' lectures en cours' : ' lecture en cours') : 'Aucune lecture en cours';
@@ -117,8 +118,10 @@ window.XtreamFoyer = (ui) => {
       const gap = !stale && Number(sample.gap) > 0;
       return h('a', { class: 'fx-supply', href: '#attribution/' + s.id },
         row(div('fx-avatar tone' + i % 6, s.id), grow(bold(s.name))),
-        row(sub('Fournisseur'), badge(stale ? 'En attente' : sample.used + ' / ' + (limit || '?'), busy ? 'alt' : stale ? '' : 'good')),
-        sub(here + (here > 1 ? ' lectures ici' : ' lecture ici') + (gap ? ' · écart à vérifier' : '')));
+        row(sub('Serveur'), badge(here + (here > 1 ? ' lectures' : ' lecture'))),
+        row(sub('Fournisseur'), badge(stale ? (sample?.status >= 400 ? 'HTTP ' + sample.status : 'Indisponible') : sample.used + ' / ' + (limit || '?'), busy || stale ? 'alt' : 'good')),
+        sub(stale ? (sample?.checked_at ? 'Dernier relevé valide à ' + new Date(sample.checked_at * 1000).toLocaleTimeString('fr-FR') : 'En attente du compteur')
+          : gap ? 'Écart au relevé · +' + sample.gap + ' à vérifier' : 'Relevé à ' + new Date(sample.checked_at * 1000).toLocaleTimeString('fr-FR')));
     }));
     const nodes = [now.length ? div('fx-grid', now.map(streamCard)) :
       div('fx-rest', icon('tv'), grow(title('Les écrans sont au repos'), sub('Les lectures et les changements de source apparaîtront ici.')))];
@@ -133,6 +136,7 @@ window.XtreamFoyer = (ui) => {
       ['reglages/diagnostic', 'pulse', 'Diagnostic', 'Comprendre une coupure']];
     page(false, head('En direct', link('#reglages/historique', 'Journal des lectures')),
       h('div', { id: 'fx-count', class: 'fx-sub' }), h('div', { id: 'fx-direct', class: 'fx-stack' }),
+      window.veilleBar?.(ui),
       div('fx-shortcuts', shortcuts.map(([where, mark, name, desc], i) =>
         h('a', { class: 'fx-short', href: '#' + where }, div('fx-avatar tone' + i, icon(mark)), grow(bold(name), sub(desc)), icon('next')))));
     live();

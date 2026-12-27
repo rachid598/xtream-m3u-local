@@ -1,5 +1,20 @@
 # Xtream M3U Local
 
+### Surveiller une chaîne depuis la version 5.0.4
+
+Dans **Accueil → Surveillance silencieuse**, choisis un appareil, sa chaîne et la durée.
+La veille utilise une connexion sur l’abonnement et s’arrête si une TV démarre.
+Elle attend au plus cinq minutes un compteur fiable avant de lancer la lecture.
+La fenêtre peut être fermée. Rouvre-la pour suivre les bascules ou télécharger le bilan
+avant une nouvelle veille ou un redémarrage. Le serveur ne conserve aucun enregistrement vidéo.
+
+Le lecteur de contrôle utilise le HLS avec des fragments MPEG-TS en clair. FFmpeg est fourni
+dans Docker. Le serveur analyse au plus deux directs à la fois, sans bloquer leur transmission.
+Un plan immobile de deux secondes ou un silence de 300 ms peut faire partie du programme.
+L’évolution A/V compare les horloges des pistes au début de chaque source. Elle ne permet
+pas de mesurer un décalage déjà présent au départ ou introduit par le téléviseur.
+Les bascules restent soumises aux règles et aux places de chaque appareil.
+
 ### En cas de coupure avec la version 4.3.1
 
 Dans **Accueil → Journal de lecture**, sélectionne le bon abonnement depuis l’accueil. Les heures

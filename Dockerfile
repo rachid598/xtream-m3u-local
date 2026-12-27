@@ -1,4 +1,4 @@
-# Xtream M3U Local — un seul conteneur, Python standard library uniquement.
+# Xtream M3U Local — Python standard et décodeur FFmpeg pour le diagnostic.
 FROM python:3.13-alpine
 
 LABEL org.opencontainers.image.title="Xtream M3U Local" \
@@ -17,7 +17,8 @@ ENV PYTHONUNBUFFERED=1 \
 # cloudflared : tunnel Cloudflare piloté depuis l'interface (Système → Accès à distance), facultatif.
 ARG CLOUDFLARED_VERSION=2026.8.1
 ARG TARGETARCH
-RUN apk add --no-cache tzdata \
+RUN apk add --no-cache tzdata ffmpeg \
+ && ffmpeg -version >/dev/null \
  && arch="${TARGETARCH:-amd64}" \
  && wget -q -O /usr/local/bin/cloudflared \
       "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${arch}" \

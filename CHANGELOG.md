@@ -2,6 +2,14 @@
 
 Format inspiré de « Keep a Changelog ». Les versions suivent le versionnage sémantique.
 
+## [5.0.4] — 2026-12-27
+
+- HLS repère plus vite une liste qui n’avance plus lorsque le lecteur la redemande et ne reçoit plus de nouveau fragment. Une pause du lecteur ou des requêtes groupées ne suffisent pas.
+- En direct MPEG-TS en clair, un décodage local recherche les images fixes et les silences. Une variation durable de l’écart entre les horloges audio et vidéo est signalée à partir de 250 ms pendant 10 s. Ces indices seuls ne forcent pas de bascule.
+- Les interrogations des compteurs sont décalées entre comptes. L’accueil distingue les lectures du serveur, le dernier relevé du fournisseur et les erreurs HTTP.
+- La surveillance silencieuse suit une chaîne pendant 5, 15, 30 ou 60 minutes. Elle utilise la playlist et les secours de l’appareil choisi, refuse de démarrer pendant une lecture et cède sa place à une TV. Le dernier bilan peut être téléchargé.
+- L’image Docker inclut FFmpeg. Les listes, les réservations et les autorisations existantes ne demandent aucune conversion.
+
 ## [5.0.3] — 2026-12-27
 
 - HLS : les fragments de plus de 8 Mio sont transmis depuis la réponse en cours, y compris sans taille annoncée. La limite du cache reste inchangée. Un fragment incomplet ne confirme pas une reprise.

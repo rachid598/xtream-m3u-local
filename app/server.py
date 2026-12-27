@@ -915,6 +915,11 @@ class XtreamAPI:
 
     def account(self) -> dict | None:
         """Résumé de l'abonnement (sans identifiants) ; ``None`` si indisponible."""
+        if getattr(self, "background_refresh", False) and self.account_sample:
+            return self._account
+        return self.refresh_if_due()
+
+    def refresh_if_due(self):
         if time.monotonic() < self._account_expires:
             return self._account
         with self._account_lock:
@@ -1545,7 +1550,8 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip or self.client_address[0]
         device = self.request_device or self.devices.find_by_token(getattr(self, "request_token", "") or "")
         if device is not None:
-            self.devices.seen_from(device, ip)
+            if not getattr(self, "watching", False):
+                self.devices.seen_from(device, ip)
             return device
         return self.devices.by_ip(ip)
 
@@ -1646,6 +1652,9 @@ class Handler(BaseHTTPRequestHandler):
     hub: LiveHub | None = None
 
     def _viewer_identity(self) -> tuple[str, dict]:
+        if getattr(self, "watching", False):
+            from .streams import WATCH
+            return WATCH, self.request_device
         return self.client_ip or self.client_address[0], self.current_device() or {}
 
     def _caller_profile(self, item_id: str, *, primary_id: str | None = None, device: dict | None = None) -> str:
@@ -2386,6 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
                 session.touch(len(chunk))
                 if session.served_sid != sid:
                     session.confirm_source(sid)
+                if session.signal:
+                    session.signal.feed(chunk)
                 window += len(chunk)
                 now = time.monotonic()
                 if not session.open_ms and session.asked_at:
@@ -2813,6 +2824,9 @@ class Handler(BaseHTTPRequestHandler):
             probe = SegmentVideo() if active_sid and is_media_seg and status == 200 else None
             sent, prefix, writing = 0, bytearray(), True
             send_time = 0.0
+            signal = getattr(session, "signal", None) if probe else None
+            key = hash(upstream_url)
+            observe = signal and signal.begin(key)
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
@@ -2840,6 +2854,8 @@ class Handler(BaseHTTPRequestHandler):
                     if len(prefix) < 8192:
                         prefix.extend(chunk[:8192 - len(prefix)])
                     if probe is not None:
+                        if observe:
+                            signal.feed(chunk)
                         for offset in range(0, len(chunk), 65536):
                             probe.feed(chunk[offset:offset + 65536], time.monotonic())
             except (HTTPException, OSError):
@@ -2851,6 +2867,8 @@ class Handler(BaseHTTPRequestHandler):
                     _note_seg()
                 return
             finally:
+                if observe:
+                    signal.finish(key, not self.close_connection or length == sent)
                 if stream:
                     stream.close()
             if session and is_media_seg:
@@ -2975,6 +2993,9 @@ class Handler(BaseHTTPRequestHandler):
         last_err = "Flux HLS du fournisseur inaccessible"
         for idx, sid in enumerate(ids):
             has_next = idx + 1 < len(ids)
+            if session.cancelled.is_set():
+                self._error(409, "Lecture interrompue", head_only=head_only)
+                return
             if (idx or sid != primary_id or forced_bad) and not self._still_allowed(session, sid):
                 session.trace("server", "denied", source=sid)
                 continue
@@ -2995,7 +3016,7 @@ class Handler(BaseHTTPRequestHandler):
                     session, provider,
                     lambda u=url, t=timeout, c=(idx == 0): self._fetch_hls_manifest(u, timeout=t, use_cache=c),
                     budget=ZAP_RETRY_MULTI_SECONDS if multi_provider else ZAP_RETRY_SECONDS)
-                self._manifest_event(session, sid, raw, t0)
+                self._manifest_event(session, sid, raw, t0, provider=provider)
                 manifest_text = raw.decode("utf-8", "replace")
                 if not manifest_text.lstrip("\ufeff").lstrip().startswith("#EXTM3U"):
                     raise ValueError("Réponse du fournisseur qui n'est pas un manifeste HLS")
@@ -3296,6 +3317,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_device_files(path, qs, head_only=head_only, refresh=refresh)
         if not self.authorized(qs):
             return self._error(HTTPStatus.FORBIDDEN, "Token requis ou invalide (?token=...)", head_only=head_only)
+        watch_key = self.headers.get("X-Xtream-Watch")
+        self.watching = False
+        if watch_key:
+            watch = getattr(self.streams, "watch", None)
+            if (self.client_address[0] != "127.0.0.1" or not path.startswith("/hls/")
+                    or not self.scoped() or not watch or not watch.matches(watch_key, self.request_device)):
+                return self._error(403, "Veille indisponible", head_only=head_only)
+            self.watching = True
         if qs.get("mode", [""])[0] == "direct" and not self.config.host_ok(self.headers.get("Host", ""), self.client_address[0]):
             LOG.warning("mode=direct refusé : nom d'hôte « %s » inconnu (protection DNS rebinding, voir ALLOWED_HOSTS)",
                         access.host_name(self.headers.get("Host", ""))[:80])
@@ -3745,6 +3774,9 @@ def main() -> None:
     if library is not None:
         library.refresh_in_background()  # index des logos haute qualité (au plus une fois par semaine)
     server = make_server(config, api=api, store=store, epg=epg, series=series, streams=streams, devices=devices)
+    from .veille import Watch
+    streams.analysis_enabled = True
+    streams.watch = Watch(streams, devices, server.RequestHandlerClass.emulator, server.server_port)
     web = make_web_server(config, api, store, epg=epg, series=series, streams=streams, devices=devices)
     worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
     worker.start()
@@ -3784,6 +3816,7 @@ def main() -> None:
         if hub_inst is not None:
             hub_inst.close_all()
         if streams is not None:
+            streams.watch.close()
             streams.close_all()
         monitor.close()
         hls_inst = getattr(server.RequestHandlerClass, "hls", None)

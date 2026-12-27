@@ -537,7 +537,10 @@
       try { next = await request('/api/streams'); state.offline = false; } catch (_) { state.offline = true; }
       state.streams = next;
       // Ne pas redessiner sous les doigts : seules les zones « en direct » sont mises à jour.
-      if (route().view === 'accueil' && $('home-title')) { renderHomeStatus(); renderNow(); }
+      if (route().view === 'accueil' && $('home-title')) {
+        renderHomeStatus(); renderNow();
+        document.querySelector('.veille-bar')?.refresh?.(next?.watch);
+      }
       if (foyer) foyer.live();
       else if (VIEWS[route().view] === 'personnes') people.refresh();
       for (const d of state.devices) { const node = $(`dev-state-${d.id}`); if (node) showDeviceState(node, d); }
@@ -681,9 +684,12 @@
     const changed = s.switches || s.resumes;
     const blocked = !hls && s.delivery_wait >= 4;
     const waiting = !hls && (s.idle >= 4 || blocked || s.no_backup);
-    const verified = !p.pending && p.av_verified && !hls && !waiting;
+    const analysis = p.analysis;
+    const decoded = analysis?.state === 'actif' && analysis.av && Date.now() / 1000 - analysis.last < 18;
+    const verified = !p.pending && !p.segment_waiting && !waiting && (decoded || (p.av_verified && !hls));
     const status = recovering ? 'Reprise en cours…' : !p.version ? 'Connexion en cours…'
       : hls && p.segment_waiting ? 'Liste reçue · fragments vidéo en attente'
+      : verified && decoded ? (changed ? 'Reprise confirmée · image et son décodés' : 'Image et son décodés')
       : hls && p.segment_at ? 'Fragments HLS transmis · image et son à vérifier'
       : hls ? 'Liste HLS reçue · lecture non vérifiée'
       : blocked ? 'Envoi au lecteur en attente depuis ' + s.delivery_wait + ' s · Vérifier la pause ou le réseau de la TV'
@@ -695,6 +701,13 @@
     const target = sourceLine(p.target_provider, p.target);
     return h('div', { class: `small playback${verified ? ' verified' : recovering ? ' waiting' : ''}`, role: 'status' },
       h('strong', { text: status }),
+      p.watch ? h('span', { text: 'Surveillance silencieuse · priorité aux TV' }) : null,
+      analysis ? h('span', {text: [
+        analysis.state !== 'actif' ? 'Analyse · ' + analysis.state : '',
+        analysis.fixed ? 'Image fixe possible' : analysis.stills ? 'Images fixes · ' + analysis.stills : '',
+        analysis.quiet ? 'Passage silencieux' : analysis.silences ? 'Silences · ' + analysis.silences : '',
+        analysis.drift_ms != null ? (analysis.drift ? 'Dérive durable' : 'Évolution A/V') + ' · ' + analysis.drift_ms + ' ms' : ''
+      ].filter(Boolean).join('  ·  ')}) : null,
       current ? h('span', { text: (recovering ? 'Dernier flux · ' : p.version > 1 ? 'Secours · ' : '') + current }) : null,
       recovering && target ? h('span', { text: `Essai · ${target}` }) : null,
       p.previous && !recovering ? h('span', { text: `Avant · ${sourceLine(p.previous_provider, p.previous)}` }) : null,
@@ -739,7 +752,7 @@
     const { sample, stale, max, local, gap } = occupancy();
     const free = stale ? 0 : Math.max(0, max - Math.max(sample.used, local + gap));
     const clock = sample?.checked_at ? new Date(sample.checked_at * 1000).toLocaleTimeString('fr-FR') : '';
-    const count = stale ? 'Compteur indisponible' : `Fournisseur ${sample.used}/${max || '?'}`;
+    const count = stale ? 'Compteur indisponible' + (sample?.status >= 400 ? ' · HTTP ' + sample.status : '') : `Fournisseur ${sample.used}/${max || '?'}`;
     const lines = [state.offline ? 'Serveur hors ligne' : `Serveur · ${plural(local, 'lecture', 'lectures')}`, count,
       clock ? (stale ? 'Dernier relevé valide à ' : 'Relevé à ') + clock : 'En attente du relevé'];
     $('home-counter').textContent = lines.join('  ·  ');
@@ -800,6 +813,7 @@
           btn('Journal de lecture', () => window.lectureJournal({ h, btn, openDialog, request, toast, profile: state.profile, name: accountName(state.profile) }))),
         h('div', { class: 'screens', id: 'home-now', hidden: true }),
         h('div', { class: 'small playback', id: 'home-incident', hidden: true })),
+      window.veilleBar?.({h, btn, state, request, openDialog, toast}),
       h('section', { class: 'sec', id: 'home-airing', hidden: true }),
       h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes playlists' }), btn('Nouvelle playlist', newPlaylist, 'text')), playlistCards(lists)),
       h('section', { class: 'sec' }, h('div', { class: 'sec-head' }, h('h2', { text: 'Mes appareils' }), btn('Ajouter un appareil', addDevice, 'text')),
